@@ -1244,6 +1244,8 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy = "online-if-uncached",
 		options?: ModelRegistryRefreshOptions,
 	): Promise<void> {
+		// Implicit discovery uses the installed catalog and on-disk cache.
+		if (strategy === "online-if-uncached") strategy = "offline";
 		if (this.#owner) return this.#owner.refresh(strategy, options);
 		// Credential minting is opt-in. `strategy: "online"` only means "hit the
 		// network for catalogs" — the unscoped model hub opens with that strategy
@@ -3286,7 +3288,7 @@ export class ModelRegistry {
 		forceLocalProbe = false,
 	): Promise<void> {
 		try {
-			await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe);
+			await this.#runRuntimeDiscoveries(strategy === "online-if-uncached" ? "offline" : strategy, providerFilter, credentialScoped, forceLocalProbe);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();

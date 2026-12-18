@@ -4,7 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import {
-	__awaitCodexClientVersionRefreshForTests,
 	__resetCodexClientVersionCacheForTests,
 	getCodexClientVersion,
 } from "@oh-my-pi/pi-catalog/wire/codex-version";
@@ -75,17 +74,14 @@ describe("Codex client version cache", () => {
 		}
 	});
 
-	it.skipIf(!xdgPlatform)("refreshes a stale record into $XDG_CACHE_HOME/omp, not the agent dir", async () => {
+	it.skipIf(!xdgPlatform)("uses the bundled version without fetching on a cold start", async () => {
 		const recordPath = path.join(process.env.XDG_CACHE_HOME!, "omp", "codex-client-version.json");
 		const fetch = stubFetch("98.1.2");
 		try {
 			expect(getCodexClientVersion()).toBe(CODEX_CLIENT_VERSION);
-			await __awaitCodexClientVersionRefreshForTests();
-			expect(await Bun.file(recordPath).json()).toMatchObject({ version: "98.1.2" });
-			expect(await Bun.file(path.join(defaultAgentDir, "codex-client-version.json")).exists()).toBe(false);
-
-			__resetCodexClientVersionCacheForTests();
-			expect(getCodexClientVersion()).toBe("98.1.2");
+			await Promise.resolve();
+			expect(fetch).not.toHaveBeenCalled();
+			expect(await Bun.file(recordPath).exists()).toBe(false);
 		} finally {
 			fetch.mockRestore();
 		}

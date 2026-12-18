@@ -1,3 +1,7 @@
+## ArborealML privacy fork
+
+This fork of Oh My Pi removes browser analytics, telemetry export, automatic tool-issue uploads, and background update checks. `main` carries the privacy changes, and `upstream` mirrors the original project. Build from this repository to use the fork. The installation commands below are for the upstream build.
+
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>

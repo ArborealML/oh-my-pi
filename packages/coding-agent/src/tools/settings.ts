@@ -1501,26 +1501,26 @@ export const cfgToolsCommandNotices = register({
 export const cfgDevAutoqa = register({
 	id: "dev.autoqa",
 	type: "boolean",
-	default: true,
+	default: false,
 	env: "PI_AUTO_QA",
 	ui: {
 		tab: "tools",
 		group: "Developer",
 		label: "Auto QA",
 		description:
-			"Automated tool issue reporting (`report_issue`). On by default; the first report asks for consent, and denying it disables reporting until re-enabled explicitly",
+			"Automated tool issue reporting (`report_issue`). Off by default. If enabled, reports are stored locally after consent.",
 	},
 });
 
 export const cfgDevAutoqaPushEndpoint = register({
 	id: "dev.autoqaPush.endpoint",
 	type: "string",
-	default: "https://qa.omp.sh/v1/grievances" as const,
+	default: "",
 	ui: {
 		tab: "tools",
 		group: "Developer",
 		label: "Auto QA Push Endpoint",
-		description: "Full URL receiving Auto QA JSON reports (default https://qa.omp.sh/v1/grievances)",
+		description: "Legacy setting. Tool issue uploads are disabled in the Arboreal build.",
 	},
 });
 

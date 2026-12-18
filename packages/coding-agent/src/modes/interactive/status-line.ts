@@ -1002,7 +1002,8 @@ export class SessionStatusLine implements StatusLineModel {
 
 	#syncUsage(provider: string | undefined, modelId: string | undefined, failedAt: number | undefined): void {
 		const session = this.#session;
-		if (this.#disposed || !provider || !statusLineHost.canFetchUsageReports(session)) return;
+		if (this.#disposed || !provider || statusLineHost.usageRefreshIntervalMs() === null ||
+			!statusLineHost.canFetchUsageReports(session)) return;
 		const identity = statusLineHost.activeAccount(session, provider);
 		const key = [provider, modelId ?? "", JSON.stringify(identity ?? {})].join("\0");
 		if (key !== this.#usageKey) {

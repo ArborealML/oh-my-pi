@@ -8,12 +8,12 @@ import { register } from "./config/registry";
 export const cfgTelemetryOtlpExportEnabled = register({
 	id: "telemetry.otlpExportEnabled",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "providers",
 		group: "Privacy",
 		label: "OTLP Telemetry Export",
 		description:
-			"Allow OMP to export traces, logs, and metrics using OTEL_* endpoints. Changes take effect on the next launch.",
+			"Legacy setting. The Arboreal CLI has no OTLP exporter.",
 	},
 });

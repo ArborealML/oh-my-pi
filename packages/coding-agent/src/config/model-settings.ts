@@ -127,7 +127,7 @@ export const cfgUsageRefreshInterval = register({
 	id: "usage.refreshInterval",
 	type: "enum",
 	values: ["30s", "1m", "5m", "off"] as const,
-	default: "5m",
+	default: "off",
 	ui: {
 		tab: "providers",
 		group: "Services",

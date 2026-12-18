@@ -2,11 +2,9 @@
  * Check for and install updates.
  */
 
-import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { updateHelp as commandHelp } from "../cli/command-help";
 import * as pluginCli from "../cli/plugin-cli";
-import * as updateCli from "../cli/update-cli";
 import { CliUsageError } from "../cli/usage-error";
 import { initTheme } from "../ui/theme/service";
 
@@ -29,16 +27,7 @@ export default class Update extends Command {
 		if (flags.plugins) {
 			await pluginCli.runPluginCommand({ action: "upgrade", args: [], flags: flags.check ? { dryRun: true } : {} });
 		} else {
-			try {
-				await updateCli.runUpdateCommand({
-					force: flags.force,
-					check: flags.check,
-					channel: flags.canary ? "canary" : flags.stable ? "stable" : undefined,
-				});
-			} catch (err) {
-				console.error(chalk.red(err instanceof Error ? err.message : String(err)));
-				process.exit(1);
-			}
+			throw new CliUsageError("Update this Arboreal build from its source checkout.");
 		}
 	}
 }
