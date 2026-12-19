@@ -2,9 +2,12 @@ import type { Token } from "@oh-my-pi/pi-utils/marked";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { ReactNode } from "react";
-import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { escapeHtml } from "../../lib/format";
+import { classifyImageHref } from "../../lib/media";
+import { openLightbox } from "./Lightbox";
 import { mathExtension } from "./math";
+import { subscribeMermaidTheme, upgradeMermaidBlocks } from "./mermaid";
 
 function unescapeHtml(raw: string): string {
 	const parseCodePoint = (value: number): string => {
@@ -73,6 +76,23 @@ const md = new Marked({
 			const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
 			return `<a href="${escapeHtml(url)}"${titleAttr} target="_blank" rel="noopener">${inner}</a>`;
 		},
+		image({ href, title, text }) {
+			const classified = classifyImageHref(href);
+			const altText = text ?? "";
+			if (classified.kind === "unsafe") return escapeHtml(altText);
+			if (classified.kind === "local") {
+				const label = altText || classified.label;
+				return `<span class="tr-img-local" title="${escapeHtml(classified.path)}">${escapeHtml(label)} (local file)</span>`;
+			}
+			const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+			const caption = title ? `<span class="tr-md-img-cap">${escapeHtml(title)}</span>` : "";
+			return `<span class="tr-md-img-wrap"><img class="tr-md-img" src="${escapeHtml(classified.src)}" alt="${escapeHtml(altText)}"${titleAttr} loading="lazy" data-lightbox-img="1">${caption}</span>`;
+		},
+		code({ text, lang }) {
+			const normalized = lang?.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+			if (normalized !== "mermaid") return false;
+			return `<div class="tr-mermaid" data-mermaid="1"><pre class="tr-mermaid-src"><code class="language-mermaid">${escapeHtml(text)}</code></pre></div>\n`;
+		},
 	},
 	breaks: true,
 });
@@ -86,9 +106,34 @@ function renderMarkdown(text: string): string {
 	}
 }
 
+function handleMarkdownClick(event: MouseEvent): void {
+	const target = event.target;
+	if (!(target instanceof Element)) return;
+	const img = target.closest<HTMLImageElement>('img[data-lightbox-img="1"]');
+	if (!img) return;
+	const src = img.getAttribute("src");
+	if (!src) return;
+	openLightbox({ kind: "image", src, alt: img.alt || img.title || "Image" });
+}
+
 export const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
+	const rootRef = useRef<HTMLDivElement>(null);
 	const html = useMemo(() => renderMarkdown(text), [text]);
-	return <div className="tr-md" dangerouslySetInnerHTML={{ __html: html }} />;
+	useEffect(() => {
+		const root = rootRef.current;
+		if (!root) return;
+		let cancelled = false;
+		const isCancelled = () => cancelled;
+		upgradeMermaidBlocks(root, { isCancelled });
+		const unsub = subscribeMermaidTheme(() => upgradeMermaidBlocks(root, { isCancelled }));
+		root.addEventListener("click", handleMarkdownClick);
+		return () => {
+			cancelled = true;
+			unsub();
+			root.removeEventListener("click", handleMarkdownClick);
+		};
+	}, [html]);
+	return <div ref={rootRef} className="tr-md" dangerouslySetInnerHTML={{ __html: html }} />;
 });
 
 /**
@@ -236,6 +281,24 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { tex
 		}
 		// `rendered.html` always starts with the frozen prefix's markup.
 		root.insertAdjacentHTML("beforeend", rendered.html.slice(prefix.html.length));
+	}, [text]);
+	useEffect(() => {
+		const root = rootRef.current;
+		if (!root) return;
+		let cancelled = false;
+		const isCancelled = () => cancelled;
+		const settledCount = appliedRef.current?.nodeCount ?? 0;
+		if (settledCount > 0) upgradeMermaidBlocks(root, { maxChildIndex: settledCount, isCancelled });
+		const unsub = subscribeMermaidTheme(() => {
+			const count = appliedRef.current?.nodeCount ?? 0;
+			if (count > 0) upgradeMermaidBlocks(root, { maxChildIndex: count, isCancelled });
+		});
+		root.addEventListener("click", handleMarkdownClick);
+		return () => {
+			cancelled = true;
+			unsub();
+			root.removeEventListener("click", handleMarkdownClick);
+		};
 	}, [text]);
 	return <div ref={rootRef} className="tr-md" dangerouslySetInnerHTML={initialHtml} />;
 });

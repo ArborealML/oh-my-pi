@@ -5,7 +5,9 @@ import { portableCompactionSymbols } from "../../../../coding-agent/src/session/
 import { compactionEntryLabel } from "../../../../coding-agent/src/session/compaction/transcript-label";
 import type { ActiveTool, ConnectionPhase } from "../../lib/client";
 import { fmtTokens } from "../../lib/format";
+import { safeImageDataUrl } from "../../lib/media";
 import type { ToolRenderHost } from "../../tool-render";
+import { openLightbox } from "./Lightbox";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCard } from "./ToolCard";
@@ -66,6 +68,25 @@ function Row({
 	);
 }
 
+/** Clickable inline image with safe data-URI validation, lightbox zoom, and broken-data fallback. */
+function InlineImage({ mimeType, data, alt }: { mimeType: string; data: string; alt: string }): ReactNode {
+	const [failed, setFailed] = useState(false);
+	const src = useMemo(() => safeImageDataUrl(mimeType, data), [mimeType, data]);
+	if (!src || failed) {
+		return <span className="tr-chip tr-chip--warn">image unavailable ({mimeType})</span>;
+	}
+	return (
+		<button
+			type="button"
+			className="tr-img-btn"
+			onClick={() => openLightbox({ kind: "image", src, alt, mimeType, data })}
+			aria-label={`Zoom ${alt}`}
+		>
+			<img className="tr-msg-img" src={src} alt={alt} loading="lazy" onError={() => setFailed(true)} />
+		</button>
+	);
+}
+
 /** Markdown + image thumbnails for user / custom message content. */
 function MsgContent({ content }: { content: string | readonly (TextContent | ImageContent)[] }): ReactNode {
 	if (typeof content === "string") return <Markdown text={content} />;
@@ -77,12 +98,7 @@ function MsgContent({ content }: { content: string | readonly (TextContent | Ima
 						return <Markdown key={i} text={block.text} />;
 					case "image":
 						return (
-							<img
-								key={i}
-								className="tr-msg-img"
-								src={`data:${block.mimeType};base64,${block.data}`}
-								alt="attachment"
-							/>
+							<InlineImage key={i} mimeType={block.mimeType} data={block.data} alt={`attachment ${i + 1}`} />
 						);
 					default:
 						return null;
@@ -114,6 +130,8 @@ function AssistantBody({
 				return <ThinkingBlock key={i} text="" redacted />;
 			case "text":
 				return pending ? <StreamingMarkdown key={i} text={block.text} /> : <Markdown key={i} text={block.text} />;
+			case "image":
+				return <InlineImage key={i} mimeType={block.mimeType} data={block.data} alt={`assistant image ${i + 1}`} />;
 			case "toolCall": {
 				const act = active.get(block.id);
 				const result = results.get(block.id);

@@ -4,6 +4,8 @@
  */
 import type { ReactNode } from "react";
 import { useMemo, useState } from "react";
+import { openLightbox } from "../components/transcript/Lightbox";
+import { safeImageDataUrl } from "../lib/media";
 import type { ToolRenderHost, ToolResultImage, ToolResultLike } from "./types";
 import { getHljs, replaceTabs, resultImagesOf, resultTextOf, shortenPath, stripAnsi } from "./util";
 
@@ -191,22 +193,37 @@ function openImage(img: ToolResultImage): void {
 	}
 }
 
-/** Thumbnails for every image block in a result; click opens full size. */
+function ResultImageTile({ img, index }: { img: ToolResultImage; index: number }): ReactNode {
+	const [failed, setFailed] = useState(false);
+	const src = useMemo(() => safeImageDataUrl(img.mimeType, img.data), [img.mimeType, img.data]);
+	if (!src || failed) {
+		return <Badge tone="warn">image unavailable ({img.mimeType})</Badge>;
+	}
+	const alt = `tool result ${index + 1}`;
+	return (
+		<button
+			type="button"
+			style={{ all: "unset", display: "inline-flex" }}
+			onClick={() => {
+				if (!openLightbox({ kind: "image", src, alt, mimeType: img.mimeType, data: img.data })) {
+					openImage(img);
+				}
+			}}
+			aria-label={`Open tool result image ${index + 1}`}
+		>
+			<img className="tv-img" src={src} alt={alt} loading="lazy" onError={() => setFailed(true)} />
+		</button>
+	);
+}
+
+/** Thumbnails for every image block in a result; click opens lightbox (or full size tab in exports). */
 export function ResultImages({ result }: { result: ToolResultLike | undefined }): ReactNode {
 	const images = resultImagesOf(result);
 	if (images.length === 0) return null;
 	return (
 		<div className="tv-imgs">
 			{images.map((img, i) => (
-				<button
-					key={i}
-					type="button"
-					style={{ all: "unset", display: "inline-flex" }}
-					onClick={() => openImage(img)}
-					aria-label={`Open tool result image ${i + 1}`}
-				>
-					<img className="tv-img" src={`data:${img.mimeType};base64,${img.data}`} alt={`tool result ${i + 1}`} />
-				</button>
+				<ResultImageTile key={i} img={img} index={i} />
 			))}
 		</div>
 	);

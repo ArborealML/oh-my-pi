@@ -7,6 +7,7 @@ import { Composer } from "./components/shell/Composer";
 import { ConnectScreen } from "./components/shell/ConnectScreen";
 import { HeaderBar } from "./components/shell/HeaderBar";
 import { Toasts } from "./components/shell/Toasts";
+import { LightboxHost } from "./components/transcript/Lightbox";
 import { Transcript } from "./components/transcript/Transcript";
 import { GuestClient } from "./lib/client";
 import { useGuestSnapshot } from "./lib/use-guest";
@@ -110,7 +111,12 @@ export function App(): ReactNode {
 	if (!client) {
 		return <ConnectScreen defaultName={storedName()} error={connectError} onConnect={connect} />;
 	}
-	return <Session client={client} onLeave={leave} onRejoin={rejoin} />;
+	return (
+		<>
+			<Session client={client} onLeave={leave} onRejoin={rejoin} />
+			<LightboxHost />
+		</>
+	);
 }
 
 interface SessionProps {

@@ -85,11 +85,28 @@
 	gap: 4px;
 }
 
+.tr-img-btn {
+	all: unset;
+	display: inline-flex;
+	cursor: zoom-in;
+	border-radius: var(--radius-sm);
+}
+
+.tr-img-btn:focus-visible {
+	outline: 2px solid var(--ring);
+	outline-offset: 2px;
+}
+
 .tr-msg-img {
-	max-height: 240px;
+	max-height: 280px;
 	max-width: 100%;
 	border: 1px solid var(--border);
 	border-radius: var(--radius-sm);
+	transition: border-color 140ms ease-out;
+}
+
+.tr-img-btn:hover .tr-msg-img {
+	border-color: var(--border-strong);
 }
 
 /* ---- chips & badges ---- */
@@ -398,10 +415,259 @@
 	background: var(--border);
 }
 
-.tr-md img {
+.tr-md-img-wrap {
+	display: inline-flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 4px;
 	max-width: 100%;
-	max-height: 320px;
+	margin: 6px 0;
+}
+
+.tr-md img,
+.tr-md .tr-md-img {
+	display: block;
+	max-width: 100%;
+	max-height: 360px;
+	border: 1px solid var(--border);
 	border-radius: var(--radius-sm);
+	cursor: zoom-in;
+	transition: border-color 140ms ease-out;
+}
+
+.tr-md .tr-md-img:hover {
+	border-color: var(--border-strong);
+}
+
+.tr-md-img-cap {
+	font-size: 11.5px;
+	color: var(--fg-faint);
+}
+
+.tr-img-local {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 8px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-raised);
+	color: var(--fg-muted);
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+}
+
+/* ---- mermaid diagrams ---- */
+
+.tr-md .tr-mermaid {
+	margin: 10px 0;
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	background: var(--bg-inset);
+	overflow: hidden;
+}
+
+.tr-md .tr-mermaid-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 5px 10px;
+	border-bottom: 1px solid var(--border);
+	background: var(--bg-raised);
+}
+
+.tr-md .tr-mermaid-label {
+	font-family: var(--font-mono);
+	font-size: 11px;
+	color: var(--fg-faint);
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+}
+
+.tr-md .tr-mermaid-actions {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+
+.tr-md .tr-mermaid-btn {
+	height: 22px;
+	padding: 0 8px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: transparent;
+	color: var(--fg-muted);
+	font-family: var(--font-mono);
+	font-size: 11px;
+	cursor: pointer;
+}
+
+.tr-md .tr-mermaid-btn:hover {
+	color: var(--fg);
+	background: var(--hover);
+	border-color: var(--border-strong);
+}
+
+.tr-md .tr-mermaid-svg {
+	padding: 14px 16px;
+	overflow-x: auto;
+	display: flex;
+	justify-content: center;
+	cursor: zoom-in;
+}
+
+.tr-md .tr-mermaid-svg svg {
+	max-width: 100%;
+	height: auto;
+}
+
+.tr-md .tr-mermaid pre.tr-mermaid-src {
+	margin: 0;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+}
+
+.tr-md .tr-mermaid[data-mermaid-view="diagram"] pre.tr-mermaid-src {
+	display: none;
+}
+
+.tr-md .tr-mermaid[data-mermaid-view="source"] .tr-mermaid-svg {
+	display: none;
+}
+
+.tr-md .tr-mermaid-err {
+	padding: 6px 12px;
+	border-top: 1px solid color-mix(in oklch, var(--err) 40%, var(--border));
+	background: color-mix(in oklch, var(--err) 8%, transparent);
+	color: var(--err);
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+}
+
+/* ---- in-app image & diagram lightbox ---- */
+
+.tr-lightbox {
+	position: fixed;
+	inset: 0;
+	z-index: 900;
+	display: flex;
+	flex-direction: column;
+	background: color-mix(in oklch, var(--bg) 88%, transparent);
+	backdrop-filter: blur(8px);
+}
+
+.tr-lightbox-bar {
+	flex: none;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 10px 16px;
+	border-bottom: 1px solid var(--border);
+	background: var(--panel);
+}
+
+.tr-lightbox-title {
+	font-family: var(--font-mono);
+	font-size: 12px;
+	color: var(--fg-muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.tr-lightbox-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.tr-lightbox-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	height: 28px;
+	padding: 0 9px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-raised);
+	color: var(--fg-muted);
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+	cursor: pointer;
+}
+
+.tr-lightbox-btn:hover {
+	color: var(--fg);
+	border-color: var(--border-strong);
+	background: var(--bg-overlay);
+}
+
+.tr-lightbox-stage {
+	flex: 1;
+	min-height: 0;
+	overflow: auto;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 24px;
+}
+
+.tr-lightbox-stage--fit .tr-lightbox-img {
+	max-width: 100%;
+	max-height: 100%;
+	object-fit: contain;
+	border-radius: var(--radius);
+	border: 1px solid var(--border);
+}
+
+.tr-lightbox-stage--actual {
+	align-items: flex-start;
+	justify-content: flex-start;
+}
+
+.tr-lightbox-stage--actual .tr-lightbox-img {
+	max-width: none;
+	max-height: none;
+	margin: auto;
+}
+
+.tr-lightbox-stage--wide {
+	align-items: flex-start;
+	justify-content: flex-start;
+}
+
+.tr-lightbox-stage--wide .tr-lightbox-img {
+	width: 150%;
+	max-width: none;
+	height: auto;
+	margin: auto;
+}
+
+.tr-lightbox-svg {
+	padding: 20px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	background: var(--panel);
+	max-width: 100%;
+}
+
+.tr-lightbox-stage--fit .tr-lightbox-svg svg {
+	max-width: 90vw;
+	max-height: 80vh;
+	width: auto;
+	height: auto;
+}
+
+.tr-lightbox-stage--actual .tr-lightbox-svg svg {
+	min-width: 90vw;
+	height: auto;
+}
+
+.tr-lightbox-stage--wide .tr-lightbox-svg svg {
+	min-width: 140vw;
+	height: auto;
 }
 
 /* Math is native MathML (see transcript/math.ts): it must opt out of the

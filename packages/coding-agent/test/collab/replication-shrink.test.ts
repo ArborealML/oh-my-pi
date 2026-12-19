@@ -301,6 +301,62 @@ describe("serializeReplicatedEntry (#11433)", () => {
 			message: { blob: { id: "m5", self: expect.stringContaining("cyclic reference elided for collab session") } },
 		});
 	});
+
+	it("preserves intact image blocks when shrinking sibling text fits the frame ceiling", () => {
+		const validPng = "A".repeat(200 * 1024);
+		const entry: ReplicatedEntry = {
+			type: "message",
+			id: "img-keep",
+			parentId: null,
+			timestamp: "2026-09-13T00:00:00Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-img-1",
+				toolName: "read",
+				isError: false,
+				timestamp: 0,
+				content: [
+					{ type: "text", text: "x".repeat(2 * MiB) },
+					{ type: "image", mimeType: "image/png", data: validPng } satisfies ImageContent,
+				],
+			},
+		};
+		const shrunk = bound(entry);
+		expectBounded(shrunk);
+		expect(shrunk.type).toBe("message");
+		if (shrunk.type === "message" && shrunk.message.role === "toolResult") {
+			const img = shrunk.message.content.find(b => b.type === "image");
+			expect(img).toEqual({ type: "image", mimeType: "image/png", data: validPng });
+		}
+	});
+
+	it("replaces an oversized image block with a readable placeholder instead of corrupting base64", () => {
+		const giantPng = "B".repeat(2 * MiB);
+		const entry: ReplicatedEntry = {
+			type: "message",
+			id: "img-omit",
+			parentId: null,
+			timestamp: "2026-09-13T00:00:00Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-img-2",
+				toolName: "read",
+				isError: false,
+				timestamp: 0,
+				content: [{ type: "image", mimeType: "image/png", data: giantPng } satisfies ImageContent],
+			},
+		};
+		const shrunk = bound(entry);
+		expectBounded(shrunk);
+		expect(shrunk.type).toBe("message");
+		if (shrunk.type === "message" && shrunk.message.role === "toolResult") {
+			expect(shrunk.message.content.some(b => b.type === "image")).toBe(false);
+			expect(shrunk.message.content[0]).toMatchObject({
+				type: "text",
+				text: expect.stringContaining("image omitted for collab session: image/png"),
+			});
+		}
+	});
 });
 
 describe("serializeReplicatedEvent (#11433)", () => {

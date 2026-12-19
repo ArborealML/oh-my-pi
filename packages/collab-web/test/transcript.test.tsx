@@ -141,3 +141,21 @@ it("mounts only the newest 100 entries and offers the rest", () => {
 	expect(html).not.toContain("message-1-end");
 	expect(html).toContain("show 2 earlier");
 });
+
+it("renders inline assistant images and falls back cleanly on corrupt or unsafe image payloads", () => {
+	const okEntry = message(
+		"a-img",
+		assistant([
+			{ type: "text", text: "Here is the plot:" },
+			{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+			{ type: "image", mimeType: "image/svg+xml", data: "PHN2Zz48L3N2Zz4=" },
+			{ type: "image", mimeType: "image/png", data: "truncated\n…[900 chars elided]" },
+		]),
+	);
+	const html = render({ entries: [okEntry] });
+	expect(html).toContain("Here is the plot:");
+	expect(html).toContain('src="data:image/png;base64,iVBORw0KGgo="');
+	expect(html).not.toContain("image/svg+xml;base64");
+	expect(html).toContain("image unavailable (image/svg+xml)");
+	expect(html).toContain("image unavailable (image/png)");
+});

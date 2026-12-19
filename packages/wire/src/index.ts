@@ -49,7 +49,7 @@ export interface ToolCallContent {
 	intent?: string;
 }
 
-export type AssistantContent = TextContent | ThinkingContent | RedactedThinkingContent | ToolCallContent;
+export type AssistantContent = TextContent | ImageContent | ThinkingContent | RedactedThinkingContent | ToolCallContent;
 
 export type StopReason = "stop" | "length" | "toolUse" | "error" | "aborted";
 

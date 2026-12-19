@@ -1,6 +1,12 @@
-import { expect, it } from "bun:test";
+import { afterEach, expect, it } from "bun:test";
+import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { type FrozenMarkdownPrefix, Markdown, renderStreamingMarkdown } from "../src/components/transcript/Markdown";
+import { registerMermaidRenderer, upgradeMermaidBlocks } from "../src/components/transcript/mermaid";
+
+afterEach(() => {
+	registerMermaidRenderer(null);
+});
 
 function render(text: string): string {
 	return renderToStaticMarkup(<Markdown text={text} />);
@@ -86,6 +92,8 @@ const STREAM_DOCS = {
 	tables: "| a | b |\n|---|---|\n| 1 | 2 |\n\nend",
 	headings: "# H1\n\ntext\n\nSetext\n===\n\n---\n\n## H2\n\nend",
 	"display math": "Intro\n\n$$\na\n\nb\n$$\n\ntext\n\n\\[\nx\n\ny\n\\]\n\nend",
+	mermaid: "Intro\n\n```mermaid\ngraph TD\n  A --> B\n```\n\nAfter",
+	images: "Look: ![chart](https://example.com/chart.png \"Demo\")\n\nDone",
 	"unclosed math": `Intro\n\n$$\nx = 1\n\n${PARAGRAPHS}`,
 	references: "See [the docs][d].\n\nMiddle.\n\n[d]: https://example.com\n\nAfter [d].",
 	whitespace: "a\n\n\u00a0\n\nb\n\n \n\nc\n\n\u00a0x\n\nd",
@@ -107,4 +115,66 @@ it("freezes settled blocks, but invalidates them when text is rewritten", () => 
 	expect(prefix.source).toBe(`${PARAGRAPHS}\n\n`);
 	const rewritten = renderStreamingMarkdown("uno\n\ntwo", prefix);
 	expect(`<div class="tr-md">${rewritten.html}</div>`).toBe(render("uno\n\ntwo"));
+});
+
+it("renders safe markdown images, marks host-local paths, and strips unsafe image schemes", () => {
+	const pngData = "data:image/png;base64,iVBORw0KGgo=";
+	const html = render(
+		[
+			`![ok](https://example.com/a.png "Caption")`,
+			`![inline](${pngData})`,
+			`![local](/home/claire/out/diagram.png)`,
+			`![file](file:///tmp/shot.webp)`,
+			`![xss](javascript:alert(1))`,
+			`![svg](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)`,
+		].join("\n\n"),
+	);
+	expect(html).toContain('class="tr-md-img" src="https://example.com/a.png"');
+	expect(html).toContain('<span class="tr-md-img-cap">Caption</span>');
+	expect(html).toContain(`src="${pngData}"`);
+	expect(html).toContain('class="tr-img-local" title="/home/claire/out/diagram.png">local (local file)');
+	expect(html).toContain('class="tr-img-local" title="/tmp/shot.webp">file (local file)');
+	expect(html).not.toContain("javascript:alert");
+	expect(html).not.toContain("image/svg+xml");
+	expect(html).toContain("<p>xss</p>");
+	expect(html).toContain("<p>svg</p>");
+});
+
+it("emits mermaid containers and upgrades settled blocks with SVG, theme updates, and syntax error fallback", async () => {
+	const html = render("```mermaid\ngraph TD\n  A --> B\n```\n\n```mermaid\nbad syntax\n```");
+	expect(html).toContain('class="tr-mermaid" data-mermaid="1"');
+	expect(html).toContain("A --&gt; B");
+
+	const { document } = parseHTML(`<!doctype html><html><body>${html}</body></html>`);
+	const root = document.querySelector(".tr-md") as unknown as HTMLElement;
+	let activeTheme: "dark" | "light" = "dark";
+	const renderedCalls: Array<{ source: string; theme: string }> = [];
+
+	registerMermaidRenderer(
+		async (source, theme) => {
+			renderedCalls.push({ source, theme });
+			if (source.includes("bad syntax")) throw new Error("Parse error on line 1");
+			return `<svg data-theme="${theme}"><text>${source}</text></svg>`;
+		},
+		{ get: () => activeTheme, subscribe: () => () => {} },
+	);
+
+	// Respects maxChildIndex (streaming): only first block upgraded when limit is 1.
+	upgradeMermaidBlocks(root, { maxChildIndex: 1 });
+	await new Promise(resolve => setTimeout(resolve, 0));
+	expect(renderedCalls).toHaveLength(1);
+	expect(root.querySelectorAll(".tr-mermaid-svg")).toHaveLength(1);
+	expect(root.querySelector(".tr-mermaid-svg")?.innerHTML).toContain('data-theme="dark"');
+
+	// Upgrading all renders the second block and surfaces a syntax error without dropping source.
+	upgradeMermaidBlocks(root);
+	await new Promise(resolve => setTimeout(resolve, 0));
+	expect(renderedCalls).toHaveLength(2);
+	expect(root.querySelector(".tr-mermaid-err")?.textContent).toContain("mermaid syntax error: Parse error on line 1");
+
+	// Theme switch re-renders valid diagrams in the new theme.
+	activeTheme = "light";
+	upgradeMermaidBlocks(root);
+	await new Promise(resolve => setTimeout(resolve, 0));
+	expect(root.querySelector(".tr-mermaid-svg")?.innerHTML).toContain('data-theme="light"');
 });

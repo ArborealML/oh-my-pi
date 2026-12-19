@@ -95,20 +95,29 @@ export const MAX_REPLICATED_DEPTH = 1000;
  * Payloads that still exceed the ceiling after it are handled by the typed
  * placeholders in {@link serializeReplicatedEntry} / {@link serializeReplicatedEvent}.
  */
+type ImageShrinkPolicy = "keep" | "omit-oversized";
+
 interface ShrinkPass {
 	stringCap: number;
 	arrayLimit: number;
+	imagePolicy: ImageShrinkPolicy;
 }
 
 const SHRINK_PASSES: readonly ShrinkPass[] = [
-	{ stringCap: 64 * 1024, arrayLimit: 256 },
-	{ stringCap: 16 * 1024, arrayLimit: 128 },
-	{ stringCap: 4 * 1024, arrayLimit: 64 },
-	{ stringCap: 1 * 1024, arrayLimit: 32 },
-	{ stringCap: 256, arrayLimit: 16 },
-	{ stringCap: 256, arrayLimit: 4 },
-	{ stringCap: 64, arrayLimit: 1 },
+	// First try shrinking verbose text/arrays while preserving intact image blocks.
+	{ stringCap: 64 * 1024, arrayLimit: 256, imagePolicy: "keep" },
+	{ stringCap: 64 * 1024, arrayLimit: 256, imagePolicy: "omit-oversized" },
+	{ stringCap: 16 * 1024, arrayLimit: 128, imagePolicy: "omit-oversized" },
+	{ stringCap: 4 * 1024, arrayLimit: 64, imagePolicy: "omit-oversized" },
+	{ stringCap: 1 * 1024, arrayLimit: 32, imagePolicy: "omit-oversized" },
+	{ stringCap: 256, arrayLimit: 16, imagePolicy: "omit-oversized" },
+	{ stringCap: 256, arrayLimit: 4, imagePolicy: "omit-oversized" },
+	{ stringCap: 64, arrayLimit: 1, imagePolicy: "omit-oversized" },
 ];
+
+function isImageContentBlock(src: Record<string, unknown>): src is { type: "image"; data: string; mimeType: string } {
+	return src.type === "image" && typeof src.data === "string" && typeof src.mimeType === "string";
+}
 
 const STRING_ELISION_RESERVE = 80;
 const DEPTH_ELISION_MARKER = "…[deeper levels elided for collab session]";
@@ -198,7 +207,12 @@ interface WalkFrame {
  * elided. Iterative by construction: recursion is what used to turn a deep
  * entry into a `RangeError` instead of an oversized payload.
  */
-function shrinkWalk(root: unknown, stringCap: number, arrayLimit: number): unknown {
+function shrinkWalk(
+	root: unknown,
+	stringCap: number,
+	arrayLimit: number,
+	imagePolicy: ImageShrinkPolicy = "keep",
+): unknown {
 	const stack: WalkFrame[] = [];
 	// Containers on the current path. The previous recursive walk threw on a
 	// cycle; an iterative walk would instead loop forever, so a repeated
@@ -235,6 +249,18 @@ function shrinkWalk(root: unknown, stringCap: number, arrayLimit: number): unkno
 		}
 
 		const src = value as Record<string, unknown>;
+		if (isImageContentBlock(src)) {
+			// Never slice base64 image bytes mid-stream: either preserve the valid image
+			// block intact or replace an oversized image with a clear text placeholder.
+			if (imagePolicy === "keep" || src.data.length <= stringCap) {
+				return { type: "image", data: src.data, mimeType: src.mimeType };
+			}
+			const approxKb = Math.max(1, Math.round((src.data.length * 3) / 4 / 1024));
+			return {
+				type: "text",
+				text: `[image omitted for collab session: ${src.mimeType}, ~${approxKb} KB exceeds collab frame limit]`,
+			};
+		}
 		const withToJSON = value as { toJSON?: (key?: string) => unknown };
 		if (typeof withToJSON.toJSON === "function") {
 			// Own `toJSON` is honored before the walk: `JSON.stringify` calls it
@@ -332,7 +358,7 @@ function shrinkPayloadShape<T>(value: T): { value: T; json: string | null } {
 	const json = jsonUnderCeiling(value);
 	if (json !== null) return { value, json };
 	for (const pass of SHRINK_PASSES) {
-		const shrunk = shrinkWalk(value, pass.stringCap, pass.arrayLimit) as T;
+		const shrunk = shrinkWalk(value, pass.stringCap, pass.arrayLimit, pass.imagePolicy) as T;
 		const shrunkJson = jsonUnderCeiling(shrunk);
 		if (shrunkJson !== null) return { value: shrunk, json: shrunkJson };
 	}
