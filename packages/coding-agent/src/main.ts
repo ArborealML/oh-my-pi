@@ -1749,6 +1749,31 @@ export async function disposeSessionQuietly(session: AgentSession): Promise<void
 	await session.dispose().catch(() => undefined);
 }
 
+function interactiveCompanion(notifs: (InteractiveModeNotify | null)[]) {
+	const token = Bun.env.OMP_BRIDGE_TOKEN;
+	if (token !== undefined) {
+		// The bridge owns this credential. Do not expose it to extensions or their child processes.
+		delete Bun.env.OMP_BRIDGE_TOKEN;
+		return { token, port: Bun.env.OMP_HUB_PORT };
+	}
+
+	// A profile can opt in without exporting its systemd credential to the shell.
+	const root = path.join(getAgentDir(), "companion");
+	const file = path.join(root, "bridge.env");
+	try {
+		const match = /^OMP_BRIDGE_TOKEN=([A-Za-z0-9]{32,256})\r?\n?$/.exec(fsSync.readFileSync(file, "utf8"));
+		if (match) {
+			Bun.env.OMP_COMPANION_ALERT_DIR = path.join(root, "alerts");
+			// Never send the profile credential to a project-configured port.
+			return { token: match[1], port: undefined };
+		}
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+	}
+	notifs.push({ kind: "warn", message: `Companion disabled: cannot read a valid bridge token from ${file}.` });
+	return undefined;
+}
+
 export async function runRootCommand(
 	parsedArgs: Args,
 	rawArgs: string[],
@@ -1833,10 +1858,7 @@ export async function runRootCommand(
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
 		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
-		const bridgeToken = isInteractive ? Bun.env.OMP_BRIDGE_TOKEN : undefined;
-		const companion = bridgeToken === undefined ? undefined : { token: bridgeToken, port: Bun.env.OMP_HUB_PORT };
-		// The bridge owns this credential. Do not expose it to extensions or their child processes.
-		if (companion) delete Bun.env.OMP_BRIDGE_TOKEN;
+		const companion = isInteractive ? interactiveCompanion(notifs) : undefined;
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
