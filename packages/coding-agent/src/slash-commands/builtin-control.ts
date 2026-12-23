@@ -1,4 +1,5 @@
 import { errorMessage } from "@oh-my-pi/pi-utils";
+import { CompanionAlerts } from "../modes/companion-alerts";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -91,6 +92,51 @@ async function runPauseScreen(ctx: InteractiveModeContext): Promise<void> {
 }
 
 export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
+	{
+		name: "notify",
+		icon: "settings",
+		description: "Show or change Companion notifications for this session",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: [
+			{ name: "wait", description: "Questions that need your answer", usage: "on|off" },
+			{ name: "done", description: "Completed turns", usage: "on|off" },
+			{ name: "error", description: "Failed turns", usage: "on|off" },
+			{ name: "seconds", description: "Minimum duration for completed turns", usage: "0–86400" },
+		],
+		handleTui: async ({ args }, runtime) => {
+			const { ctx } = runtime;
+			clearSubmittedText(runtime);
+			const alerts = new CompanionAlerts(message => ctx.showError(message));
+			const fail = (message: string) => {
+				if (runtime.source === "companion") throw new Error(message);
+				ctx.showError(message);
+			};
+			if (!alerts.enabled) return fail("Set OMP_COMPANION_ALERT_DIR for OMP and the hub before using /notify.");
+			const id = ctx.sessionManager.getSessionId();
+			const policy = { ...alerts.policy(id) };
+			if (args.trim()) {
+				const [key, value, extra] = args.trim().split(/\s+/u);
+				if (
+					!extra &&
+					(key === "wait" || key === "done" || key === "error") &&
+					(value === "on" || value === "off")
+				) {
+					policy[key] = value === "on";
+				} else if (!extra && key === "seconds" && value && /^\d+$/u.test(value) && Number(value) <= 86400) {
+					policy.seconds = Number(value);
+				} else return fail("Usage: /notify [wait|done|error on|off] or /notify seconds 0–86400");
+				try {
+					alerts.configure(id, policy);
+				} catch (error) {
+					return fail(errorMessage(error));
+				}
+			}
+			ctx.showStatus(
+				`Notifications: questions ${policy.wait ? "on" : "off"}, errors ${policy.error ? "on" : "off"}, completed turns ${policy.done ? `after ${policy.seconds}s` : "off"}.`,
+			);
+		},
+	},
 	{
 		name: "force",
 		icon: "hammer",

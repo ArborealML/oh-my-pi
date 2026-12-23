@@ -8,6 +8,7 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { ownershipRoot, reserveOwner } from "./companion-ownership";
 import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
 export {
 	isSessionLeaseHeld,
@@ -163,6 +164,14 @@ export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
 }
 
+interface DeleteSessionOptions {
+	historyDbPath?: string;
+	statsDbPath?: string;
+	recapJournalPath?: string;
+	/** The active manager holds this managed session's ownership lock until deletion finishes. */
+	ownedSessionId?: string;
+}
+
 export interface SessionStorage {
 	/**
 	 * `true` when synchronous writes ({@link writeTextSync} and a writer's
@@ -239,10 +248,7 @@ export interface SessionStorage {
 	 * rows from history.db and stats.db (`purgeDeletedSessionRows`), and from
 	 * `recapJournalPath` when the session journals its recaps there.
 	 */
-	deleteSessionWithArtifacts(
-		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
-	): Promise<void>;
+	deleteSessionWithArtifacts(sessionPath: string, options?: DeleteSessionOptions): Promise<void>;
 	/**
 	 * Serialize a synchronous mutation with the backend's writers. File storage
 	 * coordinates across processes when a daemon is running, otherwise only locally.
@@ -262,7 +268,7 @@ export interface SessionStorage {
 	claimSession?(
 		sessionId: string,
 		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean; requireExisting?: boolean },
 	): (() => void) | null;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
@@ -1095,10 +1101,10 @@ export class FileSessionStorage implements SessionStorage {
 	claimSession(
 		sessionId: string,
 		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean; requireExisting?: boolean },
 	): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
-		if (onDisk !== undefined && onDisk !== sessionId) return null;
+		if ((onDisk !== undefined || options?.requireExisting) && onDisk !== sessionId) return null;
 		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, {
 			share: true,
 			managed: options?.managed,
@@ -1109,7 +1115,17 @@ export class FileSessionStorage implements SessionStorage {
 				directories: options?.draftDirectories,
 			},
 		});
-		return lease?.release ?? null;
+		if (!lease) return null;
+		if (!ownershipRoot(this.profile)) return lease.release;
+		try {
+			const current = readSessionHeaderIdSync(sessionPath);
+			if (current === onDisk) return lease.release;
+			lease.release();
+			return null;
+		} catch (error) {
+			lease.release();
+			throw error;
+		}
 	}
 
 	updateSessionOwner(
@@ -1134,11 +1150,45 @@ export class FileSessionStorage implements SessionStorage {
 		return held.length !== 0 || unknown.length !== 0;
 	}
 
+	#reserveDeletion(sessionPath: string, ownedSessionId?: string) {
+		const profile = this.profile ?? getSessionsDir();
+		const root = ownershipRoot(profile);
+		if (!root) return;
+		const id = readSessionHeaderIdSync(sessionPath);
+		if (ownedSessionId !== undefined) {
+			// A managed writer already holds the exclusive SQLite transaction. It
+			// can also retry artifact cleanup when an earlier delete removed its transcript.
+			if (!localLeaseHeld(profile, `session:${ownedSessionId}`)) {
+				throw new SessionLockError(sessionPath, "the managed session ownership was lost");
+			}
+			if (
+				id !== ownedSessionId &&
+				(id !== undefined || fs.lstatSync(sessionPath, { throwIfNoEntry: false }))
+			) {
+				throw new SessionLockError(sessionPath, "the managed session changed");
+			}
+			return;
+		}
+		if (!id) throw new SessionLockError(sessionPath, "cannot verify the session identity");
+		const reservation = reserveOwner(root, id);
+		if (!reservation) throw new SessionLockError(sessionPath, "the managed session is in use");
+		try {
+			if (readSessionHeaderIdSync(sessionPath) !== id) {
+				throw new SessionLockError(sessionPath, "the managed session changed");
+			}
+			return reservation;
+		} catch (error) {
+			reservation.close();
+			throw error;
+		}
+	}
+
 	/**
 	 * Conditionally delete under the same cross-process lock used by the first
 	 * durable append to a draft-only session.
 	 */
 	deleteSessionWithArtifactsIf(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean> {
+		using reservation = this.#reserveDeletion(sessionPath);
 		const deleted = this.withSessionFileLockSync(sessionPath, () => {
 			const content = fs.readFileSync(sessionPath, "utf-8");
 			if (!shouldDelete(content)) return false;
@@ -1165,15 +1215,22 @@ export class FileSessionStorage implements SessionStorage {
 	 */
 	async deleteSessionWithArtifacts(
 		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+		options?: DeleteSessionOptions & {
+			/** Revalidate a remote selection after taking the durable owner lock. */
+			verify?: () => void | Promise<void>;
+		},
 	): Promise<void> {
+		using reservation = this.#reserveDeletion(sessionPath, options?.ownedSessionId);
+		if (options?.verify) {
+			if (!reservation) throw new SessionLockError(sessionPath, "durable ownership is no longer enabled");
+			await options.verify();
+		}
 		// Read the id while the transcript is still here. Rows are purged only
 		// once that transcript is gone, so a failed unlink does not drop
 		// history/stats for a session that is still on disk. A transcript that
-		// is already absent still purges (callers treat ENOENT as success) and
-		// then rethrows, so artifact cleanup does not run for a file this call
-		// did not remove.
-		const sessionId = readSessionHeaderIdSync(sessionPath);
+		// is already absent still purges (callers treat ENOENT as success).
+		// Only the active owner can clean up artifacts without a transcript.
+		const sessionId = readSessionHeaderIdSync(sessionPath) ?? options?.ownedSessionId;
 		let alreadyGone: unknown;
 		try {
 			await this.unlink(sessionPath);
@@ -1183,7 +1240,7 @@ export class FileSessionStorage implements SessionStorage {
 		}
 		// Best-effort: a busy dashboard store never fails the delete itself.
 		purgeDeletedSessionRows(sessionPath, { ...options, sessionId });
-		if (alreadyGone) throw alreadyGone;
+		if (alreadyGone && !options?.ownedSessionId) throw alreadyGone;
 
 		// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
 		const artifactsDir = sessionPath.slice(0, -6);

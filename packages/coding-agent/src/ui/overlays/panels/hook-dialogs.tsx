@@ -78,10 +78,18 @@ export interface HookInputOptions {
 	onTimeout?(): void;
 }
 
+export interface HookTextDialogHandle {
+	text(): string;
+	setText(text: string): void;
+	submit(): void;
+	cancel(): void;
+}
+
 export interface HookInputProps {
 	readonly title: string;
 	readonly placeholder?: string;
 	readonly options?: HookInputOptions;
+	ref?(handle: HookTextDialogHandle): void;
 	onSubmit(value: string): void;
 	onCancel(): void;
 }
@@ -120,6 +128,12 @@ export function HookInput(props: HookInputProps): JSXNode {
 		if (secret) line.set({ text: "", cursor: 0 });
 		props.onSubmit(value);
 	};
+	props.ref?.({
+		text: () => line().text,
+		setText: text => line.set({ text, cursor: text.length }),
+		submit,
+		cancel: props.onCancel,
+	});
 	const submitKey = getKeybindings().keysFor("tui.input.submit")[0] ?? "enter";
 	const placeholder = props.placeholder?.trim() ? props.placeholder : undefined;
 	return (
@@ -260,8 +274,7 @@ export interface HookEditorProps {
 }
 
 /** Attach images (clipboard pastes) and replace the text from outside. */
-export interface HookEditorHandle {
-	setText(text: string): void;
+export interface HookEditorHandle extends HookTextDialogHandle {
 	/** Insert `text` at the caret. */
 	paste(text: string): void;
 	/**
@@ -301,7 +314,10 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 	onCleanup(() => {
 		open = false;
 	});
-	props.ref?.({
+	const handle: HookEditorHandle = {
+		text: () => line().text,
+		submit: () => submit(),
+		cancel: () => cancel(),
 		setText: text => {
 			const value = replaceTabs(text);
 			edit({ text: value, cursor: value.length });
@@ -316,7 +332,7 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 			images.set(next);
 			return formatVisionMarker("image", next.length, dims);
 		},
-	});
+	};
 	/** The text and the images its markers still reference, renumbered by appearance (path pastes land out of order). */
 	const value = (): { text: string; images: readonly ImageContent[] } => {
 		const text = untrack(line).text;
@@ -334,6 +350,7 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 		const { text, images } = value();
 		props.onCancel(text, images);
 	};
+	props.ref?.(handle);
 	/** With `acceptImages`: an empty paste (image-only clipboard) and a paste of image paths attach images. */
 	const pasteImages = (text: string): boolean => {
 		if (!options.acceptImages) return false;

@@ -8,7 +8,7 @@ import type { ExtensionFactory, InputEvent } from "@oh-my-pi/pi-coding-agent/ext
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { cfgContinueShortcuts } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgContinueShortcuts, cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
@@ -76,7 +76,7 @@ async function createHarness(factory: ExtensionFactory) {
 	const controller = new InputController(ctx);
 	ctx.handleQueueCommand = (message, detached) => controller.handleQueueCommand(message, detached);
 	controller.setupKeyHandlers();
-	controller.setupEditorSubmitHandler();
+	const companionSubmit = controller.setupEditorSubmitHandler();
 	const onSubmit = editor.onSubmit;
 	let enterCompletion: Promise<void> | undefined;
 	editor.onSubmit = (text, richText) => {
@@ -117,6 +117,7 @@ async function createHarness(factory: ExtensionFactory) {
 		prompt,
 		blobs,
 		generatedMessages,
+		companionSubmit,
 		press,
 		pressSubmit,
 		draftWithImage,
@@ -128,6 +129,124 @@ async function createHarness(factory: ExtensionFactory) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("interactive native input ingress", () => {
+	it("applies extension input hooks to companion prompts without taking the terminal's draft or image", async () => {
+		const seen: InputEvent[] = [];
+		const h = await createHarness(pi => {
+			pi.on("input", event => {
+				seen.push(event);
+				return event.text === "remote prompt" ? { text: "hook transformed remote prompt" } : undefined;
+			});
+		});
+		h.session.isStreaming = false;
+		h.draftWithImage();
+		const id = h.ctx.sessionManager.getSessionId();
+		await h.companionSubmit("remote prompt", id);
+		expect(seen[0]?.images ?? []).toEqual([]);
+		expect(h.prompt).toHaveBeenCalledWith(
+			"hook transformed remote prompt",
+			expect.objectContaining({ images: undefined }),
+		);
+		expect(h.draft()).toEqual(ORIGINAL);
+		expect(h.editor.text()).toContain("original");
+		await expect(h.companionSubmit("/unregistered-remote-command", id)).rejects.toThrow(
+			"Unknown or invalid slash command",
+		);
+		expect(h.prompt).toHaveBeenCalledTimes(1);
+		await expect(h.companionSubmit("stale prompt", "prior-session")).rejects.toThrow("switched");
+		expect(seen.map(event => event.text)).toEqual(["remote prompt", "/unregistered-remote-command"]);
+	});
+
+	it("keeps companion input out of the terminal's aside draft when a run starts during an input hook", async () => {
+		const g = gate();
+		const h = await createHarness(holdInput(g));
+		cfgSteeringTarget.override(h.ctx.settings, "aside");
+		h.session.isStreaming = false;
+		h.draftWithImage();
+		h.ctx.askBtwWhileWorking = async () => true;
+		const pending = h.companionSubmit("remote request", h.ctx.sessionManager.getSessionId());
+		await g.entered;
+		h.session.isStreaming = true;
+		g.release();
+		await expect(pending).rejects.toThrow("busy");
+		expect(h.prompt).not.toHaveBeenCalled();
+		expect(h.editor.text()).toContain("original");
+		expect(h.draft()).toEqual(ORIGINAL);
+	});
+
+	it.each(["/queue", "=>"])(
+		"%s reports a rejected companion queue without editing the terminal draft",
+		async syntax => {
+			const h = await createHarness(() => {});
+			h.session.isStreaming = false;
+			h.ctx.onInputCallback = vi.fn();
+			h.draftWithImage();
+			h.prompt.mockRejectedValueOnce(new Error("queue was refused"));
+			const id = h.ctx.sessionManager.getSessionId();
+
+			await expect(h.companionSubmit(`${syntax} remote queued prompt`, id)).rejects.toThrow("queue was refused");
+			expect(h.ctx.onInputCallback).not.toHaveBeenCalled();
+			expect(h.editor.expandedText()).toBe('original <IMG id="1" path="local://original.png"/>');
+			expect(h.draft()).toEqual(ORIGINAL);
+		},
+	);
+
+	it("reports a rejected companion skill without parking it in the terminal draft", async () => {
+		using temp = TempDir.createSync("omp-companion-input-skill-");
+		const h = await createHarness(() => {});
+		const filePath = temp.join("SKILL.md");
+		await Bun.write(filePath, "---\nname: review\ndescription: Draft ownership probe\n---\nReview the request.\n");
+		h.ctx.skillCommands.set("skill:review", {
+			name: "review",
+			description: "",
+			filePath,
+			baseDir: temp.path(),
+			source: "test",
+		});
+		h.session.isStreaming = false;
+		h.ctx.renderOptimisticSkillMessage = vi.fn();
+		h.ctx.clearOptimisticSkillMessage = vi.fn();
+		h.session.promptCustomMessage.mockRejectedValueOnce(new Error("skill dispatch was refused"));
+		h.draftWithImage();
+
+		await expect(h.companionSubmit("/skill:review request", h.ctx.sessionManager.getSessionId())).rejects.toThrow(
+			"skill dispatch was refused",
+		);
+		expect(h.ctx.clearOptimisticSkillMessage).toHaveBeenCalledTimes(1);
+		expect(h.editor.expandedText()).toBe('original <IMG id="1" path="local://original.png"/>');
+		expect(h.prompt).not.toHaveBeenCalled();
+	});
+
+	it("leaves new terminal typing intact when a companion plan command is declined", async () => {
+		const h = await createHarness(pi => pi.on("input", () => ({ images: [transformedImage] })));
+		h.session.isStreaming = false;
+		const decision = gate();
+		h.ctx.handlePlanModeCommand = async () => {
+			await decision.hold();
+			return false;
+		};
+		h.draftWithImage();
+		const submitted = h.companionSubmit("/plan remote request", h.ctx.sessionManager.getSessionId());
+		await decision.entered;
+		h.editor.insertText(" still typing");
+		const draft = h.editor.expandedText();
+		decision.release();
+		await submitted;
+		expect(h.editor.expandedText()).toBe(draft);
+		expect(h.draft()).toEqual(ORIGINAL);
+	});
+
+	it.each([
+		["/schedule tomorrow", /write the prompt/i],
+		["/stats --no-such-option", /unknown|usage/i],
+	])("reports invalid %s without restoring into or clearing the terminal draft", async (text, error) => {
+		const h = await createHarness(() => {});
+		h.session.isStreaming = false;
+		h.draftWithImage();
+		await expect(h.companionSubmit(text, h.ctx.sessionManager.getSessionId())).rejects.toThrow(error);
+		expect(h.editor.expandedText()).toBe('original <IMG id="1" path="local://original.png"/>');
+		expect(h.draft()).toEqual(ORIGINAL);
+	});
+
 	it("Ctrl+Enter chains partial text/image transforms and restores materialized images after rejection", async () => {
 		const seen: InputEvent[] = [];
 		const h = await createHarness(pi => {

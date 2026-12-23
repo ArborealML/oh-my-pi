@@ -35,6 +35,8 @@ export interface RenderOutputOptions {
 	readonly onError?: (error: unknown) => void;
 	/** Hand keys and pastes to a rows object's `handleInput` (a `ctx.ui.custom` view). */
 	readonly input?: boolean;
+	/** Observe the same painted cells, never render the extension a second time. */
+	readonly onPaint?: (width: number, lines: readonly string[]) => void;
 }
 
 const kExtensionTheme = Symbol("omp.extensionTheme");
@@ -132,7 +134,9 @@ export function RowsCanvas(props: { readonly rows: ExtensionRows; readonly optio
 	const paint = (width: number): readonly string[] => {
 		options?.revision?.();
 		local();
-		return paintRows(rows, width, report);
+		const lines = paintRows(rows, width, report);
+		if (options?.onPaint && !reported) untrack(() => options.onPaint?.(width, lines));
+		return lines;
 	};
 	if (!options?.input || typeof rows.handleInput !== "function") return <canvas paint={paint} />;
 	const deliver = (data: string): boolean => {

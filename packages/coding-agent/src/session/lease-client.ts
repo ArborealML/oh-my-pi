@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -7,6 +8,7 @@ import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
 import { daemonDir, daemonEndpoint } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
+import { ownerBusy, ownershipRoot, reserveOwner } from "./companion-ownership";
 import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
 
@@ -173,6 +175,7 @@ export interface LeaseHandle {
 	release(): void;
 }
 interface HeldLease {
+	reservation?: Database;
 	key: string;
 	profile: string;
 	session?: SessionOwnerInfo;
@@ -284,9 +287,25 @@ export function claimLease(
 		const target = daemonTarget();
 		const client = enrolledBridge(target);
 		assertProfile(profile);
-		const granted = client?.request({ method: "claim", params: { profile, key, session } });
-		if (granted === false) return null;
-		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
+		const root = key.startsWith("session:") ? ownershipRoot(profile) : undefined;
+		const reservation = root ? reserveOwner(root, key.slice("session:".length)) : undefined;
+		if (reservation === null) return null;
+		try {
+			const granted = client?.request({ method: "claim", params: { profile, key, session } });
+			if (granted === false) return null;
+			held = {
+				key,
+				profile,
+				session,
+				reservation,
+				client: granted === true ? client : undefined,
+				refs: 1,
+				rawHolders: 0,
+				share,
+			};
+		} finally {
+			if (!held) reservation?.close();
+		}
 		heldKeys.set(key, held);
 		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
 	}
@@ -312,7 +331,12 @@ export function claimLease(
 				if (!failed.size) failedProfiles.delete(profile);
 			}
 			// A lost connection's claims expire in the daemon unless this process takes them back.
-			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
+			try {
+				if (claim.client && !claim.client.lost)
+					claim.client.request({ method: "release", params: { profile, key } });
+			} finally {
+				claim.reservation?.close();
+			}
 		},
 	};
 }
@@ -355,7 +379,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	let failed = false;
 	// A daemon that just left a request unanswered may hold any of them.
 	if (stalled(daemonTarget().endpoint)) failed = true;
-	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
+	else if (!ids.every(id => heldKeys.get(`session:${id}`)?.profile === profile)) {
 		try {
 			const client = enrolledBridge();
 			const result = client?.request({ method: "probe", params: { profile, ids } });
@@ -364,9 +388,17 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 			failed = true;
 		}
 	}
+	const root = ownershipRoot(profile);
 	for (const [index, id] of ids.entries()) {
-		if (heldKeys.has(`session:${id}`) || remote?.[index]) report.held.push(id);
+		if (heldKeys.get(`session:${id}`)?.profile === profile || remote?.[index]) report.held.push(id);
 		else if (failed) report.unknown.push(id);
+		else if (root) {
+			try {
+				if (ownerBusy(root, id)) report.held.push(id);
+			} catch {
+				report.unknown.push(id);
+			}
+		}
 	}
 	return report;
 }

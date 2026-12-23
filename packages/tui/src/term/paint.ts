@@ -15,7 +15,7 @@ import type { HistoryRowMark } from "../driver/contract";
 import type { CellSize } from "../driver/images/fit";
 import type { ImageRequest, ImageRows, ImageSource } from "../driver/images/store";
 import type { UiKind, UiNode } from "../node";
-import { type Accessor, computed, createRoot, signal } from "../reactive";
+import { type Accessor, computed, createRoot, signal, untrack } from "../reactive";
 import type { Theme } from "../theme/contract";
 
 /** A cell position inside a block. */
@@ -279,6 +279,21 @@ interface CachedNode {
 /** Most sizes cached per node before the oldest is dropped. */
 const MAX_SIZES_PER_NODE = 4;
 
+type PaintObserver = (rows: readonly string[], width: number, height: number | undefined) => void;
+let paintObservers: WeakMap<UiNode, Set<PaintObserver>> | undefined;
+
+/** Observe a node's existing terminal paint without rendering another copy of it. */
+export function observePaint(node: UiNode, observe: PaintObserver): () => void {
+	const registry = (paintObservers ??= new WeakMap());
+	let observers = registry.get(node);
+	if (!observers) registry.set(node, (observers = new Set()));
+	observers.add(observe);
+	return () => {
+		observers.delete(observe);
+		if (observers.size === 0) registry.delete(node);
+	};
+}
+
 /**
  * Paint `node` at a size in `env`, through its per-size cache. Painting a
  * node whose kind has no painter throws: every kind must be covered.
@@ -319,7 +334,14 @@ export function paintNode(env: PaintEnvironment, node: UiNode, width: number, he
 		}));
 		cache.entries.set(size, entry);
 	}
-	return entry.block();
+	const block = entry.block();
+	const observers = paintObservers?.get(node);
+	if (observers) {
+		untrack(() => {
+			for (const observe of observers) observe(block.rows, width, height);
+		});
+	}
+	return block;
 }
 
 /** Drop every cached block of `node`. */

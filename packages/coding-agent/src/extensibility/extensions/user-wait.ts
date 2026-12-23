@@ -22,8 +22,8 @@ type Method = (...args: unknown[]) => unknown;
 
 /**
  * `ui` with each dialog run through `track`, unless its options give it a deadline (`ask.timeout`): such a dialog
- * settles on its own and the agent goes on, possibly with nobody at the machine, so its time stays the agent's. Every
- * other member passes through. Members are read from `ui` on every access, so one it replaces later is the one called.
+ * settles on its own and the agent goes on, possibly with nobody at the machine. A custom view only counts as a
+ * user wait if its caller opts in. Other members pass through. Members are read from `ui` on every access.
  */
 export function trackUserWaits(ui: ExtensionUIContext, track: UserWaitTracker): ExtensionUIContext {
 	// Wrappers keep their identity while the member they wrap does.
@@ -35,10 +35,12 @@ export function trackUserWaits(ui: ExtensionUIContext, track: UserWaitTracker): 
 			const cached = methods.get(property);
 			if (cached?.value === value) return cached.method;
 			const method: Method = Object.hasOwn(DIALOGS, property)
-				? (...args) =>
-						args.some(arg => isRecord(arg) && typeof arg.timeout === "number" && arg.timeout > 0)
-							? value.apply(target, args)
-							: track(() => value.apply(target, args))
+				? (...args) => {
+						const options = args[1];
+						const passiveCustom = property === "custom" && !(isRecord(options) && options.humanWait === true);
+						const timed = args.some(arg => isRecord(arg) && typeof arg.timeout === "number" && arg.timeout > 0);
+						return passiveCustom || timed ? value.apply(target, args) : track(() => value.apply(target, args));
+					}
 				: value.bind(target);
 			methods.set(property, { value: value as Method, method });
 			return method;

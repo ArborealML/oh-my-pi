@@ -160,6 +160,8 @@ export interface Host {
 	 * plain terminal, where a history replay already starts at the end.
 	 */
 	renew(): void;
+	/** False while the terminal is handed to an external program or stopping (reactive). */
+	readonly inputAvailable: boolean;
 	/** Route `event` to the focused node as if the terminal sent it (a paste the app recovered itself). */
 	dispatch(event: InputEvent): void;
 	/** Whether the terminal advertises TSP feature `name` (reactive; always false in the terminal renderer). */
@@ -571,6 +573,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	};
 
 	let renderer: Renderer;
+	const inputAvailable = signal(true);
+	let handoffs = 0;
 	const host: Host = {
 		get native() {
 			revision();
@@ -586,10 +590,21 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		replayHistory: options => renderer.replayHistory(options),
 		redescribe: node => renderer.redescribe(node),
 		renew: () => renderer.renew(),
+		get inputAvailable() {
+			return inputAvailable();
+		},
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),
-		suspend: run => renderer.suspend(run),
+		async suspend(run) {
+			handoffs++;
+			inputAvailable.set(false);
+			try {
+				return await renderer.suspend(run);
+			} finally {
+				if (--handoffs === 0 && !stopped) inputAvailable.set(true);
+			}
+		},
 		requestFrame: () => renderer.requestFrame(),
 		presentNow: () => renderer.presentNow(),
 		onFrame(listener) {
@@ -608,6 +623,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		async stop() {
 			if (stopped) return driver.stop();
 			stopped = true;
+			inputAvailable.set(false);
 			watchdog.stop();
 			cancelConfirmation?.();
 			debug?.stop();

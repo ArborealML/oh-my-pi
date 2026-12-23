@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
@@ -66,6 +66,21 @@ function expectNoStrandedInput(session: AgentSession, handled: number) {
 }
 
 describe("AgentSession prompt admission racing abort", () => {
+	it("rejects caller-owned input without handing it to the host editor for recovery", async () => {
+		const { session, dropped, handled } = create([{ content: ["must not run"] }]);
+		const normalization = holdImageNormalization();
+		const racing = session
+			.prompt("caller-owned input", { images: [IMAGE], notifyOnDrop: false, throwOnDrop: true })
+			.catch((error: unknown) => error);
+		await normalization.reached;
+		await session.abort(interrupt);
+		normalization.release();
+
+		expect(await racing).toBeInstanceOf(PromptDroppedError);
+		expect(dropped).toEqual([]);
+		expect(handled()).toBe(0);
+	});
+
 	it.each([false, true])("drops a prompt (streaming: %p) when abort lands mid-normalization", async streaming => {
 		const turn = hold();
 		const { session, dropped, handled } = create([turn.respond, { content: ["should not run"] }]);

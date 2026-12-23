@@ -82,6 +82,18 @@ async function submit(input: Partial<SubmittedUserInput>, mode = createMode(), s
 }
 
 describe("submitInteractiveInput", () => {
+	it("does not turn a companion send into queued input when a run starts before dispatch", async () => {
+		const { session, mode } = await submit(
+			{ source: "companion" },
+			createMode(),
+			createSession(async () => {
+				throw new Error("busy");
+			}, true),
+		);
+		expect(session.prompt).toHaveBeenCalledWith("hello", { notifyOnDrop: false, throwOnDrop: true });
+		expect(mode.showError).toHaveBeenCalledWith("busy");
+		expect(mode.restoreDroppedPrompt).not.toHaveBeenCalled();
+	});
 	it("routes already-started continue shortcuts to session.resume instead of a prompt", async () => {
 		const { mode, session, input } = await submit(
 			{ text: ".", started: true, resume: true },

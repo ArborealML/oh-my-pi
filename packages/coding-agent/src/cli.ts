@@ -619,6 +619,15 @@ export async function runCli(argv: string[]): Promise<void> {
 	// though Bun reports import.meta.main as false. SDK importers are not hosts.
 	if (isProcessEntry || (!Bun.isMainThread && isWorker)) declareWorkerHostEntry();
 
+	if (isProcessEntry && resolvedArgv[0] === "--companion-lifecycle") {
+		installSqliteLockShim();
+		// Keep the managed session graph out of ordinary CLI startup.
+		const { runCompanionLifecycle } = await import("./session/companion-lifecycle");
+		return runCompanionLifecycle(resolvedArgv.slice(1), async () => {
+			await Promise.all([setFullProcessName(), installNetworkBootstrap()]);
+		});
+	}
+
 	// Worker-thread entry dispatch must run before the first `await`: the
 	// stats sync worker's buffering onmessage handler is installed in the
 	// synchronous prefix of `runWorkerEntrypoint`, and Bun flushes the

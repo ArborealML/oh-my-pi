@@ -146,11 +146,15 @@ export type SubmittedUserInput = {
 	streamingBehavior?: "steer" | "followUp";
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: PromptFollowUp[];
+	/** This draft never belonged to the terminal editor. */
+	source?: "companion";
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
 	started: boolean;
 };
+
+export type QueueCommandInput = Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks" | "source">;
 
 /** A dialog that hands typing to the composer: registered by the ExtensionUiController approval, form and ask presenters, read by InputController's image and HTML paste routing. */
 export interface ComposerOwner {
@@ -381,6 +385,8 @@ export interface InteractiveModeInitOptions {
 	clearInitialTerminalHistory?: boolean;
 	/** Opt into hosting when the caller owns outer startup readiness and shutdown. */
 	autoStartCollab?: boolean;
+	companion?: { token: string; port: string | undefined };
+	companionReady?: () => void;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
 	/** Host-owned work that can wait until the live composer has had time to handle input. */
@@ -1155,13 +1161,10 @@ export interface InteractiveModeContext {
 	handleImagePathPaste(path: string): Promise<void>;
 	/**
 	 * Queue a message for delivery only after the active agent turn would stop.
-	 * `detached` is a submission whose draft already left the editor: its attachments
-	 * are queued and its text is restored if queueing fails.
+	 * `submission` carries input outside the editor. Only terminal input returns
+	 * to the editor if queueing fails.
 	 */
-	handleQueueCommand(
-		message: string,
-		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-	): Promise<void>;
+	handleQueueCommand(message: string, submission?: QueueCommandInput): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
 	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;

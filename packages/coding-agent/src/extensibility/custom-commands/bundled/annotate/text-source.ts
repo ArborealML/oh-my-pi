@@ -129,7 +129,7 @@ export async function selectSessionTextReviewSource(
 				},
 				onCancel: () => done(undefined),
 			}),
-		{ overlay: true, fullscreen: true },
+		{ overlay: true, fullscreen: true, humanWait: true },
 	);
 	return selection ? sourceFromSelection(ctx, selection, latest?.id) : undefined;
 }

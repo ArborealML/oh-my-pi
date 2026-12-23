@@ -144,7 +144,7 @@ async function showAnnotationReview<T>(
 					jsx(AnnotationReview, { model: review }),
 				);
 			},
-			{ overlay: true, fullscreen: true },
+			{ overlay: true, fullscreen: true, humanWait: true },
 		);
 	} finally {
 		review?.dispose();

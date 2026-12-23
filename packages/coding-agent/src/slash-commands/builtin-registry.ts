@@ -236,7 +236,9 @@ async function dispatchBuiltinSlashCommand(
 	// Collab guests run a read-mostly replica: session-mutating builtins are
 	// host-only; the allowlist covers purely local/read-only commands.
 	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
-		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
+		const message = `/${command.name} is host-only during a collab session`;
+		if (runtime.source === "companion") throw new Error(message);
+		runtime.ctx.showStatus(message);
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {
 			restoreDetachedDraft(
@@ -251,7 +253,9 @@ async function dispatchBuiltinSlashCommand(
 		return true;
 	}
 	// A focused view runs the same handler as main; session-scoped handlers act on the viewed session.
-	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
+	if (command.handleTui) {
+		return promptOrConsumed(await command.handleTui(parsed, runtime), runtime.source, parsed.name);
+	}
 	if (command.handle) {
 		// No TUI-specific override: adapt the text-mode `handle`, routing output
 		// through `ctx.showStatus` and clearing the editor after the call.
@@ -259,7 +263,7 @@ async function dispatchBuiltinSlashCommand(
 		const session = focused ? ctx.commandSession() : ctx.session;
 		const result = session && (await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, session)));
 		clearSubmittedText(runtime);
-		return promptOrConsumed(result);
+		return promptOrConsumed(result, runtime.source, parsed.name);
 	}
 	return false;
 }
@@ -285,8 +289,14 @@ function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: Agent
 	};
 }
 
-function promptOrConsumed(result: SlashCommandResult | void): string | true {
-	return result && "prompt" in result ? result.prompt : true;
+function promptOrConsumed(
+	result: SlashCommandResult | void,
+	source: TuiSlashCommandRuntime["source"],
+	name: string,
+): string | true {
+	if (result && "prompt" in result) return result.prompt;
+	if (result?.failed && source === "companion") throw new Error(`/${name} failed.`);
+	return true;
 }
 
 /** Look up a unified spec by name or alias. Used by the ACP dispatcher. */

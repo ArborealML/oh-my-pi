@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `OMP_BRIDGE_TOKEN` to connect an interactive terminal to a local OMP Companion hub for remote prompts, slash commands and supported decisions.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

@@ -1,0 +1,575 @@
+import { expect, it } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { CompanionAlerts } from "../src/modes/companion-alerts";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { UiNode } from "@oh-my-pi/pi-tui";
+import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
+import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
+import { initTheme } from "../src/ui/theme/service";
+import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
+
+interface StateFrame {
+	type: "state";
+	state: {
+		session: { id: string; busy: boolean };
+		revision: string;
+		commands: string[];
+		decision?: { id: string; options: string[]; wait?: string };
+		notice?: string;
+		stream: string;
+		messages: { role: string; text: string }[];
+	};
+}
+
+type Frame =
+	| StateFrame
+	| { type: "result"; id: string; request: string; error?: string }
+	| { type: "stream"; id: string; stream: string };
+
+function link(submit: (text: string) => Promise<void>) {
+	const token = "TestCompanionBearerToken0123456789012345";
+	let peer: Bun.ServerWebSocket<undefined> | undefined;
+	let frames: Frame[] = [];
+	const received: Frame[] = [];
+	const transitionViewed = Promise.withResolvers<void>();
+	let arrived = Promise.withResolvers<void>();
+	const server = Bun.serve<undefined>({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request, server) {
+			if (
+				new URL(request.url).pathname !== "/v2/bridge" ||
+				request.headers.get("origin") !== null ||
+				request.headers.get("authorization") !== `Bearer ${token}`
+			) {
+				return new Response(null, { status: 403 });
+			}
+			if (!server.upgrade(request)) return new Response(null, { status: 400 });
+		},
+		websocket: {
+			open(socket) {
+				peer = socket;
+			},
+			message(_socket, message) {
+				if (typeof message !== "string") throw new Error("Bridge sent a binary frame");
+				const frame = JSON.parse(message) as Frame;
+				frames.push(frame);
+				received.push(frame);
+				arrived.resolve();
+				arrived = Promise.withResolvers<void>();
+			},
+		},
+	});
+	const session = {
+		id: "first",
+		project: "/test",
+		title: "First session",
+		busy: false,
+		terminalOnly: false,
+		transitioning: false,
+		transcriptEpoch: 0,
+		navigation: 0,
+		messages: [] as AgentMessage[],
+		partial: null as AgentMessage | null,
+	};
+	const commands = ["name"];
+	const bridge = new CompanionBridge(
+		{ port: server.port!, token },
+		{
+			view: () => {
+				if (session.transitioning) transitionViewed.resolve();
+				return session;
+			},
+			commands: () => commands,
+			submit,
+			mask: text => text,
+		},
+	);
+	bridge.start();
+	const next = async <T extends Frame["type"]>(type: T, where?: (frame: Extract<Frame, { type: T }>) => boolean) => {
+		while (true) {
+			const index = frames.findIndex(
+				frame => frame.type === type && (!where || where(frame as Extract<Frame, { type: T }>)),
+			);
+			if (index !== -1) return frames.splice(index, 1)[0] as Extract<Frame, { type: T }>;
+			await arrived.promise;
+		}
+	};
+	return {
+		bridge,
+		commands,
+		session,
+		next,
+		received,
+		transitionViewed: transitionViewed.promise,
+		send: (action: object) => peer!.send(JSON.stringify(action)),
+		reconnect: () => {
+			frames = [];
+			peer!.close(1012);
+		},
+		close: () => {
+			bridge.close();
+			server.stop(true);
+		},
+	};
+}
+
+it("publishes one terminal-owned decision, accepts only the first answer, and retains the next decision on reconnect", async () => {
+	const connection = link(async () => {});
+	try {
+		await connection.next("state");
+		const answers: (number | null)[] = [];
+		const release = connection.bridge.presentDialog({
+			title: "Pick one",
+			options: ["First", "Second"],
+			answer: index => {
+				answers.push(index);
+				release();
+			},
+		});
+		const first = (await connection.next("state", frame => !!frame.state.decision)).state.decision!;
+		const action = { type: "answer", id: "first", decision: first.id };
+		connection.send({ ...action, request: "bad", choice: 2 });
+		expect((await connection.next("result", frame => frame.request === "bad")).error).toBeDefined();
+		connection.send({ ...action, request: "winner", choice: 1 });
+		connection.send({ ...action, request: "loser", choice: 0 });
+		expect((await connection.next("result", frame => frame.request === "winner")).error).toBeUndefined();
+		expect((await connection.next("result", frame => frame.request === "loser")).error).toBeDefined();
+		expect(answers).toEqual([1]);
+
+		const settleFromTerminal = connection.bridge.presentDialog({
+			title: "Confirm",
+			options: ["Yes", "No"],
+			answer: index => {
+				answers.push(index);
+			},
+		});
+		const second = (await connection.next("state", frame => !!frame.state.decision)).state.decision!;
+		connection.reconnect();
+		const replayed = (await connection.next("state")).state.decision;
+		expect(replayed).toEqual(second);
+		expect(second.id).not.toBe(first.id);
+		settleFromTerminal();
+		connection.send({ ...action, decision: second.id, request: "terminal-won", choice: null });
+		expect((await connection.next("result", frame => frame.request === "terminal-won")).error).toBeDefined();
+		expect(answers).toEqual([1]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("keeps an unchanged custom wait usable after rejected paste and does not reuse a delivered decision", async () => {
+	initTheme();
+	const connection = link(async () => {});
+	const ctx = createInteractiveModeContext();
+	const terminal = memoryTerminal({ columns: 50, rows: 16 });
+	const abort = new AbortController();
+	let view: Promise<void> | undefined;
+	try {
+		await ctx.shell.start({ native: false, theme: currentTheme, driver: terminal.options });
+		const controller = new ExtensionUiController(ctx, () => connection.bridge);
+		const control = new UiNode("editor", { text: "Fixed label" });
+		const mounted = Promise.withResolvers<void>();
+		view = controller.showHookCustom<void>(() => new UiNode("col", { children: [control] }), {
+			overlay: true,
+			humanWait: true,
+			signal: abort.signal,
+			onHandle: () => {
+				ctx.shell.focus(control);
+				mounted.resolve();
+			},
+		});
+		await mounted.promise;
+		const delivered: string[] = [];
+		// A newer interceptor consumes input without changing a pixel or reaching the surface's input observer.
+		ctx.shell.interceptInput(event => {
+			if (event.type !== "paste") return false;
+			delivered.push(event.paste.text);
+			if (event.paste.text === "next") throw new Error("Already processed");
+			return true;
+		});
+		const decision = (await connection.next("state", frame => !!frame.state.decision)).state.decision!;
+		const answer = { type: "answer", id: "first", decision: decision.id, choice: decision.options.indexOf("Paste") };
+		connection.send({ ...answer, request: "bad-paste", text: "\x1b[31m" });
+		expect((await connection.next("result", frame => frame.request === "bad-paste")).error).toMatch(/plain text/i);
+		connection.send({ ...answer, request: "valid-paste", text: "once" });
+		connection.send({ ...answer, request: "duplicate-paste", text: "twice" });
+		expect((await connection.next("result", frame => frame.request === "valid-paste")).error).toBeUndefined();
+		expect((await connection.next("result", frame => frame.request === "duplicate-paste")).error).toBeDefined();
+		expect(delivered).toEqual(["once"]);
+
+		const next = (
+			await connection.next("state", frame => !!frame.state.decision && frame.state.decision.id !== decision.id)
+		).state.decision!;
+		expect(next.wait).toBe(decision.id);
+		connection.send({ ...answer, decision: next.id, request: "next-paste", text: "next" });
+		connection.send({ ...answer, decision: next.id, request: "repeat-after-throw", text: "next" });
+		expect((await connection.next("result", frame => frame.request === "next-paste")).error).toMatch(
+			/already processed/i,
+		);
+		expect((await connection.next("result", frame => frame.request === "repeat-after-throw")).error).toMatch(
+			/no longer open/i,
+		);
+		expect(delivered).toEqual(["once", "next"]);
+	} finally {
+		abort.abort();
+		await view?.catch(() => undefined);
+		ctx.shell.overlays.closeAll();
+		await ctx.shell.stop();
+		ctx.shell.surface.dispose();
+		connection.close();
+	}
+});
+
+it("keeps a remotely edited form open when terminal navigation stales the field", async () => {
+	initTheme();
+	const connection = link(async () => {});
+	const ctx = createInteractiveModeContext();
+	const terminal = attachTerminal(ctx);
+	const abort = new AbortController();
+	try {
+		const controller = new ExtensionUiController(ctx, () => connection.bridge);
+		const result = controller.showDeclinableFormDialog(
+			`<form><label>Message<input name="message" value="local"></label>
+			<label>Title<input name="title" value="original"></label></form>`,
+			{ signal: abort.signal },
+		);
+		const home = (await connection.next("state", frame => !!frame.state.decision)).state.decision!;
+		const answer = (
+			decision: NonNullable<StateFrame["state"]["decision"]>,
+			request: string,
+			label: string,
+			text?: string,
+		) => {
+			const choice = decision.options.findIndex(option => option.split("\n", 1)[0] === label);
+			expect(choice).toBeGreaterThanOrEqual(0);
+			connection.send({ type: "answer", id: "first", decision: decision.id, request, choice, text });
+			return connection.next("result", frame => frame.request === request);
+		};
+		expect((await answer(home, "open-message", "Message")).error).toBeUndefined();
+		const message = (await connection.next("state", frame => frame.state.decision?.options.length === 1)).state
+			.decision!;
+		terminal.press("tab");
+		expect((await answer(message, "stale-message", "Submit", "must not be written")).error).toBeDefined();
+		const recovered = (
+			await connection.next(
+				"state",
+				frame => !!frame.state.decision?.options.some(option => option.startsWith("Title\n")),
+			)
+		).state.decision!;
+		expect((await answer(recovered, "open-title", "Title")).error).toBeUndefined();
+		const title = (await connection.next("state", frame => frame.state.decision?.options.length === 1)).state
+			.decision!;
+		expect((await answer(title, "edit-title", "Submit", "remote")).error).toBeUndefined();
+		const form = (
+			await connection.next(
+				"state",
+				frame => !!frame.state.decision?.options.some(option => option === "Title\nremote"),
+			)
+		).state.decision!;
+		expect((await answer(form, "submit-form", "Submit")).error).toBeUndefined();
+		expect(await result).toEqual({ data: { message: "local", title: "remote" } });
+	} finally {
+		abort.abort();
+		connection.close();
+	}
+});
+
+it("rejects simultaneous submits and correlates old-session results without replaying accepted input", async () => {
+	const pending = Promise.withResolvers<void>();
+	const submitted: string[] = [];
+	const connection = link(text => {
+		submitted.push(text);
+		return pending.promise;
+	});
+	try {
+		const { state } = await connection.next("state");
+		const submit = { type: "submit", id: "first", revision: state.revision };
+		connection.send({ ...submit, request: "accepted", text: "switch here" });
+		connection.send({ ...submit, request: "busy", text: "must not run" });
+		expect((await connection.next("result", frame => frame.request === "busy")).error).toMatch(/busy/i);
+		connection.session.id = "second";
+		pending.resolve();
+		expect(await connection.next("result", frame => frame.request === "accepted")).toEqual({
+			type: "result",
+			id: "first",
+			request: "accepted",
+		});
+		await connection.next("state", frame => frame.state.session.id === "second");
+		connection.reconnect();
+		expect((await connection.next("state")).state.session.id).toBe("second");
+		connection.send({ ...submit, request: "stale", text: "stale session" });
+		expect((await connection.next("result", frame => frame.request === "stale")).error).toMatch(/switch/i);
+		expect(submitted).toEqual(["switch here"]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("bounds the public transcript, omits hidden messages, and marks terminal-only input as busy", async () => {
+	const connection = link(async () => {});
+	try {
+		await connection.next("state");
+		for (let i = 0; i < 240; i++) {
+			connection.session.messages.push({ role: "user", content: `${i}:${"界".repeat(8_200)}`, timestamp: i });
+		}
+		connection.session.messages.push({
+			role: "custom",
+			customType: "private",
+			content: "hidden-hook-data",
+			display: false,
+			timestamp: 240,
+		});
+		connection.commands.push("new-extension-command");
+		connection.bridge.commandsChanged();
+		const finish = connection.bridge.presentDialog();
+		const { state } = await connection.next("state", frame => frame.state.session.busy);
+		expect(state.notice).toMatch(/terminal/i);
+		expect(state.decision).toBeUndefined();
+		expect(state.commands).toContain("new-extension-command");
+		expect(state.messages[0]?.text).toMatch(/omitted/i);
+		expect(state.messages.at(-1)?.text).toMatch(/^239:界+…$/u);
+		expect(JSON.stringify(state.messages)).not.toContain("hidden-hook-data");
+		expect(Buffer.byteLength(JSON.stringify(state.messages))).toBeLessThan(540_000);
+		finish();
+		await connection.next("state", frame => !frame.state.session.busy);
+	} finally {
+		connection.close();
+	}
+});
+
+it("mirrors human steering but not synthetic or agent steering", async () => {
+	const connection = link(async () => {});
+	try {
+		connection.session.messages.push(
+			{ role: "user", content: "human steering text", timestamp: 1, steering: true, attribution: "user" },
+			{ role: "user", content: "agent steering text", timestamp: 2, steering: true, attribution: "agent" },
+			{ role: "user", content: "synthetic steering text", timestamp: 3, synthetic: true },
+		);
+		expect((await connection.next("state")).state.messages).toEqual([{ role: "user", text: "human steering text" }]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("keeps the outgoing transcript when the agent clears it before adopting the next session ID", async () => {
+	const connection = link(async () => {});
+	try {
+		connection.session.messages.push({ role: "user", content: "outgoing transcript", timestamp: 1 });
+		await connection.next("state");
+		connection.session.transitioning = true;
+		connection.session.messages = [];
+		connection.bridge.changed();
+		await connection.transitionViewed;
+		connection.session.id = "next";
+		connection.session.transitioning = false;
+		connection.bridge.changed();
+		await connection.next("state", frame => frame.state.session.id === "next");
+		expect(connection.received.filter(frame => frame.type === "state" && frame.state.session.id === "first")).toEqual(
+			[
+				expect.objectContaining({
+					state: expect.objectContaining({ messages: [{ role: "user", text: "outgoing transcript" }] }),
+				}),
+			],
+		);
+	} finally {
+		connection.close();
+	}
+});
+
+it("leaves a user-owned terminal picker unanswerable remotely", async () => {
+	initTheme();
+	const connection = link(async () => {});
+	const ctx = createInteractiveModeContext();
+	const terminal = attachTerminal(ctx);
+	try {
+		await connection.next("state");
+		const controller = new ExtensionUiController(ctx, () => connection.bridge);
+		const selected = controller.showHookSelector("Unsaved terminal input", ["Keep", "Discard"], undefined, {
+			kind: "user",
+		});
+		const { state } = await connection.next("state", frame => frame.state.session.busy);
+		terminal.press("enter");
+		expect(await selected).toBe("Keep");
+		expect(state.decision).toBeUndefined();
+		expect(state.notice).toMatch(/terminal/i);
+	} finally {
+		connection.close();
+	}
+});
+
+it("can submit after a custom overlay is closed even before the extension calls done", async () => {
+	initTheme();
+	const accepted: string[] = [];
+	const connection = link(async text => {
+		accepted.push(text);
+	});
+	const ctx = createInteractiveModeContext();
+	attachTerminal(ctx);
+	const controller = new ExtensionUiController(ctx, () => connection.bridge);
+	const mounted = Promise.withResolvers<() => void>();
+	let done: (() => void) | undefined;
+	const result = controller.showHookCustom<void>(
+		(_ui, _theme, _keys, settle) => {
+			done = settle;
+			return new UiNode("text", { text: "Extension overlay" });
+		},
+		{ overlay: true, onHandle: handle => mounted.resolve(() => handle.close()) },
+	);
+	try {
+		const close = await mounted.promise;
+		const { state: open } = await connection.next("state", frame => frame.state.session.busy);
+		close();
+		connection.send({
+			type: "submit",
+			id: "first",
+			revision: open.revision,
+			request: "stale-overlay",
+			text: "old prompt",
+		});
+		expect((await connection.next("result", frame => frame.request === "stale-overlay")).error).toMatch(/changed/);
+		const { state } = await connection.next(
+			"state",
+			frame => !frame.state.session.busy && frame.state.revision !== open.revision,
+		);
+		connection.send({
+			type: "submit",
+			id: "first",
+			revision: state.revision,
+			request: "after-close",
+			text: "next prompt",
+		});
+		expect((await connection.next("result", frame => frame.request === "after-close")).error).toBeUndefined();
+		expect(accepted).toEqual(["next prompt"]);
+	} finally {
+		done?.();
+		await result;
+		connection.close();
+	}
+});
+
+it("sends coalesced absolute text without private thinking and clears partial text in the completed state", async () => {
+	const connection = link(async () => {});
+	try {
+		await connection.next("state");
+		const message = assistantMessage([{ type: "thinking", thinking: "private reasoning" }]);
+		connection.session.partial = message;
+		const text = { type: "text" as const, text: "" };
+		message.content.push(text);
+		for (const delta of ["the ", "answer ", "is here"]) {
+			text.text += delta;
+			connection.bridge.onSessionEvent({
+				type: "message_update",
+				message,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta, partial: message },
+			});
+		}
+		expect(await connection.next("stream")).toEqual({ type: "stream", id: "first", stream: "the answer is here" });
+		connection.session.partial = null;
+		connection.session.messages.push(message);
+		connection.bridge.onSessionEvent({ type: "message_end", message });
+		const { state } = await connection.next("state");
+		expect(state.stream).toBe("");
+		expect(state.messages).toEqual([{ role: "assistant", text: "the answer is here" }]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("marks a transcript truncated even when only part of the oldest message fits", async () => {
+	const connection = link(async () => {});
+	try {
+		connection.session.messages.push(
+			assistantMessage([
+				{ type: "text", text: "oldest assistant text" },
+				{ type: "toolCall", id: "test", name: "read", arguments: {} },
+			]),
+		);
+		for (let i = 0; i < 199; i++) {
+			connection.session.messages.push({ role: "user", content: `message ${i}`, timestamp: i });
+		}
+		const { state } = await connection.next("state");
+		expect(state.messages[0]?.text).toMatch(/omitted/i);
+		expect(state.messages.at(-1)?.text).toBe("message 198");
+	} finally {
+		connection.close();
+	}
+});
+
+function assistantMessage(content: AssistantMessage["content"]): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "test",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: 1,
+	};
+}
+
+it("refuses a delayed prompt after navigation even before the next published snapshot", async () => {
+	const submitted: string[] = [];
+	const connection = link(async text => {
+		submitted.push(text);
+	});
+	try {
+		const { state } = await connection.next("state");
+		connection.session.navigation++;
+		connection.send({ type: "submit", id: "first", request: "old", text: "stale", revision: state.revision });
+		expect((await connection.next("result")).error).toMatch(/changed/i);
+		const fresh = await connection.next("state", frame => frame.state.revision !== state.revision);
+		connection.send({ type: "submit", id: "first", request: "new", text: "ok", revision: fresh.state.revision });
+		expect((await connection.next("result")).error).toBeUndefined();
+		expect(submitted).toEqual(["ok"]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("persists only final errors and qualifying completions, including time before a retry", () => {
+	using dir = TempDir.createSync("companion-alerts-");
+	const errors: string[] = [];
+	const alerts = new CompanionAlerts(message => errors.push(message), dir.path());
+	const records = () => readdirSync(dir.path()).map(file => JSON.parse(readFileSync(dir.join(file), "utf8")));
+	const end = (stopReason: AssistantMessage["stopReason"], at: number) =>
+		alerts.onEvent("main", { type: "agent_end", messages: [{ ...assistantMessage([]), stopReason }] }, at);
+	alerts.begin("main", 0);
+	end("stop", 14_999);
+	alerts.begin("main", 15_000);
+	end("aborted", 45_000);
+	expect(records()).toEqual([]);
+	alerts.begin("main", 50_000);
+	alerts.onEvent("main", { type: "agent_start" }, 62_000);
+	end("stop", 65_000);
+	end("error", 65_001);
+	expect(
+		records()
+			.map(record => record.kind)
+			.sort(),
+	).toEqual(["done", "error"]);
+	const id = crypto.randomUUID();
+	alerts.present("main", id);
+	expect(records().find(record => record.id === id)).toMatchObject({ session: "main", kind: "wait" });
+	alerts.resolve(id);
+	expect(records().some(record => record.id === id)).toBe(false);
+	expect(errors).toEqual([]);
+});
+
+it("opts in only with a supported port and a separate high-entropy token shape", () => {
+	expect(companionOptions(undefined, "invalid")).toBeUndefined();
+	expect(() => companionOptions("A".repeat(257), undefined)).toThrow("OMP_BRIDGE_TOKEN");
+	expect(() => companionOptions("A".repeat(32), "0")).toThrow("OMP_HUB_PORT");
+});

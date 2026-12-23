@@ -340,6 +340,8 @@ export interface ExtensionCustomOptions {
 	onHandle?: (handle: ExtensionOverlayHandle) => void;
 	/** Abort the custom UI and reject its promise. */
 	signal?: AbortSignal;
+	/** Set when this view needs an answer from a person. Leave unset for progress and passive views. */
+	humanWait?: boolean;
 }
 
 /** Builds a `ExtensionUIContext.custom()` view; call `done` to close it and resolve `custom()`. */

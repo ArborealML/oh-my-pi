@@ -2098,6 +2098,15 @@ export class ExtensionRunner {
 		return true;
 	}
 
+	/** Read live registrations without rebuilding the autocomplete conflict diagnostics. */
+	*registeredCommandNames(reserved: ReadonlySet<string>): IterableIterator<string> {
+		for (const extension of this.extensions) {
+			for (const name of extension.commands.keys()) {
+				if (!reserved.has(name)) yield name;
+			}
+		}
+	}
+
 	getRegisteredCommands(reserved?: ReadonlySet<string>): RegisteredCommand[] {
 		this.#commandDiagnostics = [];
 

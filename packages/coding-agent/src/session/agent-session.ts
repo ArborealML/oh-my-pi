@@ -12656,6 +12656,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			audios: options?.audios,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
+			verifyQueueAdmission: options?.verifyQueueAdmission,
 		});
 		const tracked = preparing.then(
 			() => {},
@@ -12723,6 +12724,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				audios: options?.audios,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
+				verifyQueueAdmission: options?.verifyQueueAdmission,
 			});
 			return;
 		}
@@ -12731,6 +12733,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// enqueues as a user-role message) and place the developer message
 		// directly on the follow-up queue.
 		const normalizedImages = await this.#normalizeImagesForModel(images);
+		options.verifyQueueAdmission?.();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expand(text) }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
@@ -12908,9 +12911,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			verifyQueueAdmission?: () => void;
 		},
 	): Promise<boolean> {
+		const verify = options?.verifyQueueAdmission;
+		const guardedGeneration = verify ? this.#promptGeneration : undefined;
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
+		if (verify) {
+			verify();
+			if (this.#abortInProgress || this.#promptGeneration !== guardedGeneration) throw new PromptDroppedError();
+		}
 		using _writer = this.#independentMoveWriter.enter();
 		const attribution = options?.attribution ?? "user";
 		const timestamp = options?.timestamp;
@@ -12929,19 +12939,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				audios: options?.audios,
 			}));
 		const richText = input.richText;
-		const notice =
-			!options?.preparedInput && attribution === "user"
-				? this.#takeQueuedSessionAgentNotice(input.model, mode)
-				: undefined;
-		const prependMessages = options?.prependMessages ?? (notice ? [notice] : []);
-		// A queued user message (RPC/SDK/collab steer or follow-up, or a typed message
-		// while streaming) is a deliberate resume; re-enable advisor auto-resume that
-		// a user interrupt suppressed. An aside is non-interrupting by design — it must
-		// not re-enable auto-resume a user interrupt deliberately suppressed, so it stays
-		// user-driven (folds into context via #resumeStrandedIrcAsides's post-interrupt
-		// branch) until the next deliberate steer/follow-up/prompt, matching the
-		// sendCustomMessage aside path (queueAside), which never touches this flag.
-		if (mode !== "aside") this.#advisors.autoResumeSuppressed = false;
 		// The pre-dispatch re-check in prompt() arrives with normalization already done.
 		const imagesWithKeptVideos = preprocessed ? images : await this.#ensureKeptVideoFiles(images);
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(
@@ -12960,6 +12957,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (options?.audios?.length) {
 			content.push(...options.audios);
+		}
+		if (verify) {
+			verify();
+			if (
+				this.#abortInProgress || this.#promptGeneration !== guardedGeneration ||
+				this.#sessionGeneration !== sessionGeneration
+			) throw new PromptDroppedError();
 		}
 		if (
 			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
@@ -12983,6 +12987,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return false;
 		}
+		const notice =
+			!options?.preparedInput && attribution === "user"
+				? this.#takeQueuedSessionAgentNotice(input.model, mode)
+				: undefined;
+		const prependMessages = options?.prependMessages ?? (notice ? [notice] : []);
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			const records: AgentMessage[] = [...prependMessages, ...attachmentSourceNotices];
@@ -13005,6 +13014,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resumeStrandedIrcAsides();
 			return true;
 		}
+		// A deliberate steer/follow-up re-enables advisor auto-resume after a user interrupt.
+		// An aside remains non-interrupting and does not change that policy.
+		this.#advisors.autoResumeSuppressed = false;
 		// The session-agent notice rides in prependMessages (from prompt() or
 		// #expandQueuedMentions), so it arrives alongside the user message in the same turn (#14093).
 		const queued = this.#pushQueuedUserMessage(
@@ -13133,12 +13145,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "notifyOnDrop"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
-		if (options?.synthetic) return;
+		if (options?.synthetic || options?.notifyOnDrop === false) return;
 		this.#promptDropped?.({
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),
@@ -15059,8 +15071,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		detachTools?: boolean;
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
+		/** Throw to refuse an interrupt if its destination changed while waiting for a project move. */
+		verifyAbortAdmission?: () => void;
 	}): Promise<void> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
+		options?.verifyAbortAdmission?.();
 		const userInterrupt = isInterruptReason(options?.reason);
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
@@ -15246,19 +15261,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
+				if (options?.drop && previousSessionFile) {
+					await this.sessionManager.dropSession(previousSessionFile);
+				} else {
+					await this.sessionManager.flush();
+				}
 				this.#releaseQueuedTtsrReservations();
 				this.agent.reset();
 				this.#prunedTerminalFailure = undefined;
 				this.tokenRate.reset();
-				if (options?.drop && previousSessionFile) {
-					try {
-						await this.sessionManager.dropSession(previousSessionFile);
-					} catch (err) {
-						logger.error("Failed to delete session during /delete", { err });
-					}
-				} else {
-					await this.sessionManager.flush();
-				}
 				await this.sessionManager.newSession({
 					...options,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
@@ -15358,9 +15369,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					else this.#advisors.reattachRecorderFeeds();
 				}
 			} finally {
-				// A committed new session keeps answering whatever failed after the commit. A no-op once
-				// reconnected, after a nested transition disconnected again, or after dispose.
-				if (sessionTransitioned) this.#reconnectToAgent(disconnectGeneration);
+				// A refused delete keeps the outgoing session connected. A no-op once reconnected,
+				// after a nested transition disconnected again, or after dispose.
+				this.#reconnectToAgent(disconnectGeneration);
 			}
 		}
 	}
@@ -17533,6 +17544,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		using reservation = this.sessionManager.reserveSessionSwitch(sessionPath);
 		this.#disconnectFromAgent();
 		await this.abort({ goalReason: "internal" });
 		await this.#sessionBeforeSwitchReconciler?.();
@@ -17628,7 +17640,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// failure or refusal never leaves a window where another process can claim it.
 			previousSessionClaim = this.sessionManager.takeSessionClaim();
 			claimTaken = true;
-			await this.sessionManager.setSessionFile(sessionPath);
+			await this.sessionManager.setSessionFile(sessionPath, reservation);
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;

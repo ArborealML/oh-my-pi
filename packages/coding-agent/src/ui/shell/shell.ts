@@ -18,6 +18,7 @@
  */
 import {
 	type Accessor,
+	batch,
 	createRoot,
 	createSurface,
 	effect,
@@ -32,12 +33,14 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { bubbleKey, bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 
 let terminalStylesLoaded = false;
 /**
@@ -53,7 +56,7 @@ function ensureTerminalStylesLoaded(): void {
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { copyToClipboard, isClipboardTerminalLocal } from "../../utils/clipboard";
 import { Dock, type DockSlot, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
-import { Overlays } from "./overlays";
+import { Overlays, within } from "./overlays";
 import { Transcript } from "./transcript";
 
 /** Configuration of {@link Shell.start}. */
@@ -346,16 +349,65 @@ export class Shell {
 	}
 
 	/**
+	 * Route a remote key or paste through the interceptors, then only to the observed view's
+	 * focus path. An unhandled or transformed event never falls through to global shortcuts.
+	 */
+	inputWithin(root: UiNode, focused: UiNode, event: InputEvent): boolean {
+		const allowed = (next: InputEvent) =>
+			(next.type === "key" || next.type === "paste") &&
+			this.#host?.inputAvailable === true &&
+			this.focused() === focused &&
+			(focused === root || within(focused, root));
+		if (!allowed(event)) return false;
+		const path = pathTo([root], focused);
+		let handled = false;
+		const deliver = (next: InputEvent) => {
+			const current = pathTo([root], focused);
+			if (current.length !== path.length || current.some((node, i) => node !== path[i])) return;
+			const cx = () =>
+				widgetContext(path, {
+					focus: node => {
+						if (node && within(node, root)) this.focus(node);
+					},
+					pageRows: Math.max(1, this.size().rows - 2),
+				});
+			if (next.type === "key") {
+				if (bubbleKey(path, next.key) || widgetFor(focused)?.key?.(focused, next.key, cx())) handled = true;
+			} else if (next.type === "paste") {
+				if (bubblePaste(path, next.paste) || widgetFor(focused)?.paste?.(focused, next.paste, cx())) handled = true;
+			}
+		};
+		const intercepted = batch(() => {
+			const consumed = this.#intercept(event, this.#interceptors.length - 1, deliver, allowed);
+			if (!consumed && allowed(event)) deliver(event);
+			return consumed;
+		});
+		this.#host?.requestFrame();
+		return handled || intercepted;
+	}
+
+	/**
 	 * Offer `event` to the interceptors from index `from` down (newest first); true when one
 	 * consumed it. A replacement continues through the older interceptors, then the focus path.
 	 */
-	#intercept(event: InputEvent, from: number): boolean {
+	#intercept(
+		event: InputEvent,
+		from: number,
+		deliver?: (event: InputEvent) => void,
+		allowed?: (event: InputEvent) => boolean,
+	): boolean {
 		const list = [...this.#interceptors];
 		for (let i = Math.min(from, list.length - 1); i >= 0; i--) {
+			if (allowed && !allowed(event)) return true;
 			const result = list[i]!(event);
 			if (result === true) return true;
 			if (result === false) continue;
-			for (const next of result) if (!this.#intercept(next, i - 1)) this.#host?.dispatch(next);
+			for (const next of result) {
+				if ((allowed && !allowed(next)) || this.#intercept(next, i - 1, deliver, allowed)) continue;
+				if (allowed && !allowed(next)) continue;
+				if (deliver) deliver(next);
+				else this.#host?.dispatch(next);
+			}
 			return true;
 		}
 		return false;

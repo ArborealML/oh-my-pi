@@ -48,6 +48,8 @@ export interface HtmlFormProps {
 	readonly now?: () => number;
 	/** Idle time (ms) after which the draft is sent as it is. */
 	readonly timeout?: number;
+	/** Give a second presentation of this form the same idle countdown. */
+	onRestart?(restart: () => void): void;
 	/** Whether the terminal's cursor marks the caret (`showHardwareCursor`), so the card draws none of its own. */
 	readonly terminalCursor?: () => boolean;
 }
@@ -534,6 +536,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 	});
 	// The countdown restarts on every key; when it runs out the draft is sent as it is.
 	const { remaining, restart } = idleCountdown(props.timeout, props.now ?? Date.now, () => model.timeout());
+	props.onRestart?.(restart);
 	const look = (): HtmlFormLook => ({
 		look: "omp.html-form",
 		model,

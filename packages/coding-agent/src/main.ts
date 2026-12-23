@@ -73,11 +73,7 @@ import { modelSpeedError, serviceTierSettingToTier } from "./config/service-tier
 import { all, combine, type ProtocolHost } from "./config/registry";
 import { Settings, settings } from "./config/settings";
 import { initializeWithSettings } from "./discovery";
-import {
-	clearPluginRootsAndCaches,
-	injectPluginDirRoots,
-	preloadPluginRoots,
-} from "./discovery/helpers";
+import { clearPluginRootsAndCaches, injectPluginDirRoots, preloadPluginRoots } from "./discovery/helpers";
 import { injectOmpExtensionCliRoots } from "./discovery/omp-extension-roots";
 import { aggregateExtensionFlags } from "./extensibility/extensions/flags";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
@@ -131,6 +127,7 @@ import {
 	SessionIdError,
 	type SessionInfo,
 } from "./session/session-listing";
+import { ownershipRoot } from "./session/companion-ownership";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
@@ -418,8 +415,8 @@ export async function submitInteractiveInput(
 	if (input.cancelled) return;
 
 	try {
-		// Always pass a queue intent: `isStreaming` is not atomic with `agent.prompt()`, so a background
-		// turn could otherwise turn this submit into an AgentBusyError. Idle sessions ignore it.
+		// Local input can queue if a turn starts before dispatch. A remote send
+		// targets the observed idle session and must fail rather than become a steer.
 		const streamingBehavior = input.streamingBehavior ?? ("followUp" as const);
 		if (!input.started && !mode.markPendingSubmissionStarted(input)) return;
 		const skillHost = {
@@ -462,8 +459,9 @@ export async function submitInteractiveInput(
 					...(input.richText && { richText: input.richText }),
 					images: input.images,
 					audios: input.audios,
-					streamingBehavior,
 					followUps: input.followUps,
+					...(input.source === "companion" && { notifyOnDrop: false, throwOnDrop: true }),
+					...(input.source !== "companion" || input.streamingBehavior ? { streamingBehavior } : {}),
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));
@@ -693,6 +691,8 @@ async function runInteractiveMode(
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
+	companion?: { token: string; port: string | undefined },
+	companionReady?: (manager: SessionManager) => void,
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -746,7 +746,7 @@ async function runInteractiveMode(
 			await setupWizard.markSetupWizardComplete(settings);
 		}
 		const playStartupSplash = showStartupSplash && setupScenes.length === 0;
-		const offersStartupWorktree = !resuming && joinLink === undefined;
+		const offersStartupWorktree = !companionReady && !resuming && joinLink === undefined;
 		const foreignConfigTools = await pendingForeignConfigMigration([
 			settings.getGlobalSettings(),
 			settings.getProjectSettings(),
@@ -774,6 +774,8 @@ async function runInteractiveMode(
 				suppressWelcomeIntro: resuming || setupScenes.length > 0 || playStartupSplash,
 				clearInitialTerminalHistory: true,
 				autoStartCollab: joinLink === undefined,
+				companion,
+				companionReady: companionReady && (() => companionReady(session.sessionManager)),
 				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
 				// Setup scenes, the startup worktree question and the foreign-config offer wait on
 				// the user before any prompt runs, so they keep the boot `idle`.
@@ -1729,6 +1731,7 @@ export async function buildSessionOptions(
 }
 
 export interface RunRootCommandDependencies {
+	companionLaunch?: { manager: SessionManager; resumed: boolean; ready: (manager: SessionManager) => void };
 	createAgentSession?: typeof createAgentSession;
 	discoverAuthStorage?: typeof discoverAuthStorage;
 	selectSession?: SessionPicker;
@@ -1830,6 +1833,10 @@ export async function runRootCommand(
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
 		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
+		const bridgeToken = isInteractive ? Bun.env.OMP_BRIDGE_TOKEN : undefined;
+		const companion = bridgeToken === undefined ? undefined : { token: bridgeToken, port: Bun.env.OMP_HUB_PORT };
+		// The bridge owns this credential. Do not expose it to extensions or their child processes.
+		if (companion) delete Bun.env.OMP_BRIDGE_TOKEN;
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
@@ -1966,6 +1973,7 @@ export async function runRootCommand(
 		await exitOnSessionResolutionError(() => normalizeSessionIdArg(parsedArgs, cwd));
 
 		const explicitSessionSelection = Boolean(
+			deps.companionLaunch ||
 			parsedArgs.continue ||
 			parsedArgs.resume ||
 			parsedArgs.fork ||
@@ -2020,24 +2028,32 @@ export async function runRootCommand(
 			}
 		};
 		const foreignSource = await exitOnSessionResolutionError(() => resolveForeignSessionSource(parsedArgs));
-		let sessionManager = await exitOnSessionResolutionError(() =>
-			foreignSource
-				? importForeignSession(foreignSource)
-				: logger.time(
-						"createSessionManager",
-						createSessionManager,
-						parsedArgs,
-						cwd,
-						settingsInstance,
-						isProtocolMode
-							? keepSessionInPlace
-							: session => promptMoveSession(session, startupNoticeStream(parsedArgs)),
-						{
-							nativeFlagOwnership: "preliminary",
-							onSessionContinuation: continuation => resumedContinuations.push(continuation),
-						},
-					),
-		);
+		let sessionManager =
+			deps.companionLaunch?.manager ??
+			(await exitOnSessionResolutionError(() =>
+				foreignSource
+					? importForeignSession(foreignSource)
+					: logger.time(
+							"createSessionManager",
+							createSessionManager,
+							parsedArgs,
+							cwd,
+							settingsInstance,
+							isProtocolMode
+								? keepSessionInPlace
+								: session => promptMoveSession(session, startupNoticeStream(parsedArgs)),
+							{
+								nativeFlagOwnership: "preliminary",
+								onSessionContinuation: continuation => resumedContinuations.push(continuation),
+							},
+						),
+			));
+		const checkOwnership = async (manager: SessionManager) => {
+			if (ownershipRoot() && manager.isOwnedElsewhere()) {
+				throw new SessionResolutionError("This managed session is in use. Attach to its owner or explicitly fork.");
+			}
+		};
+		if (sessionManager) await exitOnSessionResolutionError(() => checkOwnership(sessionManager!));
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
 		/** Moves startup into a resumed session's recorded project, re-resolving its settings-derived scope. */
@@ -2113,6 +2129,7 @@ export async function runRootCommand(
 					parsedArgs.sessionDir,
 				),
 			);
+			await exitOnSessionResolutionError(() => checkOwnership(manager));
 			sessionManager = manager;
 			// A relocated session's `chosen.cwd` is its gone directory: missing, so the launch cwd stays.
 			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
@@ -2130,7 +2147,9 @@ export async function runRootCommand(
 		for (const continuation of resumedContinuations) {
 			startupNotice(formatSessionContinuationNotice(continuation), { plainNewline: true });
 		}
-		const resuming = Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
+		const resuming =
+			deps.companionLaunch?.resumed ??
+			Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
 		if (sessionManager && resuming) {
 			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranch());
 			if (pendingToolWarning) {
@@ -2269,7 +2288,7 @@ export async function runRootCommand(
 			isInteractive &&
 			parsedArgs.unrecognizedFlags.length === 0 &&
 			!parsedArgs.tools?.length &&
-			!(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || parsedArgs.restore || foreignSource);
+			!(resuming || parsedArgs.restore);
 		const extensionsResult = parsedArgs.trustedExtensions?.length
 			? { ...(await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus)), deferredPaths: [] }
 			: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus, {
@@ -2374,7 +2393,8 @@ export async function runRootCommand(
 			}).finally(unregisterPythonEvalProbe);
 		}
 		const showsStartupChangelog =
-			isInteractive && !(parsedArgs.continue || parsedArgs.resume || isForeignSessionImport(parsedArgs));
+			isInteractive &&
+			!(deps.companionLaunch || parsedArgs.continue || parsedArgs.resume || isForeignSessionImport(parsedArgs));
 
 		const preloadProviderRegistrations =
 			isInteractive && autoResumed ? extensionsResult.runtime.pendingProviderRegistrations.slice() : [];
@@ -2640,7 +2660,8 @@ export async function runRootCommand(
 					lspServers,
 					mcpManager,
 					// An auto-resume that failed to restore its model started fresh.
-					Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource),
+					deps.companionLaunch?.resumed ??
+						Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource),
 					deps.forceSetupWizard === true,
 					showStartupSplash,
 					eventBus,
@@ -2660,6 +2681,8 @@ export async function runRootCommand(
 						: undefined,
 					modelFallbackMessage,
 					initialAudios,
+					companion,
+					deps.companionLaunch?.ready,
 				);
 			} finally {
 				startupLease?.dispose();

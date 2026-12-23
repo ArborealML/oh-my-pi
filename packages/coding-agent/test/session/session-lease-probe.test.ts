@@ -13,14 +13,14 @@ import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { daemonLockHeld, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 const NATIVES = Bun.resolveSync("@oh-my-pi/pi-natives", import.meta.dir);
 
 /** A separate realm holding a draft claim, with no journal on disk, until stdin closes or it crashes. */
-async function owner(id: string, dir: TempDir) {
+async function owner(id: string, dir: TempDir, profile = getSessionsDir()) {
 	const file = dir.join("draft.jsonl");
 	const child = Bun.spawn(
 		[
@@ -28,14 +28,15 @@ async function owner(id: string, dir: TempDir) {
 			"-e",
 			`
 import { FileSessionStorage } from ${JSON.stringify(STORAGE)};
-const [id, file, cwd] = process.argv.slice(-3);
-const release = new FileSessionStorage().claimSession(id, file, { draftCwd: cwd, draftDirectories: [cwd] });
+const [id, file, cwd, profile] = process.argv.slice(-4);
+const release = new FileSessionStorage(profile).claimSession(id, file, { draftCwd: cwd, draftDirectories: [cwd] });
 process.stdout.write(release ? "held" : "refused");
 for await (const _ of console) {}
 release?.();`,
 			id,
 			file,
 			dir.path(),
+			profile,
 		],
 		{ env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 	);
@@ -228,6 +229,38 @@ describe("session lease bridge", () => {
 		const next = tryAcquireSessionLease(id);
 		expect(next).not.toBeNull();
 		next!.release();
+	}, 30_000);
+
+	it("excludes a second managed writer during daemon loss and re-enrollment", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-managed-restart-");
+		const profile = dir.join("sessions");
+		fs.mkdirSync(path.join(profile, ".companion-owners"), { recursive: true });
+		const id = Bun.randomUUIDv7();
+		const child = await owner(id, dir, profile);
+		const storage = new FileSessionStorage(profile);
+		const claim = () => storage.claimSession(id, dir.join("draft.jsonl"));
+		const params = { profile, ids: [id] };
+		try {
+			const first = await daemonClient();
+			expect(await first.call<boolean[]>(SESSION_LEASES_KIND, "probe", params)).toEqual([true]);
+			process.kill(first.welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitFor(() => !daemonLockHeld(), "daemon shutdown");
+			expect(claim()).toBeNull();
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"managed owner re-enrollment",
+			);
+			expect(claim()).toBeNull();
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+		const release = await waitFor(claim, "exclusive claim after the writer exits");
+		release();
 	}, 30_000);
 
 	it("keeps writing through a claim whose daemon died, and claims it again from the next daemon", async () => {

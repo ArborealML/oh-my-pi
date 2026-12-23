@@ -114,11 +114,13 @@ export interface SlashCommandRuntime {
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
 	/** Post-extension-hook attachments belonging to the submitted slash draft. */
-	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "source">;
 	/** An autocomplete action: no submitted draft, text or attachments to clear or restore. */
 	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
 	draftDetached?: boolean;
+	/** The submission never belonged to the terminal composer. */
+	source?: "companion";
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
 }

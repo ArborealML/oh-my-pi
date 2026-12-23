@@ -452,7 +452,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: async (command, runtime) => {
 			await runtime.ctx.handleQueueCommand(
 				command.args,
-				runtime.draftDetached ? { ...runtime.input, text: command.text } : undefined,
+				runtime.draftDetached || runtime.source
+					? { ...runtime.input, text: command.text, source: runtime.source }
+					: undefined,
 			);
 		},
 	},

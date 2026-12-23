@@ -167,7 +167,7 @@ function renderTransferNotice(details: SessionTransferDetails): string {
 }
 
 /** Append a visible, model-facing transfer marker and make it durable. */
-async function appendTransferNotice(manager: SessionManager, details: SessionTransferDetails): Promise<void> {
+export async function appendTransferNotice(manager: SessionManager, details: SessionTransferDetails): Promise<void> {
 	manager.appendCustomMessageEntry(SESSION_TRANSFER_MESSAGE_TYPE, renderTransferNotice(details), true, details);
 	await manager.flush();
 }

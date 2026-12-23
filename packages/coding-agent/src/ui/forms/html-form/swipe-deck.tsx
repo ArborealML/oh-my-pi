@@ -35,6 +35,8 @@ export interface SwipeDeckProps {
 	readonly now?: () => number;
 	/** Idle time (ms) after which the verdicts so far are sent. */
 	readonly timeout?: number;
+	/** Give a second presentation of this deck the same idle countdown. */
+	onRestart?(restart: () => void): void;
 }
 
 /** The action each throw of the top card runs. */
@@ -333,6 +335,7 @@ function Actions(props: { readonly model: SwipeDeckModel; readonly remaining?: n
 export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 	const model = props.model;
 	const { remaining, restart } = idleCountdown(props.timeout, props.now ?? Date.now, () => model.timeout());
+	props.onRestart?.(restart);
 	const pictureRows = (): number => pictureRowLimit(props.terminalRows?.() ?? 40);
 	const look = (): SwipeDeckLook => ({
 		look: "omp.swipe-deck",

@@ -48,6 +48,22 @@ export interface SearchSelectorProps<T> {
 	readonly anchor?: "composer";
 	/** The terminal windows picker lists (native host with the `window` feature): pages load on scroll. */
 	readonly windowed?: () => boolean;
+	/** Give a second presentation the same query, results and paging. */
+	ref?(handle: SearchSelectorHandle): void;
+}
+
+export interface SearchSelectorHandle {
+	query(): string;
+	setQuery(text: string): void;
+	results(): readonly SearchSelectorChoice[];
+	status(): string | undefined;
+	cancel(): void;
+}
+
+interface SearchSelectorChoice {
+	readonly label: string;
+	readonly description?: string;
+	select(): void;
 }
 
 /** An item as listed: its catalogue id and the value picking it resolves. */
@@ -278,6 +294,32 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 			highlight.set(0);
 			requestQuery(next.text);
 		});
+	if (props.ref) {
+		const choices = computed((): SearchSelectorChoice[] => {
+			const page = listing();
+			const available = page.rows.flatMap(row => row.entry && !row.disabled ? [{
+				label: row.label,
+				description: row.description,
+				select: () => {
+					if (listing() !== page) throw new Error("The search results changed.");
+					props.onSelect(row.entry!.item.value);
+				},
+			}] : []);
+			if (page.more && !page.more.loading) available.push({
+				label: "Load more…",
+				description: undefined,
+				select: loadMore,
+			});
+			return available;
+		});
+		props.ref({
+			query: () => search().text,
+			setQuery: text => setQuery({ text, cursor: text.length }),
+			results: choices,
+			status: () => status()?.text ?? (rows().length === 0 ? emptyText() : undefined),
+			cancel: props.onCancel,
+		});
+	}
 
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;

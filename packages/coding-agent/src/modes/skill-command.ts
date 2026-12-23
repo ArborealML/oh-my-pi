@@ -37,7 +37,10 @@ type SkillPromptOptions = {
 };
 
 interface InvokeSkillCommandOptions {
+	/** A remote send must still target the same idle session after skill expansion. */
+	verifyIdleDestination?: () => void;
 	propagateErrors?: boolean;
+	throwOnDrop?: boolean;
 	queueOnly?: boolean;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
@@ -190,9 +193,15 @@ export async function invokeSkillCommandFromText(
 			restoreUndeliveredList(ctx, text, options);
 			return false;
 		}
+		options?.verifyIdleDestination?.();
 		const promptOptions = options?.queueOnly
 			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
-			: { ...built.options, followUps: options?.followUps };
+			: {
+					...built.options,
+					...(options?.verifyIdleDestination && { streamingBehavior: undefined }),
+					followUps: options?.followUps,
+					...(options?.throwOnDrop && { throwOnDrop: true }),
+				};
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(

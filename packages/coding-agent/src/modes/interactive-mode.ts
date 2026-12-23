@@ -170,7 +170,11 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
+import {
+	BUILTIN_SLASH_COMMAND_RESERVED_NAMES,
+	BUILTIN_SLASH_COMMANDS,
+	buildTuiBuiltinSlashCommands,
+} from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
@@ -267,6 +271,8 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
+import { CompanionBridge, companionOptions } from "./companion-bridge";
+import { createCompanionControls } from "./companion-controls";
 import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
@@ -323,6 +329,7 @@ import type {
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
 	ResumeSessionOptions,
+	QueueCommandInput,
 	SubmittedUserInput,
 	YieldCompaction,
 } from "./types";
@@ -794,7 +801,7 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	scheduledTurn: undefined,
 	presentRecap: undefined,
 };
-type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "source">;
 
 function recoveredPrompt(
 	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
@@ -1442,6 +1449,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!guest) this.#syncTranscriptPresenters();
 	}
 	#streamPublisher: StreamPublisher | undefined;
+	#companion: CompanionBridge | undefined;
+	#companionSubmit: ((text: string, sessionId: string) => Promise<void>) | undefined;
 	#recorder: SessionRecorder | undefined;
 	#recorderStarting = false;
 
@@ -1455,6 +1464,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pendingSlashCommands: SlashCommand[] = [];
 	#slashIconPreset: string | undefined;
 	#baseAutocompleteProvider: AutocompleteProvider | undefined;
+	#companionAutocomplete: AutocompleteProvider | undefined;
 	/** Extension-registered provider factories, applied in registration order (#4919). */
 	#autocompleteProviderFactories: AutocompleteProviderFactory[] = [];
 	#cleanupUnsubscribe?: () => void;
@@ -2048,7 +2058,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#tanCommandController = new TanCommandController(this);
 		this.#omfgController = new OmfgController(this);
 		this.#cleanseController = new CleanseCommandController(this);
-		this.#extensionUiController = new ExtensionUiController(this);
+		this.#extensionUiController = new ExtensionUiController(this, () => this.#companion);
 		this.#eventController = new EventController(this);
 		this.#commandController = new CommandController(this);
 		this.#todoCommandController = new TodoCommandController(this);
@@ -2579,7 +2589,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#effect(() => this.composer.setFaint(this.#extensionUiController.askHoldsKeys()));
 
 		this.#inputController.setupKeyHandlers();
-		this.#inputController.setupEditorSubmitHandler();
+		this.#companionSubmit = this.#inputController.setupEditorSubmitHandler();
 		this.#frame.releaseStartupInput({ replay: true });
 		if (this.#eventBus) {
 			this.#observerRegistry.subscribeToEventBus(this.#eventBus, this.#subagentEventBus ?? this.#eventBus);
@@ -2684,6 +2694,11 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Host before extension hooks run so a `session_start` dialog is retained for the first writer to join.
 		if (options.autoStartCollab === true) this.collabController.autoStart();
+		if (options.companion) this.#startCompanionBridge(options.companion.token, options.companion.port);
+		if (options.companionReady) {
+			if (!this.#companion) throw new Error("The managed terminal could not start its Companion bridge.");
+			options.companionReady();
+		}
 
 		await logger.time("InteractiveMode.init:hooks", () => this.initHooksAndCustomTools());
 		const extensionRunner = this.session.extensionRunner;
@@ -2756,9 +2771,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			// A run opens once (its loops each emit `agent_start`): a /btw topic left by a run a transition
 			// abandoned without `agent_end` must not carry into this one.
 			this.session.subscribeRunState(state => {
-				if (state === "running") this.#btwController.beginWorkingRun();
+				if (state === "running") {
+					this.#btwController.beginWorkingRun();
+					this.#companion?.beginRun();
+				}
 			}),
 			this.session.subscribe(event => {
+				this.#companion?.onSessionEvent(event);
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
 				if (event.type === "config_warnings_changed") this.#syncHeaderExtras();
@@ -2785,6 +2804,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.subscribeCommandMetadataChanged(() => {
 				this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 				this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
+				this.#companion?.commandsChanged();
 			}),
 			onThemeChange(change => {
 				this.composer.relabel();
@@ -2978,6 +2998,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				logger.warn("Extension autocomplete provider factory threw; skipping it", { error: String(error) });
 			}
 		}
+		this.#companionAutocomplete = provider;
 		this.composer.setAutocomplete(provider);
 	}
 
@@ -3653,6 +3674,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			source?: SubmittedUserInput["source"];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -3667,6 +3689,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
 			followUps: input.followUps,
+			...(input.source && { source: input.source }),
 			cancelled: false,
 			started: false,
 		};
@@ -5759,6 +5782,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					streamingBehavior: "steer",
 					images: input?.images?.length ? input.images : undefined,
 					...(input?.richText ? { richText: input.richText } : {}),
+					...(input?.source === "companion" && { notifyOnDrop: false, throwOnDrop: true }),
 				}),
 			{ imageCount: input?.images?.length ?? 0, richText: input?.richText },
 		);
@@ -6203,6 +6227,87 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** End the `working` hold of `init({ startupRun })` once the command-line prompts are dispatched. */
 	settleStartupRun(): void {
 		settleStartupRun();
+		this.#companion?.ready();
+	}
+
+	#startCompanionBridge(token: string, port: string | undefined): void {
+		const submit = this.#companionSubmit;
+		if (!submit || this.#companion) return;
+		try {
+			const options = companionOptions(token, port);
+			if (!options) return;
+			this.#companion = new CompanionBridge(options, {
+				view: () => {
+					const { session, sessionManager } = this;
+					return {
+						id: sessionManager.getSessionId(),
+						title: sessionManager.getSessionName() ?? "Untitled session",
+						project: sessionManager.getCwd(),
+						busy:
+							this.#isShuttingDown ||
+							!!this.#pendingSubmittedInput ||
+							this.#inputController.isDispatchingSubmission ||
+							session.isSessionTransitioning ||
+							session.isStreaming ||
+							session.isRunActive ||
+							session.isCompacting ||
+							session.isBashRunning ||
+							session.isEvalRunning,
+						terminalOnly:
+							!!this.collabGuest ||
+							this.editorAreaDialogOpen() ||
+							this.shell.overlays.open() ||
+							this.approvalOwnsComposer ||
+							!!this.#extensionUiController.composerAsk(),
+						transitioning: session.isSessionTransitioning,
+						transcriptEpoch: session.transcriptEpoch,
+						navigation: sessionManager.branchNavigationRevision,
+						messages: session.messages,
+						partial: session.agent.state.streamMessage,
+					};
+				},
+				commands: () => this.#companionCommandNames(),
+				controls: createCompanionControls(this, {
+					bridgeToken: token,
+					terminalOnly: () =>
+						this.editorAreaDialogOpen() ||
+						this.shell.overlays.open() ||
+						this.approvalOwnsComposer ||
+						!!this.#extensionUiController.composerAsk(),
+				}),
+				complete: async (text, signal) => {
+					const provider = this.#companionAutocomplete;
+					if (!provider) return [];
+					const result = await provider.getSuggestions([text], 0, text.length, signal);
+					if (!result || signal.aborted) return [];
+					const suggestions: string[] = [];
+					for (const item of result.items.slice(0, 64)) {
+						// Never run an inline action or onApplied callback on a remote preview.
+						const next = provider.applyCompletion([text], 0, text.length, item, result.prefix);
+						if (next.lines.length === 1 && next.lines[0]?.startsWith("/")) suggestions.push(next.lines[0]);
+					}
+					return suggestions;
+				},
+				mask: text => this.session.obfuscator?.obfuscate(text) ?? text,
+				submit,
+			});
+			this.#companion.start(true);
+		} catch (error) {
+			this.showWarning(errorMessage(error));
+		}
+	}
+
+	*#companionCommandNames(): IterableIterator<string> {
+		for (const command of BUILTIN_SLASH_COMMANDS) {
+			yield command.name;
+			if (command.aliases) yield* command.aliases;
+		}
+		const { extensionRunner, customCommands, slashCommands, promptTemplates } = this.session;
+		if (extensionRunner) yield* extensionRunner.registeredCommandNames(BUILTIN_SLASH_COMMAND_RESERVED_NAMES);
+		for (const loaded of customCommands) yield loaded.command.name;
+		yield* this.skillCommands.keys();
+		for (const command of slashCommands) yield command.name;
+		for (const template of promptTemplates) yield template.name;
 	}
 
 	async #startGoalFromObjective(objective: string, input?: ModePromptInput): Promise<boolean> {
@@ -6724,6 +6829,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	stop(): void {
+		this.#companion?.close();
+		this.#companion = undefined;
+		this.#companionSubmit = undefined;
 		this.#cancelStartupBackground?.();
 		this.#wrappedLoad?.abort();
 		this.#wrappedLoad = undefined;
@@ -7445,6 +7553,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showStatus(message: string, options?: ShowStatusOptions): void {
 		this.#uiHelpers.showStatus(message, options);
+		this.#companion?.notice(message);
 	}
 
 	showError(message: string): void {
@@ -7453,6 +7562,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#working.setMessage();
 		this.clearWorking("turn");
 		this.#uiHelpers.showError(message);
+		this.#companion?.notice(message);
 	}
 
 	showPinnedError(message: string, actions?: readonly ErrorBannerAction[]): void {
@@ -7468,6 +7578,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void {
 		this.#uiHelpers.showWarning(message, options);
+		this.#companion?.notice(message);
 	}
 
 	showActiveModelNotice(): void {
@@ -8279,11 +8390,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Queue slash-command input behind the active turn. */
-	handleQueueCommand(
-		message: string,
-		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached);
+	handleQueueCommand(message: string, submission?: QueueCommandInput): Promise<void> {
+		return this.#inputController.handleQueueCommand(message, submission);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {

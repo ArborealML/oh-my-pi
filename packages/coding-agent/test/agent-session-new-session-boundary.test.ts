@@ -9,8 +9,10 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { ownerBusy, reserveOwner } from "@oh-my-pi/pi-coding-agent/session/companion-ownership";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
@@ -43,12 +45,14 @@ function gate(): Gate {
 }
 
 /** Session on a fresh on-disk session dir, optionally with one extension registered via `on`. */
-async function createHarness(
-	on?: (pi: ExtensionAPI) => void,
-): Promise<{ agent: Agent; session: AgentSession; sessionManager: SessionManager }> {
+async function createHarness(on?: (pi: ExtensionAPI) => void, managed = false) {
 	const tempDir = TempDir.createSync("pi-new-session-boundary-");
 	const cwd = tempDir.path();
-	const sessionManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+	const profile = path.join(cwd, "sessions");
+	const owners = path.join(profile, ".companion-owners");
+	if (managed) fs.mkdirSync(owners, { recursive: true });
+	const storage = new FileSessionStorage(managed ? profile : undefined);
+	const sessionManager = SessionManager.create(cwd, profile, storage);
 	const agent = new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } });
 	let extensionRunner: ExtensionRunner | undefined;
 	if (on) {
@@ -67,7 +71,7 @@ async function createHarness(
 		await session.dispose();
 		tempDir.removeSync();
 	});
-	return { agent, session, sessionManager };
+	return { agent, session, sessionManager, storage, owners };
 }
 
 /**
@@ -150,6 +154,109 @@ describe("AgentSession.newSession boundary", () => {
 		// A zero-turn quit must not materialize the successor either.
 		await session.dispose();
 		expect(fs.existsSync(successorSessionFile!)).toBe(false);
+	});
+
+	it("deletes the active managed transcript and artifacts under its own ownership lock", async () => {
+		const { session, sessionManager, storage, owners } = await createHarness(undefined, true);
+		sessionManager.appendMessage({ role: "user", content: "before delete", timestamp: 1 });
+		sessionManager.appendMessage(assistantMsg("answer"));
+		await sessionManager.flush();
+		const file = sessionManager.getSessionFile()!;
+		const id = sessionManager.getSessionId();
+		const artifacts = sessionManager.getArtifactsDir()!;
+		fs.mkdirSync(artifacts, { recursive: true });
+		fs.writeFileSync(path.join(artifacts, "artifact.txt"), "artifact");
+
+		// Even in the owner's process, an independent saved-session delete must not borrow its lock.
+		await expect(storage.deleteSessionWithArtifacts(file)).rejects.toThrow("managed session is in use");
+		expect(await session.newSession({ drop: true })).toBe(true);
+
+		expect(fs.existsSync(file)).toBe(false);
+		expect(fs.existsSync(artifacts)).toBe(false);
+		expect(ownerBusy(owners, id)).toBe(false);
+		expect(session.sessionId).not.toBe(id);
+	});
+
+	it("reports a failed managed delete and leaves the original conversation usable", async () => {
+		const { agent, session, sessionManager, storage, owners } = await createHarness(undefined, true);
+		sessionManager.appendMessage({ role: "user", content: "keep this turn", timestamp: 1 });
+		sessionManager.appendMessage(assistantMsg("keep this answer"));
+		agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		await sessionManager.flush();
+		const file = sessionManager.getSessionFile()!;
+		const id = sessionManager.getSessionId();
+		const failure = new Error("transcript unlink refused");
+		const unlink = spyOn(storage, "unlink").mockRejectedValueOnce(failure);
+		try {
+			await expect(session.newSession({ drop: true })).rejects.toBe(failure);
+		} finally {
+			unlink.mockRestore();
+		}
+
+		expect(session.sessionId).toBe(id);
+		expect(session.sessionFile).toBe(file);
+		expect(ownerBusy(owners, id)).toBe(true);
+		expect(texts(session.messages)).toEqual(["keep this turn", "keep this answer"]);
+		agent.emitExternalEvent({ type: "message_end", message: assistantMsg("after the failed delete") });
+		await session.settleInFlightMessagePersistence();
+		await sessionManager.flush();
+		expect(await Bun.file(file).text()).toContain("after the failed delete");
+	});
+
+	it("rejects a switch to an occupied managed session without changing the active session", async () => {
+		const { agent, session, sessionManager, storage, owners } = await createHarness(undefined, true);
+		sessionManager.appendMessage({ role: "user", content: "original turn", timestamp: 1 });
+		sessionManager.appendMessage(assistantMsg("original answer"));
+		agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		await sessionManager.flush();
+		const originalId = sessionManager.getSessionId();
+		const originalFile = sessionManager.getSessionFile();
+		const targetCwd = path.join(sessionManager.getCwd(), "other");
+		fs.mkdirSync(targetCwd);
+		const target = SessionManager.create(targetCwd, sessionManager.getSessionDir(), storage);
+		target.appendMessage({ role: "user", content: "other conversation", timestamp: 2 });
+		await target.ensureOnDisk();
+		await target.close();
+		const targetFile = target.getSessionFile()!;
+		const targetBefore = await Bun.file(targetFile).text();
+		const observed: string[] = [];
+		session.registerSessionChangeCallback(() => observed.push(session.sessionId));
+
+		{
+			// Take the same exclusive SQLite transaction a different terminal would hold.
+			using reservation = reserveOwner(owners, target.getSessionId());
+			expect(reservation).not.toBeNull();
+			await expect(session.switchSession(targetFile, { onCwdChange: async () => true })).rejects.toThrow(
+				"managed session is in use",
+			);
+			expect(session.sessionId).toBe(originalId);
+			expect(session.sessionFile).toBe(originalFile);
+			expect(texts(session.messages)).toEqual(["original turn", "original answer"]);
+			expect(ownerBusy(owners, originalId)).toBe(true);
+			expect(observed).toEqual([]);
+			expect(await Bun.file(targetFile).text()).toBe(targetBefore);
+		}
+
+		expect(
+			await session.switchSession(targetFile, {
+				onCwdChange: async () => {
+					expect(ownerBusy(owners, originalId)).toBe(true);
+					expect(ownerBusy(owners, target.getSessionId())).toBe(true);
+					return false;
+				},
+			}),
+		).toBe(false);
+		expect(session.sessionId).toBe(originalId);
+		expect(texts(session.messages)).toEqual(["original turn", "original answer"]);
+		expect(ownerBusy(owners, originalId)).toBe(true);
+		expect(ownerBusy(owners, target.getSessionId())).toBe(false);
+		expect(observed).toEqual([]);
+		expect(await Bun.file(targetFile).text()).toBe(targetBefore);
+
+		expect(await session.switchSession(targetFile, { onCwdChange: async () => true })).toBe(true);
+		expect(observed).toEqual([target.getSessionId()]);
+		expect(ownerBusy(owners, originalId)).toBe(false);
+		expect(ownerBusy(owners, target.getSessionId())).toBe(true);
 	});
 
 	it("keeps old-session messages out of the new session when notifications finish late", async () => {

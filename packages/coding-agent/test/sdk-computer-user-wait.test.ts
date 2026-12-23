@@ -95,6 +95,24 @@ describe("SDK session dialogs and the computer display hold", () => {
 });
 
 describe("trackUserWaits", () => {
+	it("counts custom prompts as a user wait only with explicit intent", async () => {
+		const host: Pick<ExtensionUIContext, "custom"> = {
+			async custom<T>(_factory: unknown, options?: { humanWait?: boolean }) {
+				return (options?.humanWait ? "prompt" : "progress") as T;
+			},
+		};
+		const tracked: string[] = [];
+		const ui = trackUserWaits(host as ExtensionUIContext, async dialog => {
+			const result = await dialog();
+			tracked.push(String(result));
+			return result;
+		});
+		const factory = () => "a view";
+		expect(await ui.custom(factory)).toBe("progress");
+		expect(await ui.custom(factory, { humanWait: true })).toBe("prompt");
+		expect(tracked).toEqual(["prompt"]);
+	});
+
 	it("re-reads an optional dialog getter on every access", async () => {
 		// Like the RPC UI context's `askDialog`, which `set_ask_dialog` turns off: once off, the ask must fall back to
 		// `select`, not keep the wrapper of the dialog it read while on.

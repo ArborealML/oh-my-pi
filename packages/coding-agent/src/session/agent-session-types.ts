@@ -535,6 +535,8 @@ export interface PromptOptions {
 	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
+	/** Suppress host recovery when the caller, not the host's editor, owns the submitted draft. */
+	notifyOnDrop?: false;
 	/** Image attachments. */
 	images?: ImageContent[];
 	/** Audio recording attachments. */
@@ -625,6 +627,8 @@ export interface FollowUpOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Throw to refuse the message if its destination changed during preparation. */
+	verifyQueueAdmission?: () => void;
 }
 
 /** Options for AgentSession.steer(). */
@@ -637,6 +641,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Throw to refuse the message if its destination changed during preparation. */
+	verifyQueueAdmission?: () => void;
 }
 
 /** Options for AgentSession.sendUserMessage(). */

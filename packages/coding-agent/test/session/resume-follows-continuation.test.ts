@@ -16,7 +16,13 @@ import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { writeTerminalBreadcrumb } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { __resetDirsFromEnvForTests, getTerminalSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	__resetDirsFromEnvForTests,
+	getSessionsDir,
+	getTerminalSessionsDir,
+	setAgentDir,
+	TempDir,
+} from "@oh-my-pi/pi-utils";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../../src/session/session-manager.ts");
@@ -424,6 +430,39 @@ describe("--resume of a session that continued in a sibling file", () => {
 		},
 		30_000,
 	);
+
+	it("keeps a managed continuation on its owner even without a reachable daemon", async () => {
+		const { original, continuation } = await moveOff();
+		await fs.mkdir(path.join(getSessionsDir(), ".companion-owners"), { recursive: true, mode: 0o700 });
+		const holder = await holdElsewhere(continuation);
+		const endpoint = process.env.OMP_DAEMON_DIR;
+		try {
+			await holder.send("append still live");
+			process.env.OMP_DAEMON_DIR = agentDir.join("disconnected");
+			const storage = new FileSessionStorage();
+			expect(storage.isSessionOwnedElsewhere(continuation)).toBe(true);
+			await expect(storage.deleteSessionWithArtifacts(continuation)).rejects.toThrow(/in use/);
+			await startup({ resume: original }, async manager => {
+				expect(manager.getSessionFile()).toBe(continuation);
+				expect(manager.isOwnedElsewhere()).toBe(true);
+			});
+			const otherProfile = agentDir.join("other", "sessions");
+			await fs.mkdir(path.join(otherProfile, ".companion-owners"), { recursive: true });
+			const id = await readSessionHeaderId(continuation);
+			const release = new FileSessionStorage(otherProfile).claimSession(id!, agentDir.join("other.jsonl"));
+			expect(release).toBeFunction();
+			release?.();
+			expect(await holder.send("append still original")).toBe(continuation);
+		} finally {
+			if (endpoint === undefined) delete process.env.OMP_DAEMON_DIR;
+			else process.env.OMP_DAEMON_DIR = endpoint;
+			await holder.exit();
+		}
+		expect(await userTurnsIn(continuation)).toContain("still original");
+		const after = await open(continuation);
+		expect(after.isOwnedElsewhere()).toBe(false);
+		await after.close();
+	}, 30_000);
 
 	it("moves off again when the continuation is itself open in another live process", async () => {
 		const { original, continuation } = await moveOff();

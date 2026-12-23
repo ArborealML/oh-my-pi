@@ -113,6 +113,7 @@ async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashC
 	if (refuseImages(command, runtime)) return;
 	// Submitting already took the draft out of the editor; newer typing stays after it.
 	const keepDraft = (message: string): void => {
+		if (runtime.source === "companion") throw new Error(message);
 		restoreDetachedDraft(ctx.composer, runtime.input?.richText ?? command.text);
 		ctx.showWarning(message);
 	};
@@ -647,9 +648,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.composer.setText("");
+			if (runtime.source !== "companion") ctx.composer.setText("");
 			const parsed = parseStatsDashboardArgs(command.args);
 			if ("error" in parsed) {
+				if (runtime.source === "companion") throw new Error(parsed.error);
 				ctx.showStatus(parsed.error);
 				return;
 			}
@@ -663,6 +665,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				});
 				ctx.presentCommandOutput(() => StatsNotice({ message: result.message, url: result.url }));
 			} catch (error) {
+				if (runtime.source === "companion") throw error;
 				ctx.showError(`Stats dashboard failed: ${errorMessage(error)}`);
 			}
 		},

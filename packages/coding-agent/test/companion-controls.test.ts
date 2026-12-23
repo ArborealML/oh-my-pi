@@ -1,0 +1,252 @@
+import { afterEach, expect, it } from "bun:test";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type { CollabGuestLink } from "../src/collab/guest";
+import { ModelRegistry } from "../src/config/model-registry";
+import { Settings } from "../src/config/settings";
+import { type CompanionControls, createCompanionControls } from "../src/modes/companion-controls";
+import { InputController } from "../src/modes/controllers/input-controller";
+import type { InteractiveMode } from "../src/modes/interactive-mode";
+import type { InteractiveModeContext } from "../src/modes/types";
+import { AgentRegistry } from "../src/registry/agent-registry";
+import { AgentSession } from "../src/session/agent-session";
+import type { AgentSessionHandle } from "../src/session/agent-session-handle";
+import { AuthStorage } from "../src/session/auth-storage";
+import { SessionManager } from "../src/session/session-manager";
+import { Composer } from "../src/ui/composer/composer";
+import { initTheme } from "../src/ui/theme/service";
+
+const controlsToDispose: CompanionControls[] = [];
+afterEach(() => {
+	for (const controls of controlsToDispose.splice(0)) controls.dispose();
+	AgentRegistry.resetGlobalForTests();
+});
+
+function userMessage(text: string): AgentMessage {
+	return { role: "user", content: text, timestamp: 1 };
+}
+
+function fixture(options: { guest?: CollabGuestLink; bridgeToken?: string } = {}) {
+	const manager = {
+		getSessionId: () => "current-root",
+		getSessionFile: () => undefined,
+		branchNavigationRevision: 0,
+	};
+	const mode = {
+		sessionManager: manager,
+		session: {
+			transcriptEpoch: 0,
+			isRunActive: false,
+			isStreaming: false,
+			isSessionTransitioning: false,
+			getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
+		},
+		compactionQueuedMessages: [],
+		collabGuest: options.guest,
+	};
+	const controls = createCompanionControls(mode as unknown as InteractiveMode, {
+		terminalOnly: () => false,
+		bridgeToken: options.bridgeToken,
+	});
+	controlsToDispose.push(controls);
+	return { controls, manager, mode };
+}
+
+function register(id: string, session: AgentSessionHandle | null, status: "running" | "parked" = "running") {
+	return AgentRegistry.global().register({
+		id,
+		displayName: id,
+		kind: "sub",
+		status,
+		session,
+		history: { rootSessionId: "current-root" },
+	});
+}
+
+it.each(["steer", "followUp"] as const)("refuses stale %s after preparing the text", async op => {
+	using dir = TempDir.createSync("omp-companion-queue-");
+	const authStorage = await AuthStorage.create(":memory:");
+	using _auth = { [Symbol.dispose]: () => authStorage.close() };
+	const session = new AgentSession({
+		agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [] } }),
+		sessionManager: SessionManager.inMemory(),
+		settings: Settings.isolated(),
+		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+	});
+	await using _session = { [Symbol.asyncDispose]: () => session.dispose() };
+	let currentRun = true;
+	const queued = session[op]("Only for the old run", undefined, {
+		verifyQueueAdmission: () => {
+			if (!currentRun) throw new Error("Run changed");
+		},
+	});
+	currentRun = false;
+	await expect(queued).rejects.toThrow("Run changed");
+	expect(session.getQueuedMessages().steering).toEqual([]);
+	expect(session.getQueuedMessages().followUp).toEqual([]);
+});
+
+it("does not let a stale Stop target a same-name revived agent", async () => {
+	const { controls } = fixture();
+	const old = register("reader", null, "parked");
+	const target = controls.snapshot().agents[0]!.id;
+	const registry = AgentRegistry.global();
+	registry.setStatus(old.id, "aborted", old);
+	const revived = registry.reopen(old.id, old)!;
+
+	await expect(controls.execute({ op: "stop", target })).rejects.toThrow("agent changed");
+	expect(registry.get(old.id)).toBe(revived);
+	expect(revived.status).toBe("parked");
+	expect(controls.snapshot().agents[0]!.id).not.toBe(target);
+});
+
+it("retires a parked target even when it wakes and parks between snapshots", async () => {
+	const { controls } = fixture();
+	const ref = register("reader", null, "parked");
+	const target = controls.snapshot().agents[0]!.id;
+	const registry = AgentRegistry.global();
+	registry.setStatus(ref.id, "idle", ref);
+	registry.setStatus(ref.id, "parked", ref);
+
+	await expect(controls.execute({ op: "stop", target })).rejects.toThrow("agent changed");
+	expect(ref.status).toBe("parked");
+	expect(controls.snapshot().agents[0]!.id).not.toBe(target);
+});
+
+it("does not finish killing an agent after the terminal navigates during its abort", async () => {
+	const { controls, manager } = fixture();
+	const interrupted = Promise.withResolvers<void>();
+	const ref = register("reader", { abort: () => interrupted.promise } as AgentSessionHandle);
+	const target = controls.snapshot().agents[0]!.id;
+	const stop = controls.execute({ op: "stop", target });
+	manager.branchNavigationRevision++;
+	interrupted.resolve();
+
+	await expect(stop).rejects.toThrow("changed sessions or branches");
+	expect(ref.status).toBe("running");
+	expect(ref.session).not.toBeNull();
+});
+
+it("inspects visible agent messages, masking the link token and excluding other session trees", async () => {
+	const bridgeToken = "CompanionTestToken012345678901234567890";
+	const { controls, manager } = fixture({ bridgeToken });
+	const registry = AgentRegistry.global();
+	registry.register({
+		id: "other-root",
+		displayName: "Other session",
+		kind: "sub",
+		session: null,
+		history: { rootSessionId: "previous-root" },
+	});
+	registry.register({
+		id: "advisor",
+		displayName: "Advisor",
+		kind: "advisor",
+		session: {
+			messages: [
+				userMessage(`Visible transcript ${bridgeToken}`),
+				{ role: "developer", content: [{ type: "text", text: "Hidden instruction" }], timestamp: 1 },
+			],
+		} as AgentSessionHandle,
+		history: { rootSessionId: "current-root" },
+	});
+	const state = controls.snapshot();
+	expect(state.agents.map(agent => agent.label)).toEqual(["Advisor"]);
+	const target = state.agents[0]!.id;
+	await controls.execute({ op: "inspect", target });
+	expect(controls.snapshot().inspection).toEqual({ id: target, text: "You: Visible transcript [redacted]" });
+	await expect(controls.execute({ op: "message", target, text: "Continue" })).rejects.toThrow("cannot receive");
+	await expect(controls.execute({ op: "stop", target })).rejects.toThrow("cannot be stopped");
+	manager.branchNavigationRevision++;
+	expect(controls.snapshot().inspection).toBeUndefined();
+});
+
+it("inspects the Collab transcript but refuses mutations through its name-only mirror", async () => {
+	const registry = new AgentRegistry();
+	registry.register({ id: "host-agent", displayName: "Host agent", kind: "sub", session: null });
+	const body = `${JSON.stringify({
+		type: "message",
+		id: "message-1",
+		parentId: null,
+		timestamp: "2026-12-22T00:00:00Z",
+		message: userMessage("Visible on the host"),
+	})}\n`;
+	const { controls } = fixture({
+		guest: {
+			readOnly: false,
+			agentRegistry: registry,
+			hubRemote: {
+				readTranscript: async (_id: string, from: number) => ({
+					text: from === 0 ? body : "",
+					newSize: Buffer.byteLength(body),
+				}),
+			},
+		} as unknown as CollabGuestLink,
+	});
+	const target = controls.snapshot().agents[0]!.id;
+	await expect(controls.execute({ op: "stop", target })).rejects.toThrow("Collab host terminal");
+	await controls.execute({ op: "inspect", target });
+	expect(controls.snapshot().inspection?.text).toBe("You: Visible on the host");
+});
+
+it("advertises the follow-up that recall will actually restore", async () => {
+	initTheme();
+	const { controls, mode } = fixture();
+	const composer = new Composer({ text: "" });
+	const queue = ["first", "second"];
+	const session = Object.assign(mode.session, {
+		agent: { peekSteeringQueue: () => [], peekFollowUpQueue: () => queue.map(userMessage) },
+		popLastQueuedMessage: () => ({ text: queue.pop(), queue: "followUp" }),
+		getQueuedMessages: () => ({ steering: [], followUp: queue.slice(), liveSteered: 0 }),
+	});
+	const input = new InputController(
+		Object.assign(mode, {
+			viewSession: session,
+			composer,
+			locallySubmittedUserSignatures: new Set<string>(),
+			updatePendingMessagesDisplay: () => {},
+			showStatus: () => {},
+		}) as unknown as InteractiveModeContext,
+	);
+	Object.assign(mode, { handleDequeue: () => input.handleDequeue() });
+	const snapshot = controls.snapshot();
+	expect(snapshot.queue[snapshot.recall!]).toBe("second");
+	await controls.execute({ op: "recall" });
+	expect(composer.expandedText()).toContain("second");
+	expect(controls.snapshot().queue).toEqual(["first"]);
+});
+
+it("recalls one item into the terminal while keeping the draft and both images", async () => {
+	initTheme();
+	const { controls, mode } = fixture();
+	const draftImage: ImageContent = { type: "image", mimeType: "image/png", data: "ZHJhZnQ=" };
+	const queuedImage: ImageContent = { type: "image", mimeType: "image/png", data: "cXVldWVk" };
+	const composer = new Composer({ text: "[Image #1, 100x100] local draft" });
+	composer.pendingImages.push(draftImage);
+	composer.pendingImageLinks.push(undefined);
+	const queue = [
+		{ text: "keep queued", queue: "steering" as const },
+		{ text: "[Image #1, 800x600] recalled", images: [queuedImage], queue: "steering" as const },
+	];
+	const session = Object.assign(mode.session, {
+		agent: { peekSteeringQueue: () => queue.map(item => userMessage(item.text)), peekFollowUpQueue: () => [] },
+		popLastQueuedMessage: () => queue.pop(),
+		getQueuedMessages: () => ({ steering: queue.map(item => item.text), followUp: [], liveSteered: 0 }),
+	});
+	const input = new InputController(
+		Object.assign(mode, {
+			viewSession: session,
+			composer,
+			locallySubmittedUserSignatures: new Set<string>(),
+			updatePendingMessagesDisplay: () => {},
+			showStatus: () => {},
+		}) as unknown as InteractiveModeContext,
+	);
+	Object.assign(mode, { handleDequeue: () => input.handleDequeue() });
+
+	await controls.execute({ op: "recall" });
+	expect(controls.snapshot().queue).toEqual(["keep queued"]);
+	expect(composer.expandedText()).toBe('<IMG id="2" size="800x600"/> recalled\n\n[Image #1, 100x100] local draft');
+	expect(composer.pendingImages).toEqual([draftImage, queuedImage]);
+});

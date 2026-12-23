@@ -2839,11 +2839,9 @@ export class Composer {
 		const compactedAudios = compactAudioAtoms(compacted?.richText ?? originalRichText, this.pendingAudios);
 		const richText = compactedAudios?.richText ?? compacted?.richText ?? originalRichText;
 		let text = richTextToLlmText(richText);
-		if (this.#submitTransform) {
-			const next = this.#submitTransform(text);
-			if (next === undefined) return;
-			text = next;
-		}
+		const next = this.transformSubmission(text);
+		if (next === undefined) return;
+		text = next;
 		const entry: HistoryEntry = { text: this.#text(), state: this.#draftState() };
 		// The app's handler records what it accepted (`addToHistory`); without one the draft is recorded here.
 		if (this.onSubmit) this.#submitted = { entry, sent: text };
@@ -3033,7 +3031,11 @@ export class Composer {
 		return () => this.#decorators.set(this.#decorators().filter(d => d !== decorator));
 	}
 
-	/** Rewrite (or cancel) what a submission sends. */
+	/** Remote drafts use the same transform without replacing this editor's contents. */
+	transformSubmission(text: string): string | undefined {
+		return this.#submitTransform ? this.#submitTransform(text) : text;
+	}
+
 	setSubmitTransform(transform: SubmitTransform | undefined): void {
 		this.#submitTransform = transform;
 	}

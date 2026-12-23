@@ -143,6 +143,7 @@ import {
 	type SessionLoadResult,
 	visitEntriesFromFile,
 } from "./session-loader";
+import { ownershipRoot } from "./companion-ownership";
 import { generateId, migrateToCurrentVersion } from "./session-migrations";
 import {
 	computeDefaultSessionDir,
@@ -162,6 +163,7 @@ import {
 	MemorySessionStorage,
 	SessionFileMissingError,
 	type SessionLine,
+	SessionLockError,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -1072,6 +1074,10 @@ export interface SessionClaimHandle {
 	readonly sessionId: string;
 }
 
+interface SessionSwitchReservation extends Disposable {
+	readonly sessionId: string;
+}
+
 /**
  * This process's ownership claim on one session (file storage only). `release` is unset while
  * another live process holds the session, and once the claim was given up. `refs` counts
@@ -1680,6 +1686,10 @@ export class SessionManager {
 					managed: true,
 					draftCwd: this.#cwd,
 					draftDirectories: this.#additionalDirectories,
+					requireExisting:
+						this.#expectedDiskSize !== null &&
+						this.#storage instanceof FileSessionStorage &&
+						ownershipRoot(this.#storage.profile) !== undefined,
 				}) ?? undefined,
 			refs: 1,
 		};
@@ -1835,6 +1845,11 @@ export class SessionManager {
 	 * await it. Returns the sibling.
 	 */
 	#moveOffSessionFile(reason: SessionPersistenceNotice["reason"]): string {
+		if (ownershipRoot(this.#storage instanceof FileSessionStorage ? this.#storage.profile : undefined)) {
+			throw new Error(
+				`Cannot continue this managed session (${reason}). Reopen the original owner or explicitly fork.`,
+			);
+		}
 		const from = this.#sessionFile as string;
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
@@ -3208,20 +3223,28 @@ export class SessionManager {
 			await this.#rewriteAtomically();
 		}
 	}
+	/** Reserve a managed destination before stopping or changing the outgoing session. */
+	reserveSessionSwitch(sessionFile: string): SessionSwitchReservation | undefined {
+		if (!(this.#storage instanceof FileSessionStorage) || !ownershipRoot(this.#storage.profile)) return;
+		const sessionId = readSessionHeaderIdSync(sessionFile);
+		if (!sessionId) throw new SessionLockError(sessionFile, "cannot verify the managed session identity");
+		const release = this.#storage.claimSession(sessionId, sessionFile, { requireExisting: true });
+		if (!release) throw new SessionLockError(sessionFile, "the managed session is in use or changed");
+		return { sessionId, [Symbol.dispose]: release };
+	}
+
 	/** Switch to a different session file (resume / branch). */
-	async setSessionFile(sessionFile: string): Promise<void> {
+	async setSessionFile(sessionFile: string, reservation?: SessionSwitchReservation): Promise<void> {
 		using _writer = this.#moveWriter.enter();
-		await this.#setSessionFile(sessionFile);
+		await this.#setSessionFile(sessionFile, undefined, { reservedSessionId: reservation?.sessionId });
 	}
 
 	async #setSessionFile(
 		sessionFile: string,
 		loadedSession?: SessionLoadResult,
-		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
+		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions; reservedSessionId?: string },
 	): Promise<void> {
 		await this.#drainAndCloseWriter();
-		this.#clearDiskError();
-		this.#draftOnlySessionCleanupArmed = false;
 		const resolvedSessionFile = path.resolve(sessionFile);
 		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
 		const sourceSize =
@@ -3236,15 +3259,35 @@ export class SessionManager {
 			);
 		}
 
+		const { entries: fileEntries, titleSlot } = loaded;
+		const reservedSessionId = options?.reservedSessionId;
+		let claim: OwnedSessionClaim | undefined;
+		if (reservedSessionId !== undefined) {
+			const header = fileEntries[0] as SessionHeader | undefined;
+			if (header?.id !== reservedSessionId) {
+				throw new SessionLockError(resolvedSessionFile, "the managed session changed");
+			}
+			// Take the manager's reference before touching its state. The earlier reservation
+			// keeps the durable lock held even if a later switch step fails and restores the old claim.
+			const release = this.#storage.claimSession?.(reservedSessionId, resolvedSessionFile, {
+				managed: true,
+				draftCwd: header.cwd,
+				draftDirectories: header.additionalDirectories,
+				requireExisting: true,
+			});
+			if (!release) throw new SessionLockError(resolvedSessionFile, "the managed session is in use or changed");
+			claim = { sessionId: reservedSessionId, release, refs: 1 };
+		}
 		// A switch gives up the previous file only once the target has loaded with a valid header.
-		// Opening claims nothing: the first write does, so inspecting a session never counts as owning it.
+		// Inspection passes no reservation and still claims nothing.
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
-		this.#sessionClaim = undefined;
+		this.#sessionClaim = claim;
 
+		this.#clearDiskError();
+		this.#draftOnlySessionCleanupArmed = false;
 		this.#sessionFile = resolvedSessionFile;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 
-		const { entries: fileEntries, titleSlot } = loaded;
 		if (fileEntries.length === 0) {
 			if (options?.throwIfMissing) {
 				throw new Error(
@@ -3312,11 +3355,8 @@ export class SessionManager {
 	 * The durable empty boundary prevents a later process on another terminal
 	 * from selecting the previous conversation as the most recent session. The
 	 * drop path does not need it: the fresh terminal breadcrumb already pins
-	 * this terminal to the successor, and if deleting the predecessor failed,
-	 * that surviving non-empty transcript is the correct resume target.
-	 * Materializing the successor there would only leave a zero-turn stub
-	 * behind when the user quits, so it keeps the ordinary lazy gate and writes
-	 * once it has content.
+	 * this terminal to the successor. Materializing it would leave a zero-turn
+	 * stub if the user quits, so it writes only once it has content.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
 		using _writer = this.#moveWriter.enter();
@@ -3341,8 +3381,21 @@ export class SessionManager {
 	async dropSession(sessionPath: string): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		await this.#drainAndCloseWriter();
+		const claim = this.#sessionClaim;
+		const ownedSessionId =
+			claim?.release &&
+			claim.sessionId === this.#sessionId &&
+			this.#sessionFile &&
+			path.resolve(this.#sessionFile) === path.resolve(sessionPath) &&
+			this.#storage instanceof FileSessionStorage &&
+			ownershipRoot(this.#storage.profile)
+				? claim.sessionId
+				: undefined;
 		try {
-			await this.#storage.deleteSessionWithArtifacts(sessionPath, { recapJournalPath: this.#recapJournalPath });
+			await this.#storage.deleteSessionWithArtifacts(sessionPath, {
+				recapJournalPath: this.#recapJournalPath,
+				ownedSessionId,
+			});
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
@@ -4011,12 +4064,20 @@ export class SessionManager {
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist) return;
-		// Closing gives up this process's ownership claims, those that switches in flight hold
-		// included; a later write reclaims the session.
-		SessionManager.#giveUpClaim(this.#sessionClaim);
-		this.#sessionClaim = undefined;
-		for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
-		this.#switchClaims.clear();
+		const releaseClaims = () => {
+			SessionManager.#giveUpClaim(this.#sessionClaim);
+			this.#sessionClaim = undefined;
+			for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
+			this.#switchClaims.clear();
+		};
+		const managed = this.#storage instanceof FileSessionStorage && ownershipRoot(this.#storage.profile) !== undefined;
+		// In a managed profile, deletion must not overtake a closing writer's disk tail.
+		using _claims = {
+			[Symbol.dispose]: () => {
+				if (managed) releaseClaims();
+			},
+		};
+		if (!managed) releaseClaims();
 		// A prior `flushSync` can self-conflict with this manager's own
 		// unconfirmed deferred publish; drain despite the latch so that
 		// publish can still confirm before we give up on the transcript.
@@ -4030,7 +4091,7 @@ export class SessionManager {
 			{ ignorePriorError: true },
 		);
 		await this.#pendingArtifactCopy?.done;
-		await this.#dropIfEmptyAndNoDraft();
+		if (!managed) await this.#dropIfEmptyAndNoDraft();
 		// Wait for any queued backing writes (IndexedSessionStorage per-path
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
@@ -4064,6 +4125,11 @@ export class SessionManager {
 				},
 				{ ignorePriorError: true },
 			).catch(() => undefined);
+		}
+		if (managed) {
+			releaseClaims();
+			// Conditional deletion acquires its own exclusive lock and rechecks content.
+			await this.#dropIfEmptyAndNoDraft();
 		}
 		if (this.#diskFailure) throw this.#diskFailure;
 	}

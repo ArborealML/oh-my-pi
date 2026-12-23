@@ -38,7 +38,7 @@ import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensib
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
-import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import type { InteractiveModeContext, QueueCommandInput, SubmittedUserInput } from "../../modes/types";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -661,17 +661,27 @@ export class InputController {
 		onForwarded: (forwarded: boolean) => void,
 		onError?: () => void,
 		audios?: AudioContent[],
+		restoreDraft = true,
 	): Promise<void> {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
-				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText }),
+				() =>
+					this.ctx.session.prompt(text, {
+						images,
+						audios,
+						richText,
+						...(restoreDraft
+							? { streamingBehavior: "steer" as const }
+							: { notifyOnDrop: false, throwOnDrop: true }),
+					}),
 				{ imageCount: images?.length ?? 0, richText },
 			);
 			onForwarded(forwarded);
 		} catch (error) {
-			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+			if (restoreDraft) this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 			onError?.();
+			if (!restoreDraft) throw error;
 		}
 	}
 
@@ -1553,8 +1563,12 @@ export class InputController {
 	}
 
 	/** Capture a draft and densely index only the images kept in its document. */
-	#captureDraft(text: string, richText?: readonly RichTextPart[]) {
-		const { pendingImages, pendingImageLinks, pendingAudios, pendingAudioLinks } = this.ctx.composer;
+	#captureDraft(text: string, richText?: readonly RichTextPart[], includeComposerMedia = true) {
+		const composer = this.ctx.composer;
+		const pendingImages = includeComposerMedia ? composer.pendingImages : [];
+		const pendingImageLinks = includeComposerMedia ? composer.pendingImageLinks : [];
+		const pendingAudios = includeComposerMedia ? composer.pendingAudios : [];
+		const pendingAudioLinks = includeComposerMedia ? composer.pendingAudioLinks : [];
 		const obfuscator = this.ctx.session.obfuscator;
 		if (obfuscator?.obfuscates()) {
 			richText = obfuscateRichText(richText ?? text, obfuscator);
@@ -1631,20 +1645,32 @@ export class InputController {
 		return { text, images, imageLinks, richText };
 	}
 
-	setupEditorSubmitHandler(): void {
-		const submit = async (raw: string, document: readonly RichTextPart[]) => {
+	setupEditorSubmitHandler(): (text: string, sessionId: string) => Promise<void> {
+		const submit = async (raw: string, document: readonly RichTextPart[], remoteSessionId?: string) => {
+			const remote = remoteSessionId !== undefined;
+			const navigation = remote ? this.ctx.sessionManager.branchNavigationRevision : undefined;
+			const verifyDestination = () => {
+				if (!remote) return;
+				if (
+					this.ctx.sessionManager.getSessionId() !== remoteSessionId ||
+					this.ctx.sessionManager.branchNavigationRevision !== navigation ||
+					this.ctx.session.isSessionTransitioning
+				)
+					throw new Error("The terminal switched sessions or branches. Review it before sending again.");
+				if (this.ctx.session.isRunActive || this.ctx.session.isStreaming) throw new Error("The session is busy.");
+			};
 			const submittedText = raw;
-			const submittedImages = [...this.ctx.composer.pendingImages];
-			const submittedAudios = [...this.ctx.composer.pendingAudios];
-			const captured = this.#captureDraft(raw.trim(), document);
+			const submittedImages = remote ? undefined : [...this.ctx.composer.pendingImages];
+			const submittedAudios = remote ? undefined : [...this.ctx.composer.pendingAudios];
+			const captured = this.#captureDraft(raw.trim(), document, !remote);
 			let { text, richText, images: inputImages, imageLinks: inputImageLinks } = captured;
 			const inputAudios = captured.audios;
-			this.#dropSubmittedPending(submittedImages, submittedAudios);
+			if (!remote) this.#dropSubmittedPending(submittedImages, submittedAudios);
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
-			const draftText = this.ctx.composer.text();
-			const armed = this.#armedBareCommand;
-			this.#armedBareCommand = undefined;
+			const draftText = remote ? undefined : this.ctx.composer.text();
+			const armed = remote ? undefined : this.#armedBareCommand;
+			if (!remote) this.#armedBareCommand = undefined;
 			const armedBareCommand =
 				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
 			const hasPendingImages = Boolean(inputImages?.length || inputAudios?.length);
@@ -1664,7 +1690,7 @@ export class InputController {
 
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
+			if (!remote && this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (text || richText?.length)
 					await this.#submitBtwFollowUp(
 						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
@@ -1677,7 +1703,12 @@ export class InputController {
 
 			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
+			if (
+				!remote &&
+				this.ctx.tangentFocus !== undefined &&
+				!text.startsWith("/") &&
+				!isCommandDraft(text, richText)
+			) {
 				if (!text && !hasPendingImages && !richText?.length) return;
 				this.#clearDraft(text, richText);
 				try {
@@ -1692,7 +1723,7 @@ export class InputController {
 			// A draft that starts with an agent's mention goes to that agent as the user's message,
 			// without moving the view (a parked agent revives).
 			const address = draftAddress(text);
-			if (address && !this.ctx.approvalOwnsComposer && this.ctx.isAddressable(address.id)) {
+			if (!remote && address && !this.ctx.approvalOwnsComposer && this.ctx.isAddressable(address.id)) {
 				const body = text.slice(address.bodyFrom).trim();
 				// A bare address sends nothing: keep it for the message to come.
 				if (!body && !hasPendingImages) {
@@ -1718,7 +1749,7 @@ export class InputController {
 			// Everything below (slash/bash/python, loop,
 			// compaction queueing) is main-session-only. A tool-approval dialog
 			// owning the composer is the main session's, so its draft steers main.
-			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
+			if (!remote && this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
 				await this.#submitToFocusedSession(text, "steer", richText, inputImages, inputImageLinks);
 				return;
 			}
@@ -1745,11 +1776,11 @@ export class InputController {
 			// interrupting a running turn (see AgentSession.resume).
 			if (isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())) {
 				if (this.ctx.onInputCallback) {
-					this.#clearDraft();
+					if (!remote) this.#clearDraft();
 					this.ctx.onInputCallback({ text, cancelled: false, started: true, resume: true });
 				} else if (this.ctx.session.isStreaming) {
 					// The input loop is parked on the running turn's prompt; resume here.
-					this.#clearDraft();
+					if (!remote) this.#clearDraft();
 					try {
 						await this.ctx.session.resume();
 					} catch (error) {
@@ -1759,7 +1790,6 @@ export class InputController {
 				return;
 			}
 
-			const runner = this.ctx.session.extensionRunner;
 			let hasInputImages = Boolean(inputImages?.length);
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
@@ -1771,7 +1801,8 @@ export class InputController {
 				await earlier;
 				// A startup-deferred extension's input hook must see the first submission.
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (runner?.hasHandlers("input")) {
+				verifyDestination();
+				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
 					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks, richText);
 					if (!input) {
 						// The handler consumed the submission. The editor text was reset
@@ -1786,8 +1817,10 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
+			verifyDestination();
 			const submittedMode = parseSlashCommand(text)?.name;
-			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
+			const source = remote ? ("companion" as const) : undefined;
+			const draftDetached = !remote && submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
 
 			if (!text && !hasInputImages && !richText?.length) return;
 
@@ -1795,7 +1828,7 @@ export class InputController {
 			if (queueBody !== undefined) {
 				await this.#queueForYield(queueBody, {
 					historyText: text,
-					original: { text, richText },
+					original: { text, richText, source },
 					richText: stripDraftPrefix(richText, 2),
 					images: inputImages,
 					imageLinks: inputImageLinks,
@@ -1803,7 +1836,9 @@ export class InputController {
 				return;
 			}
 
-			const bareSlashCommand = this.#resolveBareSlashCommand(text, submittedText, hasInputImages, armedBareCommand);
+			const bareSlashCommand = remote
+				? undefined
+				: this.#resolveBareSlashCommand(text, submittedText, hasInputImages, armedBareCommand);
 			if (bareSlashCommand?.confirm) {
 				this.#armedBareCommand = { text, sessionId: this.ctx.sessionManager.getSessionId() };
 				this.ctx.composer.setText(text);
@@ -1818,10 +1853,10 @@ export class InputController {
 			// Handle built-in slash commands
 			if (text) {
 				this.#recordSlashCommandUsage(text);
-				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
+				const input = { richText, images: inputImages, imageLinks: inputImageLinks, source };
 				let slashResult: string | boolean;
 				try {
-					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
+					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached, source });
 				} catch (error) {
 					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
@@ -1844,10 +1879,23 @@ export class InputController {
 				}
 			}
 
+			if (remote) {
+				verifyDestination();
+				const command = parseFileSlashInvocation(text);
+				if (
+					command &&
+					!isKnownSkillCommand(this.ctx, text, richText) &&
+					!this.#isKnownNonBuiltinSlashCommandToken(command.name)
+				) {
+					throw new Error(`Unknown or invalid slash command: /${command.name.slice(0, 128)}`);
+				}
+			}
+
 			// Collab guest: prompts execute on the host; local slash/skill/bash/
 			// python execution is host-only (builtins are gated inside
 			// executeBuiltinSlashCommand, which already consumed allowed ones).
 			if (this.ctx.collabGuest) {
+				if (remote) throw new Error("Submit in the terminal while it is joined to a collab session.");
 				if (text.startsWith("/")) {
 					this.ctx.showStatus(`${text.split(/\s+/, 1)[0]} is host-only during a collab session`);
 					this.ctx.composer.setText("");
@@ -1875,15 +1923,26 @@ export class InputController {
 			// transcript and runnable mid-turn, so they never steer the running work.
 			// The side question carries text only, so the submitted attachments drop.
 			if (
-				await this.#runSideFileCommand(text, {
-					detach: () => this.#detachSideSubmission(draftText, submittedImages),
-					restore: () =>
-						restoreDetachedDraft(this.ctx.composer, richText ?? submittedText, inputImages, inputImageLinks),
-				})
+				await this.#runSideFileCommand(
+					text,
+					draftText === undefined
+						? undefined
+						: {
+								detach: () => this.#detachSideSubmission(draftText, submittedImages),
+								restore: () =>
+									restoreDetachedDraft(
+										this.ctx.composer,
+										richText ?? submittedText,
+										inputImages,
+										inputImageLinks,
+									),
+							},
+				)
 			) {
 				return;
 			}
 
+			verifyDestination();
 			// Handle skill commands (/skill:name [args]). Enter ⇒ steer (matches the
 			// free-text Enter semantics below); Ctrl+Enter routes through `handleFollowUp`.
 			// During compaction, queue immediately so bash/python/loop-mode branches do
@@ -1895,11 +1954,18 @@ export class InputController {
 					this.ctx.setLoopPrompt(text);
 				}
 				if (this.ctx.session.isCompacting) {
+					if (remote) throw new Error("The session is compacting.");
 					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 					this.ctx.queueCompactionMessage(text, "steer", images, { richText });
 					return;
 				}
-				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, { richText })) {
+				if (
+					await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, {
+						richText,
+						source,
+						verifyIdleDestination: remote ? verifyDestination : undefined,
+					})
+				) {
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -1917,16 +1983,18 @@ export class InputController {
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
 					if (this.ctx.session.isBashRunning) {
-						this.ctx.showWarning(
-							`A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
-						);
+						const message = `A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`;
+						if (remote) throw new Error(message);
+						this.ctx.showWarning(message);
 						this.ctx.composer.setText(text);
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
 					await this.ctx.handleBashCommand(command, isExcluded);
-					this.ctx.isBashMode = false;
-					this.ctx.updateEditorBorderColor();
+					if (!remote) {
+						this.ctx.isBashMode = false;
+						this.ctx.updateEditorBorderColor();
+					}
 					return;
 				}
 			}
@@ -1938,22 +2006,25 @@ export class InputController {
 				const { code, isExcluded } = pythonCommand;
 				if (code) {
 					if (this.ctx.session.isEvalRunning) {
-						this.ctx.showWarning(
-							`A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
-						);
+						const message = `A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`;
+						if (remote) throw new Error(message);
+						this.ctx.showWarning(message);
 						this.ctx.composer.setText(text);
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
 					await this.ctx.handlePythonCommand(code, isExcluded);
-					this.ctx.isPythonMode = false;
-					this.ctx.updateEditorBorderColor();
+					if (!remote) {
+						this.ctx.isPythonMode = false;
+						this.ctx.updateEditorBorderColor();
+					}
 					return;
 				}
 			}
 
-			// Queue input during compaction
+			// Queue terminal input during compaction. Companion retries belong to its client.
 			if (this.ctx.session.isCompacting) {
+				if (remote) throw new Error("The session is compacting.");
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.queueCompactionMessage(text, "steer", images, { richText });
 				// An inline `/loop` body queued here arms the loop only when it is
@@ -1969,10 +2040,12 @@ export class InputController {
 			// submission path creates an optimistic user message; otherwise a
 			// consumed command remains rendered like a prompt sent to the model.
 			if (this.#isLocalExtensionCommand(text)) {
-				this.#clearDraft(text, richText);
+				if (remote) this.ctx.composer.addToHistory(text, richText);
+				else this.#clearDraft(text, richText);
 				try {
 					await this.ctx.session.prompt(text, { images: inputImages, audios: inputAudios, richText });
 				} catch (error) {
+					if (remote) throw error;
 					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
 				}
 				return;
@@ -1990,6 +2063,8 @@ export class InputController {
 				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
 				// turn took steer as usual.
 				if (
+					// Only a local draft can be handed back to the terminal by a failed aside.
+					!remote &&
 					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
 					submittedMode !== "loop" &&
 					!inputAudios?.length &&
@@ -2016,6 +2091,7 @@ export class InputController {
 					},
 					undefined,
 					inputAudios,
+					!remote,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -2043,8 +2119,15 @@ export class InputController {
 				// streaming-branch Enter (above) and keeps the message from throwing
 				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
-					{ text, richText, images, imageLinks: inputImageLinks, audios: inputAudios, streamingBehavior: "steer" },
-					{ clearEditor: false },
+					{
+						text,
+						richText,
+						images,
+						imageLinks: inputImageLinks,
+						audios: inputAudios,
+						...(source ? { source } : { streamingBehavior: "steer" as const }),
+					},
+					{ clearEditor: false, preserveDraft: remote },
 				);
 				this.ctx.onInputCallback(submission);
 			} else {
@@ -2069,6 +2152,7 @@ export class InputController {
 					},
 					parkLoop,
 					inputAudios,
+					!remote,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
@@ -2078,6 +2162,15 @@ export class InputController {
 		// expansion, `/queue`, mode commands), the same as for the follow-up key. The returned promise
 		// settles when this submission's dispatch ends.
 		this.ctx.composer.onSubmit = (text, richText) => this.#trackSubmission(text, richText, submit);
+		return async (text, sessionId) => {
+			const transformed = this.ctx.composer.transformSubmission(text);
+			if (transformed === undefined) throw new Error("An extension cancelled the submission.");
+			await this.#trackSubmission(transformed, [transformed], submit, sessionId);
+		};
+	}
+
+	get isDispatchingSubmission(): boolean {
+		return this.#submissionDispatches.size > 0;
 	}
 
 	/**
@@ -2148,7 +2241,7 @@ export class InputController {
 	 * `draft.detach` releases the submission's remaining editor state before the side question
 	 * runs; `draft.restore` hands the submission back when its template fails to render.
 	 */
-	async #runSideFileCommand(text: string, draft: { detach?: () => void; restore: () => void }): Promise<boolean> {
+	async #runSideFileCommand(text: string, draft?: { detach?: () => void; restore: () => void }): Promise<boolean> {
 		const invocation = parseFileSlashInvocation(text);
 		if (!invocation || !this.ctx.fileSlashCommands.has(invocation.name)) return false;
 		const session = this.ctx.session;
@@ -2161,12 +2254,13 @@ export class InputController {
 		try {
 			question = renderFileSlashCommand(command, invocation.args);
 		} catch (error) {
+			if (!draft) throw error;
 			draft.restore();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return true;
 		}
 		this.ctx.composer.addToHistory(text);
-		draft.detach?.();
+		draft?.detach?.();
 		const args = invocation.args.trim();
 		await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
 		return true;
@@ -2600,10 +2694,16 @@ export class InputController {
 		streamingBehavior: "steer" | "followUp",
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
-		options?: { richText?: readonly RichTextPart[]; preserveDraft?: boolean },
+		options?: {
+			richText?: readonly RichTextPart[];
+			preserveDraft?: boolean;
+			source?: SubmittedUserInput["source"];
+			verifyIdleDestination?: () => void;
+		},
 	): Promise<boolean> {
 		const richText = options?.richText;
 		const preserveDraft = options?.preserveDraft;
+		const remote = options?.source === "companion";
 		if (!isKnownSkillCommand(this.ctx, text, richText)) return false;
 		const draftImages = images && images.length > 0 ? [...images] : undefined;
 		const draftImageLinks = draftImages && imageLinks && imageLinks.length > 0 ? [...imageLinks] : undefined;
@@ -2615,19 +2715,25 @@ export class InputController {
 			}
 		};
 
-		if (preserveDraft) this.ctx.composer.addToHistory(text, richText);
+		if (preserveDraft || remote) this.ctx.composer.addToHistory(text, richText);
 		else this.#clearDraft(text, richText);
 		try {
 			const dispatched = await invokeSkillCommandFromText(this.ctx, text, streamingBehavior, {
+				verifyIdleDestination: options?.verifyIdleDestination,
 				images: draftImages,
 				imageLinks: draftImageLinks,
 				richText,
 				optimistic: true,
 				propagateErrors: true,
+				...(remote && { throwOnDrop: true }),
 			});
-			if (!dispatched) restoreDraft();
+			if (!dispatched) {
+				if (remote) throw new Error("The skill is no longer available.");
+				restoreDraft();
+			}
 			return dispatched;
 		} catch (error) {
+			if (remote) throw error;
 			restoreDraft();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return true;
@@ -2672,25 +2778,20 @@ export class InputController {
 
 	/**
 	 * Queue `/queue` input behind an active turn, or start it immediately when idle.
-	 * `detached` is a submission whose draft already left the editor: its
-	 * attachments are queued and its text is restored if queueing fails. Without
-	 * it, the live editor draft is the submission.
+	 * Without an explicit submission, use the live terminal draft.
 	 */
-	async handleQueueCommand(
-		text: string,
-		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-	): Promise<void> {
+	async handleQueueCommand(text: string, submission?: QueueCommandInput): Promise<void> {
 		const composer = this.ctx.composer;
-		const original = detached?.richText ?? (detached ? undefined : composer.richText());
-		const source = detached ?? { images: [...composer.pendingImages], imageLinks: [...composer.pendingImageLinks] };
-		const textPrefix = detached
-			? detached.text.length - text.length
+		const original = submission ? submission.richText : composer.richText();
+		const source = submission ?? { images: [...composer.pendingImages], imageLinks: [...composer.pendingImageLinks] };
+		const textPrefix = submission
+			? submission.text.length - text.length
 			: composer.expandedText().trim().length - text.length;
 		await this.#queueForYield(text, {
 			richText: stripDraftPrefix(original, Math.max(0, textPrefix)),
 			images: source.images?.length ? source.images : undefined,
 			imageLinks: source.imageLinks?.length ? source.imageLinks : undefined,
-			original: detached ? { text: detached.text, richText: original } : undefined,
+			original: submission ? { text: submission.text, richText: original, source: submission.source } : undefined,
 		});
 	}
 
@@ -2701,13 +2802,16 @@ export class InputController {
 			richText?: readonly RichTextPart[];
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
-			original?: { text: string; richText?: readonly RichTextPart[] };
+			original?: Pick<QueueCommandInput, "text" | "richText" | "source">;
 		},
 	): Promise<void> {
 		const composer = this.ctx.composer;
 		const original = options.original ?? { text: options.historyText ?? text, richText: options.richText };
+		const remote = original.source === "companion";
 		if (this.ctx.collabGuest) {
-			this.ctx.showStatus("/queue is host-only during a collab session");
+			const message = "/queue is host-only during a collab session";
+			if (remote) throw new Error(message);
+			this.ctx.showStatus(message);
 			restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
 			return;
 		}
@@ -2732,8 +2836,10 @@ export class InputController {
 				messages.push({ text: item, images: index === 0 ? options.images : undefined });
 		}
 		if (messages.length === 0) {
+			const message = "Usage: /queue <message> (or start a prompt with -> / =>)";
+			if (remote) throw new Error(message);
 			if (!options.original) this.#clearDraft();
-			this.ctx.showWarning("Usage: /queue <message> (or start a prompt with -> / =>)");
+			this.ctx.showWarning(message);
 			return;
 		}
 		if (options.historyText !== undefined && !shouldSkipHistory(options.historyText)) {
@@ -2743,6 +2849,7 @@ export class InputController {
 
 		this.releaseStaleYieldCompaction();
 		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
+			if (remote) throw new Error("The session is compacting.");
 			for (const message of messages) this.ctx.compactionQueuedMessages.push({ ...message, mode: "followUp" });
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showStatus(
@@ -2768,7 +2875,7 @@ export class InputController {
 					this.ctx.recordLocalSubmission(message.text, message.images?.length ?? 0, message.richText),
 				);
 				const imageLinks = first!.images?.map(image => options.imageLinks?.[options.images?.indexOf(image) ?? -1]);
-				if (this.ctx.onInputCallback) {
+				if (!remote && this.ctx.onInputCallback) {
 					this.ctx.onInputCallback(
 						this.ctx.startPendingSubmission({
 							...first!,
@@ -2787,12 +2894,13 @@ export class InputController {
 									richText: first!.richText,
 									streamingBehavior: "followUp",
 									followUps,
+									...(remote && { notifyOnDrop: false, throwOnDrop: true }),
 								}),
 							{ imageCount: first!.images?.length ?? 0, richText: first!.richText },
 						);
 					} catch (error) {
 						for (const dispose of disposeRest) dispose();
-						if (!followUps) throw error;
+						if (remote || !followUps) throw error;
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 						return;
 					}
@@ -2812,6 +2920,10 @@ export class InputController {
 				queuedCount++;
 			}
 		} catch (error) {
+			if (remote) {
+				this.ctx.updatePendingMessagesDisplay();
+				throw error;
+			}
 			if (queuedCount === 0) {
 				restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
 			} else {
@@ -3098,13 +3210,15 @@ export class InputController {
 	async #trackSubmission(
 		text: string,
 		richText: readonly RichTextPart[],
-		dispatch: (text: string, richText: readonly RichTextPart[]) => Promise<void>,
+		dispatch: (text: string, richText: readonly RichTextPart[], remoteSessionId?: string) => Promise<void>,
+		remoteSessionId?: string,
 	): Promise<void> {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
 		try {
-			await dispatch(text, richText);
+			await dispatch(text, richText, remoteSessionId);
 		} catch (error) {
+			if (remoteSessionId !== undefined) throw error;
 			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
 			logger.error("Interactive submission failed", { err: error });
 			this.#restoreResetSubmission(richText ?? text);
