@@ -143,6 +143,7 @@ import { buildHotkeysMarkdown } from "../../ui/keys/hotkeys";
 import { actionKey } from "../../ui/keys/hints";
 import { ContextViewerModel, contextHead } from "../../ui/overlays/panels/context-viewer";
 import type { OverlayHandle } from "../../ui/shell/overlays";
+import { companionOverlayScope } from "../companion-overlay";
 import { ExecRun } from "../../ui/transcript/exec-run";
 import {
 	contextViewerView,
@@ -293,12 +294,17 @@ export class CommandController {
 	 * `onKey` on the sheet itself (for content that rebuilds its root). Callers
 	 * close any previous report first.
 	 */
-	#showSheet(content: JSXNode, dispose: () => void, options: ReportSheetOptions & { focus?: UiNode }): void {
-		const { focus, ...frame } = options;
+	#showSheet(
+		content: JSXNode,
+		dispose: () => void,
+		options: ReportSheetOptions & { focus?: UiNode; companion?: boolean },
+	): void {
+		const { focus, companion, ...frame } = options;
 		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
 			focus: root => focus ?? root,
 			mouse: "off",
 			blockUnderlyingFocus: !this.ctx.shell.native(),
+			companion: companion ? companionOverlayScope(this.ctx) : undefined,
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {
 				if (this.#report?.sheet !== sheet) return;
@@ -321,7 +327,7 @@ export class CommandController {
 	 * `/usage`, its body scrolled by the terminal once it is long, closed by
 	 * Esc or Close.
 	 */
-	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void {
+	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode; companion?: boolean }): void {
 		this.#clearReport();
 		this.#closeReportSheet();
 		const native = this.ctx.shell.native();
@@ -337,7 +343,9 @@ export class CommandController {
 				focused: () => placement() === "page" || placement() === "sheet",
 				maxRows: () => {
 					const at = placement();
-					return at === "page" ? size().rows : at === "inline" ? this.ctx.commandReportRows() : undefined;
+					if (at === "inline") return this.ctx.commandReportRows();
+					if (at === "page" || (at === "sheet" && options.companion)) return size().rows;
+					return undefined;
 				},
 				onClose: () => this.#closeReportSheet(),
 			}) as UiNode,
@@ -348,6 +356,7 @@ export class CommandController {
 				page: false,
 				head: options.head ?? options.title,
 				focus: node,
+				companion: options.companion,
 			});
 			return;
 		}
@@ -358,7 +367,7 @@ export class CommandController {
 		}).rows.length;
 		if (height > inline) {
 			placement.set("page");
-			this.#showSheet(node, dispose, { page: true, focus: node });
+			this.#showSheet(node, dispose, { page: true, focus: node, companion: options.companion });
 			return;
 		}
 		placement.set("inline");
@@ -368,10 +377,11 @@ export class CommandController {
 	}
 
 	/** A titled markdown report; see {@link showCommandReport}. */
-	#showMarkdownPanel(title: string, markdown: string): void {
+	#showMarkdownPanel(title: string, markdown: string, companion = false): void {
 		this.showCommandReport({
 			title,
 			body: () => markdownView(markdown.trim()),
+			companion,
 		});
 	}
 
@@ -1077,7 +1087,7 @@ export class CommandController {
 				? ""
 				: `\n\n${currentTheme().fg("dim", "Use")} ${bold("/changelog full")} ${currentTheme().fg("dim", "to view the complete changelog.")}`;
 
-		this.#showMarkdownPanel(title, changelogMarkdown + hint);
+		this.#showMarkdownPanel(title, changelogMarkdown + hint, true);
 	}
 
 	handleHotkeysCommand(): void {

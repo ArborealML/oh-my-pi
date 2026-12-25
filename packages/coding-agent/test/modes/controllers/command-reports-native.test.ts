@@ -109,6 +109,7 @@ describe("command reports in Tern", () => {
 			wrap: "word",
 			spans: [{ t: "Manage servers.\n\n" }, { t: "Commands:", s: "accent" }, { t: "\n  /mcp list" }],
 		});
+		expect(ui.shell.projectOverlay(320, 160)).toBeUndefined();
 
 		pressKey(ui.shell, "escape");
 		app.expectClosedToComposer();
@@ -122,6 +123,28 @@ describe("command reports in Tern", () => {
 		const markdown = String(app.body().p.text);
 		expect(markdown).not.toContain("\x1b");
 		expect(markdown.endsWith("Use /changelog full to view the complete changelog.")).toBe(true);
+
+		const projected = app.ui.shell.projectOverlay(320, 160)!;
+		expect(projected.lines[0]).toContain("Last Release");
+		expect(projected.dispatch({ type: "key", key: { id: "escape", raw: "\x1b", kind: "press" } })).toBe(true);
+		app.expectClosedToComposer();
+	});
+
+	it("scrolls an opted-in keyboard-only report from a Companion wheel", async () => {
+		await using app = await tern();
+		app.controller().showCommandReport({
+			title: "History",
+			companion: true,
+			body: () => jsx("text", { text: Array.from({ length: 60 }, (_, n) => `Line ${n + 1}.`).join("\n") }),
+		});
+		const project = () => app.ui.shell.projectOverlay(320, 160)!;
+		const top = project();
+		expect(top.lines[2]).toContain("Line 1.");
+		top.dispatch({ type: "mouse", mouse: { col: 8, row: 5, action: "press", button: "wheel-down", mods: [] } });
+		const scrolled = project();
+		expect(scrolled.lines[2]).toContain("Line 2.");
+		scrolled.dispatch({ type: "mouse", mouse: { col: 8, row: 5, action: "press", button: "wheel-up", mods: [] } });
+		expect(project().lines[2]).toContain("Line 1.");
 	});
 
 	it("mounts /hotkeys as the keyboard-shortcuts sheet of grouped keycap tables, closed by Close or Escape", async () => {

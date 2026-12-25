@@ -273,6 +273,7 @@ import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
 import { CompanionBridge, companionOptions } from "./companion-bridge";
 import { createCompanionControls } from "./companion-controls";
+import { DIALOG_MAX_COLUMNS, DIALOG_MAX_ROWS } from "./companion-overlay";
 import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
@@ -6266,8 +6267,27 @@ export class InteractiveMode implements InteractiveModeContext {
 						partial: session.agent.state.streamMessage,
 					};
 				},
+				history: () =>
+					this.session.buildTranscriptSessionContext({
+						collapseCompactedHistory: false,
+						includeLiveTranscript: true,
+						keepInFlightToolCalls: true,
+					}).messages,
+				imageRoot: () => process.cwd(),
 				todos: () => this.session.getTodoPhases(),
 				commands: () => this.#companionCommandNames(),
+				overlay: () => {
+					if (
+						this.#isShuttingDown ||
+						this.collabGuest ||
+						this.viewSession !== this.session ||
+						this.editorAreaDialogOpen() ||
+						this.approvalOwnsComposer ||
+						this.#extensionUiController.composerAsk()
+					)
+						return undefined;
+					return this.shell.projectOverlay(DIALOG_MAX_COLUMNS, DIALOG_MAX_ROWS);
+				},
 				controls: createCompanionControls(this, {
 					bridgeToken: token,
 					imageInput: true,

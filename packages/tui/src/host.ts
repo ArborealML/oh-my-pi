@@ -35,6 +35,7 @@ import {
 	type TranscriptScroll,
 } from "./term/backend";
 import type { Theme } from "./theme/contract";
+import type { Block } from "./term/paint";
 import { prepareHighlighting } from "./text/highlight";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
@@ -164,6 +165,8 @@ export interface Host {
 	readonly inputAvailable: boolean;
 	/** Route `event` to the focused node as if the terminal sent it (a paste the app recovered itself). */
 	dispatch(event: InputEvent): void;
+	/** The terminal paint of the foremost fullscreen overlay, if it is `node`. Undefined natively. */
+	fullscreenOverlay(node: UiNode): Block | undefined;
 	/** Whether the terminal advertises TSP feature `name` (reactive; always false in the terminal renderer). */
 	feature(name: string): boolean;
 	/**
@@ -301,6 +304,7 @@ type Renderer = Pick<
 	| "redescribe"
 	| "renew"
 	| "dispatch"
+	| "fullscreenOverlay"
 	| "feature"
 	| "checkoutShown"
 	| "setMouse"
@@ -456,6 +460,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			redescribe: node => backend.redescribe(node),
 			renew: () => backend.renew(),
 			dispatch: event => backend.dispatch(event),
+			fullscreenOverlay: () => undefined,
 			feature: name => connection.hasFeature(name),
 			checkoutShown: () => connection.checkout(),
 			setMouse: tracking => driver.setMouse(tracking),
@@ -532,6 +537,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			redescribe: () => {},
 			renew: () => {},
 			dispatch: event => backend.dispatch(event),
+			fullscreenOverlay: node => backend.fullscreenOverlay(node),
 			feature: () => false,
 			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
@@ -591,9 +597,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		redescribe: node => renderer.redescribe(node),
 		renew: () => renderer.renew(),
 		get inputAvailable() {
-			return inputAvailable();
+			return !stopped && inputAvailable();
 		},
 		dispatch: event => renderer.dispatch(event),
+		fullscreenOverlay: node => (!stopped && inputAvailable() ? renderer.fullscreenOverlay(node) : undefined),
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),
 		async suspend(run) {

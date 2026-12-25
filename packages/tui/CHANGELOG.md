@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Hosts can display the active fullscreen overlay on a second device and route clicks and scrolling to that overlay.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

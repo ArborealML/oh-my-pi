@@ -61,6 +61,28 @@ export function widgetFor(node: UiNode): Widget | undefined {
 	return byRole(roleWidgets, node) ?? widgets.get(node.kind);
 }
 
+/** Deliver a painted hit through its own widget and action path. */
+export function dispatchHit(
+	path: readonly UiNode[],
+	hit: Hit,
+	mouse: MouseEvent,
+	at: Cell,
+	context: () => WidgetContext,
+	beforeAction?: () => void,
+): "widget" | "action" | undefined {
+	if (widgetFor(hit.node)?.mouse?.(hit.node, mouse, at, context(), hit)) return "widget";
+	if (mouse.action !== "press" || mouse.button !== "left") return undefined;
+	if (hit.act) {
+		beforeAction?.();
+		bubbleEvent(path, { type: "action", key: keypathOf(path), act: hit.act, mods: mouse.mods });
+		return "action";
+	}
+	if (hit.item === undefined) return undefined;
+	beforeAction?.();
+	bubbleEvent(path, { type: "select", key: keypathOf(path), item: hit.item });
+	return "action";
+}
+
 const kState = Symbol("pi-tui.term.widget-state");
 
 interface StateHolder {

@@ -6,8 +6,10 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { TodoPhase, TodoStatus } from "../tools/details/todo";
 import { truncateHeadBytes } from "../tools/streaming-output";
+import type { OverlayProjection } from "../ui/shell/shell";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import type { CompanionControls, ControlAction, ControlState } from "./companion-controls";
+import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
 
 const FRAME_BYTES = 16 * 1024 * 1024;
 const SNAPSHOT_TEXT_BYTES = 512 * 1024;
@@ -70,7 +72,10 @@ interface SessionView {
 }
 
 interface CompanionHost {
+	history?(): readonly AgentMessage[];
+	imageRoot?(): string;
 	controls?: CompanionControls;
+	overlay?(): OverlayProjection | undefined;
 	complete?(text: string, signal: AbortSignal): Promise<string[]>;
 	view(): SessionView;
 	todos?(): readonly TodoPhase[];
@@ -80,9 +85,14 @@ interface CompanionHost {
 }
 
 type Action = { id: string; request: string } & (
+	| { type: "history"; branch: string; before: Cursor }
 	| { type: "submit"; text: string; revision: string; images?: unknown }
 	| { type: "answer"; decision: string; choice: number | null; text?: string }
-	| { type: "control"; revision: string; action: ControlAction | { op: "notify"; policy: CompanionAlertPolicy } }
+	| {
+			type: "control";
+			revision: string;
+			action: ControlAction | DialogAction | { op: "notify"; policy: CompanionAlertPolicy };
+	  }
 	| { type: "complete"; revision: string; text: string }
 );
 
@@ -105,7 +115,25 @@ interface Dialog {
 	wait?: string;
 }
 
+// Source message count and number of rows already consumed from its tail.
+// One assistant message can span a page boundary between parallel tools.
+type Cursor = [number, number];
+interface History {
+	before: Cursor;
+	positions: Cursor[];
+}
+
+interface ActiveOverlay {
+	sessionId: string;
+	branch: string;
+	source: OverlayProjection;
+	dialog: ProjectedDialog;
+	redacted: Set<number>;
+}
+
 interface SentView {
+	branch: string;
+	history: History;
 	controls?: ControlState;
 	policy?: CompanionAlertPolicy;
 	revision: string;
@@ -117,6 +145,7 @@ interface SentView {
 	todos?: Todo[];
 	commands: string[];
 	decision?: Decision;
+	dialog?: ProjectedDialog;
 	notice?: string;
 	stream: string;
 }
@@ -156,6 +185,7 @@ export class CompanionBridge {
 	#generation = 0;
 	#alerts = new CompanionAlerts(message => this.notice(message));
 	#dialogs = new Set<Dialog>();
+	#overlay: ActiveOverlay | undefined;
 	#notice: { sessionId: string; text: string; key?: string } | undefined;
 	#last: SentView | undefined;
 	#transcriptDirty = true;
@@ -185,6 +215,10 @@ export class CompanionBridge {
 
 	#revision(view: SessionView): string {
 		return `${this.#incarnation}:${this.#generation}:${view.navigation}:${view.transcriptEpoch}`;
+	}
+
+	#branch(view: SessionView): string {
+		return `${this.#incarnation}:${view.navigation}:${view.transcriptEpoch}`;
 	}
 
 	close(): void {
@@ -324,6 +358,7 @@ export class CompanionBridge {
 			clearTimeout(this.#dialTimer);
 			this.#attempt = 0;
 			this.#last = undefined;
+			this.#overlay = undefined;
 			this.#flush();
 			// The terminal also has unbridged pickers and commands that register while idle.
 			// Observe their metadata without publishing or rebuilding unchanged transcripts.
@@ -376,6 +411,32 @@ export class CompanionBridge {
 		for (const dialog of this.#dialogs)
 			if (dialog.sessionId === id && dialog.navigation === this.host.view().navigation) return dialog;
 		return undefined;
+	}
+
+	#observeOverlay(view: SessionView): ActiveOverlay | undefined {
+		const previous = this.#overlay;
+		this.#overlay = undefined;
+		if (this.#starting || !this.#controls || !view.terminalOnly || view.transitioning || this.#dialogs.size)
+			return undefined;
+		const source = this.host.overlay?.();
+		if (!source) return undefined;
+		const output = overlayRows(source, text => this.#masked(text));
+		if (!output) return undefined;
+		const branch = this.#branch(view);
+		return (this.#overlay =
+			previous?.source === source &&
+			previous.sessionId === view.id &&
+			previous.branch === branch &&
+			Bun.deepEquals(previous.dialog.lines, output.lines) &&
+			Bun.deepEquals(previous.redacted, output.redacted)
+				? previous
+				: {
+						sessionId: view.id,
+						branch,
+						source,
+						dialog: { id: crypto.randomUUID(), cols: source.columns, lines: output.lines },
+						redacted: output.redacted,
+					});
 	}
 
 	#observeControls(view: SessionView): void {
@@ -441,6 +502,21 @@ export class CompanionBridge {
 			this.#send(socket, { type: "completions", id: view.id, request: command.request, items });
 			return true;
 		}
+		if (command.action.op === "dialog") {
+			const published = this.#last?.dialog;
+			if (published?.id !== command.action.target)
+				throw new Error("The dialog changed. Review it before trying again.");
+			const event = overlayEvent(command.action, published);
+			if (!event) throw new Error("That dialog input is not available.");
+			const overlay = this.#observeOverlay(view);
+			if (!overlay || overlay.dialog !== published)
+				throw new Error("The dialog changed. Review it before trying again.");
+			if (command.action.key === "click" && overlay.redacted.has(command.action.y))
+				throw new Error("That dialog input is not available.");
+			verify();
+			if (!overlay.source.dispatch(event)) throw new Error("The dialog changed. Review it before trying again.");
+			return false;
+		}
 		if (this.#controlling) throw new Error("Another control action is pending.");
 		// An agent message can await the entire turn. Stop must remain available.
 		const exclusive = command.action.op !== "message" && command.action.op !== "inspect";
@@ -463,7 +539,24 @@ export class CompanionBridge {
 			this.#observeControls(view);
 		if (action.id !== view.id) error = "The terminal switched to another session.";
 		else if (view.transitioning) error = "The terminal is switching sessions.";
-		else if (action.type === "control" || action.type === "complete") {
+		else if (action.type === "history") {
+			if (action.branch !== this.#branch(view)) error = "The session history changed.";
+			else {
+				const source = this.host.history?.() ?? view.messages;
+				if (action.before[0] > source.length) error = "The session history changed.";
+				else {
+					const page = this.#snapshotMessages(source, action.before);
+					this.#send(socket, {
+						type: "history",
+						id: view.id,
+						request: action.request,
+						branch: action.branch,
+						...page,
+					});
+					return;
+				}
+			}
+		} else if (action.type === "control" || action.type === "complete") {
 			try {
 				if (await this.#control(socket, action, view)) return;
 			} catch (cause) {
@@ -543,7 +636,10 @@ export class CompanionBridge {
 		if (socket?.readyState !== WebSocket.OPEN) return;
 		const view = this.host.view();
 		// Transcript and ID may change in either order during a transition.
-		if (view.transitioning) return;
+		if (view.transitioning) {
+			this.#overlay = undefined;
+			return;
+		}
 		const previous = this.#last;
 		this.#observeControls(view);
 		const switched = previous?.id !== view.id;
@@ -561,6 +657,7 @@ export class CompanionBridge {
 			if (next.length !== commands.length || next.some((name, index) => name !== commands[index])) commands = next;
 		}
 		let messages = previous?.messages ?? [];
+		let history = previous?.history;
 		if (
 			switched ||
 			this.#epoch !== view.transcriptEpoch ||
@@ -574,8 +671,11 @@ export class CompanionBridge {
 			this.#sourceLength = view.messages.length;
 			this.#sourceTail = view.messages.at(-1);
 			this.#transcriptDirty = false;
-			messages = this.#snapshotMessages(view.messages);
+			({ messages, history } = this.#snapshotMessages(this.host.history?.() ?? view.messages));
+			// Older clients do not know how to request the preceding window.
+			if (history.before[0]) messages.unshift({ role: "custom", text: TRANSCRIPT_OMITTED });
 		}
+		if (!history) return;
 		// Todo edits need not alter the transcript or invalidate pending controls.
 		const phases = this.host.todos?.();
 		const todoSnapshot = phases && this.#snapshotTodos(phases);
@@ -588,8 +688,9 @@ export class CompanionBridge {
 		}
 		const remote = this.#activeDialog(view.id)?.remote;
 		const decision = remote?.claimed ? undefined : remote?.decision;
+		const dialog = this.#observeOverlay(view)?.dialog;
 		const explicitTerminalDialog = this.#dialogs.size > 0 && !decision;
-		const terminalOnly = explicitTerminalDialog || (view.terminalOnly && !decision);
+		const terminalOnly = explicitTerminalDialog || (view.terminalOnly && !decision && !dialog);
 		const notice = terminalOnly
 			? TERMINAL_DIALOG_NOTICE
 			: this.#notice?.sessionId === view.id
@@ -597,16 +698,19 @@ export class CompanionBridge {
 				: undefined;
 		const next = {
 			revision: this.#revision(view),
+			branch: this.#branch(view),
 			controls: this.#controls,
 			policy: this.#policy,
 			id: view.id,
 			title: this.#text(view.title),
 			project: this.#text(view.project),
-			busy: this.#starting || view.busy || this.#submitting || terminalOnly || !!decision,
+			busy: this.#starting || view.busy || this.#submitting || terminalOnly || !!decision || !!dialog,
 			messages,
+			history,
 			todos,
 			commands,
 			decision,
+			dialog,
 			notice,
 			stream,
 		};
@@ -623,6 +727,7 @@ export class CompanionBridge {
 			previous.todos !== todos ||
 			previous.commands !== commands ||
 			previous.decision !== decision ||
+			previous.dialog !== dialog ||
 			previous.notice !== notice
 		) {
 			const { id, title, project, busy } = next;
@@ -630,13 +735,17 @@ export class CompanionBridge {
 				type: "state",
 				state: {
 					revision: next.revision,
+					branch: next.branch,
 					controls: next.controls,
 					policy: next.policy,
 					session: { id, title, project, busy, live: true },
 					messages,
+					history,
+					imageRoot: this.host.imageRoot?.(),
 					todos,
 					commands,
 					decision,
+					dialog,
 					notice,
 					stream,
 				},
@@ -671,32 +780,47 @@ export class CompanionBridge {
 		return todos;
 	}
 
-	#snapshotMessages(source: readonly AgentMessage[]): Message[] {
-		const result: Message[] = [];
-		const first = Math.max(0, source.length - MAX_MESSAGES);
+	#snapshotMessages(
+		source: readonly AgentMessage[],
+		[end, skip]: Cursor = [source.length, 0],
+	): {
+		messages: Message[];
+		history: History;
+	} {
+		const messages: Message[] = [];
+		const positions: Cursor[] = [];
+		const first = Math.max(0, end - MAX_MESSAGES);
 		let remaining = SNAPSHOT_TEXT_BYTES - TRANSCRIPT_OMITTED.length;
 		let imageBytes = IMAGE_BYTES;
-		let index = source.length - 1;
-		messages: for (; index >= first; index--) {
-			const message = source[index]!;
-			for (const row of this.#project(message)) {
+		let before: Cursor = [first, 0];
+		outer: for (let i = end - 1; i >= first; i--) {
+			let offset = 0;
+			for (const row of this.#project(source[i]!)) {
+				if (i === end - 1 && offset < skip) {
+					offset++;
+					continue;
+				}
+				const position: Cursor = [i + 1, offset++];
+				let item: Message;
 				if ("image" in row) {
 					const image = boundedImage(row.image, imageBytes);
 					if (!image) continue;
-					if (result.length >= MAX_MESSAGES) break messages;
 					imageBytes -= image.data.length;
-					result.push({ role: "image", text: `data:${image.mimeType};base64,${image.data}` });
-					continue;
+					item = { role: "image", text: `data:${image.mimeType};base64,${image.data}` };
+				} else {
+					if (!row.text && !row.tool) continue;
+					remaining -= Buffer.byteLength(row.text) + (row.tool ? toolTextBytes(row.tool) : 0);
+					item = row;
 				}
-				if (!row.text && !row.tool) continue;
-				remaining -= Buffer.byteLength(row.text) + (row.tool ? toolTextBytes(row.tool) : 0);
-				if (remaining < 0 || result.length >= MAX_MESSAGES) break messages;
-				result.push(row);
+				if (remaining < 0 || messages.length >= MAX_MESSAGES) {
+					before = position;
+					break outer;
+				}
+				messages.push(item);
+				positions.push(position);
 			}
 		}
-		if (index >= 0) result.push({ role: "custom", text: TRANSCRIPT_OMITTED });
-		result.reverse();
-		return result;
+		return { messages: messages.reverse(), history: { before, positions: positions.reverse() } };
 	}
 
 	// The snapshot collects newest rows first, then reverses them for display.
@@ -735,7 +859,11 @@ export class CompanionBridge {
 				const tool = this.#toolIdentity(message.toolCallId, message.toolName);
 				if (message.isError) tool.failed = true;
 				yield* this.#images(message.content);
-				yield { role: message.role, text: this.#content(message.content, MESSAGE_BYTES - toolTextBytes(tool)), tool };
+				yield {
+					role: message.role,
+					text: this.#content(message.content, MESSAGE_BYTES - toolTextBytes(tool)),
+					tool,
+				};
 				break;
 			}
 			case "custom":
@@ -860,9 +988,19 @@ function parseAction(data: unknown): Action | undefined {
 	}
 	if (!isRecord(value) || typeof value.id !== "string" || typeof value.request !== "string") return undefined;
 	const { type, id, request, decision, choice, text, revision } = value;
+	if (type === "history" && typeof value.branch === "string") {
+		const cursor = value.before;
+		if (Array.isArray(cursor) && cursor.length === 2 && cursor.every(n => Number.isSafeInteger(n) && n >= 0)) {
+			return { type, id, request, branch: value.branch, before: [cursor[0], cursor[1]] };
+		}
+	}
 	if (type === "control" && typeof revision === "string" && isRecord(value.action)) {
-		const { op, target, text: body, policy } = value.action;
+		const { op, target, text: body, policy, key, x, y } = value.action;
 		switch (op) {
+			case "dialog":
+				if (typeof target === "string" && typeof key === "string" && typeof x === "number" && typeof y === "number")
+					return { type, id, request, revision, action: { op, target, key, x, y } };
+				break;
 			case "interrupt":
 			case "recall":
 				return { type, id, request, revision, action: { op } };

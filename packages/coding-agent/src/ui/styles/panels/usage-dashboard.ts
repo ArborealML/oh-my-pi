@@ -6,7 +6,7 @@
  * providers on one line, then draws the activity calendar to the width;
  * Details shows the classic report. The wheel scrolls two rows a notch.
  */
-import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -283,17 +283,26 @@ defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
 		: fetchedAt
 			? `checked ${formatDuration(model.nowMs - fetchedAt)} ago`
 			: "";
-	const hints = [
-		maxScroll > 0 && `${selectNavGlyphs()} scroll`,
-		model.options.refresh && "r refresh",
-		detail ? `${keyGlyph("tab")} overview` : `${bindingGlyph("tui.select.confirm", "enter")} details`,
-		`${bindingGlyph("tui.select.cancel", "escape")} ${detail ? "back" : "close"}`,
-	]
-		.filter(Boolean)
-		.join(" · ");
+	const hints: { text: string; act?: string }[] = [];
+	if (maxScroll > 0) hints.push({ text: `${selectNavGlyphs()} scroll` });
+	if (model.options.refresh) hints.push({ text: "r refresh", act: model.refreshing ? undefined : "refresh" });
+	hints.push(
+		detail
+			? { text: `${keyGlyph("tab")} overview`, act: "overview" }
+			: { text: `${bindingGlyph("tui.select.confirm", "enter")} details`, act: "details" },
+		detail
+			? { text: `${bindingGlyph("tui.select.cancel", "escape")} back`, act: "overview" }
+			: { text: `${bindingGlyph("tui.select.cancel", "escape")} close`, act: "close" },
+	);
 	const shown = body.slice(model.scroll, model.scroll + bodyRows);
 	while (shown.length < bodyRows) shown.push("");
-	const content = [checked && theme.fg("dim", checked), ...shown, DIVIDER, theme.fg("dim", hints)];
+	const separator = " · ";
+	const content = [
+		checked && theme.fg("dim", checked),
+		...shown,
+		DIVIDER,
+		theme.fg("dim", hints.map(hint => hint.text).join(separator)),
+	];
 	const rows = boxRows(
 		theme,
 		detail ? "Usage · Details" : "Usage",
@@ -303,10 +312,15 @@ defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
 	const box = theme.symbols.box;
 	const at = rows.findIndex(row => row.includes(DIVIDER));
 	rows[at] = theme.fg("border", `${box.teeRight}${box.horizontal.repeat(cx.width - 2)}${box.teeLeft}`);
-	return {
-		rows,
-		hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }],
-	};
+	const hits: Hit[] = [{ row: 0, col: 0, width: cx.width, height: rows.length, node }];
+	let col = 2;
+	for (const { text, act } of hints) {
+		const width = visibleWidth(text);
+		if (col + width > cx.width - 2) break;
+		if (act) hits.push({ row: rows.length - 2, col, width, height: 1, node, act });
+		col += width + visibleWidth(separator);
+	}
+	return { rows, hits };
 });
 
 defineRoleWidget("col", "omp.usage.dashboard", {

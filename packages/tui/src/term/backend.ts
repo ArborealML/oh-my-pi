@@ -37,7 +37,7 @@ import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
 import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
-import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
+import { bubbleKey, bubblePaste, pathTo } from "../dispatch";
 import type { KeyEvent } from "../events";
 import type { ScrollRequest, UiNode } from "../node";
 import {
@@ -75,7 +75,7 @@ import {
 } from "./transcript-document";
 import { TranscriptSearch } from "./transcript-search";
 import { TranscriptPointer } from "./transcript-pointer";
-import { type WidgetContext, widgetContext, widgetFor } from "./widgets";
+import { dispatchHit, type WidgetContext, widgetContext, widgetFor } from "./widgets";
 import "./painters";
 
 /** Tick of a block drawing smooth motion (a shimmer sweep), ms. */
@@ -554,6 +554,9 @@ export class TermBackend {
 	#hits: { readonly hit: Hit; readonly top: number; readonly left: number }[] = [];
 	/** Layer stack these hits were painted for; queued reports cannot click through a newly opened modal. */
 	#hitLayer: readonly UiNode[] | undefined;
+	#fullscreenBlock: Block | undefined;
+	#fullscreenCols = 0;
+	#fullscreenRows = 0;
 	/** The driver lost history: the next frame replays the committed ledger. */
 	#replay = false;
 	/** Fullscreen transcript window top; undefined while it follows the tail. */
@@ -645,6 +648,7 @@ export class TermBackend {
 	stop(): void {
 		if (!this.#running) return;
 		this.#running = false;
+		this.#fullscreenBlock = undefined;
 		this.#leavePointerWindow();
 		this.#closeSearch();
 		clearTimeout(this.#frame);
@@ -1107,6 +1111,7 @@ export class TermBackend {
 		if (this.#hitLayer !== layer) this.#pointer?.blur();
 		this.#pointerCovers.length = 0;
 		this.#hitLayer = layer;
+		this.#fullscreenBlock = undefined;
 		/** Draw a layer node over `rows` (centered, or at its `top`/`bottom` anchor). */
 		const place = (rows: string[], node: UiNode): void => {
 			// Modal sheets own the pointer everywhere, including their margins and non-interactive rows.
@@ -1145,7 +1150,13 @@ export class TermBackend {
 		if (this.#search && (flush || !this.#searchable())) this.#closeSearch();
 		if (fullscreenAt !== -1) {
 			this.#leavePointerWindow();
-			const block = this.#paint(layer[fullscreenAt]!, width, height);
+			const node = layer[fullscreenAt]!;
+			const block = this.#paint(node, width, height);
+			if (fullscreenAt === layer.length - 1) {
+				this.#fullscreenBlock = block;
+				this.#fullscreenCols = width;
+				this.#fullscreenRows = height;
+			}
 			const rows = block.rows.slice(0, height);
 			while (rows.length < height) rows.push("");
 			cursor = block.cursor ?? null;
@@ -1795,6 +1806,18 @@ export class TermBackend {
 		});
 	}
 
+	/** Paint of the currently foremost fullscreen overlay only, never the session or a composite of layers. */
+	fullscreenOverlay(node: UiNode): Block | undefined {
+		if (
+			this.#running &&
+			this.#hitLayer?.at(-1) === node &&
+			this.#surface.layer() === this.#hitLayer &&
+			this.#fullscreenCols === this.#driver.columns &&
+			this.#fullscreenRows === this.#driver.rows
+		)
+			return this.#fullscreenBlock;
+	}
+
 	/** Route `event` as if the terminal sent it (no interception). */
 	dispatch(event: InputEvent): void {
 		this.#routeInput(event, false);
@@ -1877,19 +1900,16 @@ export class TermBackend {
 			if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
 			const path = pathTo(this.#regions(), hit.node);
 			if (path.length === 0) continue;
-			const widget = widgetFor(hit.node);
-			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path), hit)) {
-				if (mouse.action === "press" && mouse.button === "left") pointer?.reset();
-				return;
-			}
-			if (mouse.action === "press" && mouse.button === "left" && hit.act) {
-				pointer?.reset();
-				bubbleEvent(path, { type: "action", key: keypathOf(path), act: hit.act, mods: mouse.mods });
-				return;
-			}
-			if (mouse.action === "press" && mouse.button === "left" && hit.item !== undefined) {
-				pointer?.reset();
-				bubbleEvent(path, { type: "select", key: keypathOf(path), item: hit.item });
+			const handled = dispatchHit(
+				path,
+				hit,
+				mouse,
+				{ row, col },
+				() => this.#widgetContext(path),
+				() => pointer?.reset(),
+			);
+			if (handled) {
+				if (handled === "widget" && mouse.action === "press" && mouse.button === "left") pointer?.reset();
 				return;
 			}
 		}

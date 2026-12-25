@@ -54,6 +54,7 @@ import type {
 	ResumeSessionOptions,
 	SubmittedUserInput,
 } from "../../modes/types";
+import { companionOverlayScope } from "../companion-overlay";
 import { AgentRegistry } from "../../registry/agent-registry";
 import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
@@ -339,12 +340,16 @@ export class SelectorController {
 	 * controls answer the pointer, so it tracks clicks, hover and the wheel for its lifetime
 	 * whatever `tui.mouse` says for the session underneath.
 	 */
-	#showScreen(view: () => JSXNode, options: OverlayOptions = {}): OverlayHandle {
+	#showScreen(
+		view: () => JSXNode,
+		{ companion, ...options }: Omit<OverlayOptions, "companion"> & { companion?: boolean } = {},
+	): OverlayHandle {
 		// Tern draws a menu as a sheet beside or over the session, which hides it only when modal.
 		return this.ctx.shell.overlays.show(view, {
 			...options,
 			mouse: "any",
 			blockUnderlyingFocus: !this.ctx.shell.native(),
+			companion: companion ? companionOverlayScope(this.ctx) : undefined,
 		});
 	}
 
@@ -674,6 +679,7 @@ export class SelectorController {
 					dashboard.key(key.id),
 				),
 			{
+				companion: true,
 				onClose: () => {
 					this.#releaseMenu(kind, menu);
 					dashboard.close();

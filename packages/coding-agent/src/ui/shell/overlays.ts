@@ -42,6 +42,8 @@ export interface OverlayOptions {
 	 * alternate-scroll wheel arrives as arrow keys.
 	 */
 	readonly mouse?: MouseTracking;
+	/** Explicit opt-in for a display/navigation-only overlay, valid only while its owning session remains current. */
+	readonly companion?: () => boolean;
 	/** Runs once when the overlay closes, however it closes. */
 	readonly onClose?: () => void;
 }
@@ -65,6 +67,7 @@ export interface FocusHost {
 interface OverlayEntry extends ViewEntry {
 	readonly mouse: MouseTracking | undefined;
 	readonly blockUnderlyingFocus: boolean;
+	readonly companion: OverlayOptions["companion"];
 	previous: UiNode | null;
 	readonly handle: OverlayHandle;
 }
@@ -140,6 +143,7 @@ export class Overlays {
 			handle,
 			mouse: options?.mouse,
 			blockUnderlyingFocus: options?.blockUnderlyingFocus ?? false,
+			companion: options?.companion,
 			previous: this.#focus.focused(),
 		};
 		this.#list.push(entry);
@@ -152,6 +156,12 @@ export class Overlays {
 	/** The topmost open overlay. */
 	top(): OverlayHandle | undefined {
 		return this.#list.peek().at(-1)?.handle;
+	}
+
+	/** An opted-in overlay must never be projected through anything covering it. */
+	companionRoot(): UiNode | undefined {
+		const entry = this.#list.peek().at(-1);
+		return entry?.companion?.() ? entry.node : undefined;
 	}
 
 	/** Move open overlay `handle` to the top of the stack, as it is (focus untouched). */

@@ -38,9 +38,9 @@ import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, painterFor, type StaticEnvironment, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
-import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
+import { dispatchHit, widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 
 let terminalStylesLoaded = false;
 /**
@@ -104,6 +104,47 @@ export interface TerminalSize {
 	readonly rows: number;
 }
 
+export type OverlayInput = Extract<InputEvent, { type: "key" | "mouse" }>;
+
+/** A particular painted overlay and the only input path that can act on it. */
+export interface OverlayProjection extends TerminalSize {
+	readonly lines: readonly string[];
+	dispatch(event: OverlayInput): boolean;
+}
+
+interface ProjectedOverlay {
+	readonly host: Host;
+	readonly root: UiNode;
+	readonly focused: UiNode;
+	readonly layers: readonly UiNode[];
+	readonly block: Block;
+	readonly projection: OverlayProjection;
+}
+
+/** An opted-in screen must not acquire text editing, typed approvals or a nested dialog. */
+function navigationTree(root: UiNode, offscreen: boolean): boolean {
+	const pending = [root];
+	let count = 1;
+	while (pending.length) {
+		const node = pending.pop()!;
+		if (
+			node.disposed ||
+			(node !== root && node.kind === "overlay") ||
+			node.kind === "input" ||
+			node.kind === "editor" ||
+			node.handlers.onEdit ||
+			node.handlers.onSend ||
+			(offscreen && !painterFor(node))
+		)
+			return false;
+		const children = node.children();
+		count += children.length;
+		if (count > 8192) return false;
+		for (const child of children) pending.push(child);
+	}
+	return true;
+}
+
 /** See the module docs. */
 export class Shell {
 	readonly transcript = new Transcript();
@@ -130,6 +171,8 @@ export class Shell {
 	#starting: Promise<void> | undefined;
 	#stopping: Promise<void> | undefined;
 	#theme: Accessor<Theme> | undefined;
+	#overlayProjection: ProjectedOverlay | undefined;
+	#overlayPaint: StaticEnvironment | undefined;
 
 	constructor() {
 		this.overlays = new Overlays({
@@ -310,6 +353,8 @@ export class Shell {
 		this.#generation++;
 		const host = this.#host;
 		this.#host = undefined;
+		this.#overlayProjection = undefined;
+		this.#overlayPaint = undefined;
 		this.#unwatchResize?.();
 		this.#unwatchResize = undefined;
 		this.#unwatchHost?.();
@@ -330,6 +375,116 @@ export class Shell {
 		});
 		this.#stopping = stopping;
 		return stopping;
+	}
+
+	/**
+	 * Observe only the foremost opted-in overlay. The terminal host supplies its actual fullscreen paint;
+	 * natively the same mounted tree has an offscreen terminal paint with its own cell hit map.
+	 */
+	projectOverlay(maxColumns: number, maxRows: number): OverlayProjection | undefined {
+		const previous = this.#overlayProjection;
+		this.#overlayProjection = undefined;
+		const host = this.#host;
+		const root = this.overlays.companionRoot();
+		const layers = this.surface.layer();
+		const focused = this.focused();
+		const theme = this.#theme;
+		const { columns, rows } = this.size();
+		if (
+			!host?.inputAvailable ||
+			!theme ||
+			!root ||
+			root.kind !== "overlay" ||
+			root.props().hidden ||
+			!focused ||
+			columns < 1 ||
+			rows < 1 ||
+			columns > maxColumns ||
+			rows > maxRows ||
+			(focused !== root && !within(focused, root)) ||
+			!navigationTree(root, host.native)
+		)
+			return undefined;
+		const native = host.native;
+		if (!native) host.presentNow();
+		const block = native
+			? this.#paintNativeOverlay(root, focused, columns, rows, untrack(theme))
+			: host.fullscreenOverlay(root);
+		if (
+			!block?.rows.length ||
+			block.cursor ||
+			this.#host !== host ||
+			this.surface.layer() !== layers ||
+			this.overlays.companionRoot() !== root ||
+			this.focused() !== focused
+		)
+			return undefined;
+		if (
+			previous?.block === block &&
+			previous.host === host &&
+			previous.root === root &&
+			previous.focused === focused &&
+			previous.layers === layers &&
+			previous.projection.columns === columns &&
+			previous.projection.rows === rows
+		) {
+			this.#overlayProjection = previous;
+			return previous.projection;
+		}
+
+		const projection: OverlayProjection = {
+			columns,
+			rows,
+			lines: block.rows,
+			dispatch: event => {
+				if (this.projectOverlay(maxColumns, maxRows) !== projection) return false;
+				batch(() => {
+					const roots = [root];
+					const context = (path: readonly UiNode[]) =>
+						widgetContext(path, {
+							focus: node => {
+								if (node && (node === root || within(node, root))) this.focus(node);
+							},
+							pageRows: Math.max(1, rows - 2),
+						});
+					if (event.type === "key") {
+						const path = pathTo(roots, focused);
+						if (!bubbleKey(path, event.key)) widgetFor(focused)?.key?.(focused, event.key, context(path));
+					} else {
+						const mouse = event.mouse;
+						if (mouse.row < 0 || mouse.col < 0 || mouse.row >= rows || mouse.col >= columns) return;
+						const hits = block.hits;
+						for (let i = (hits?.length ?? 0) - 1; i >= 0; i--) {
+							const hit = hits![i]!;
+							const row = mouse.row - hit.row;
+							const col = mouse.col - hit.col;
+							if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
+							const path = pathTo(roots, hit.node);
+							if (path.length && dispatchHit(path, hit, mouse, { row, col }, () => context(path))) return;
+						}
+						// Some read-only pages rely on the terminal translating wheel
+						// notches to arrows. Stay inside this layer's focus path.
+						if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
+							const down = mouse.button === "wheel-down";
+							const key: KeyEvent = { id: down ? "down" : "up", raw: down ? "\x1b[B" : "\x1b[A", kind: "press" };
+							bubbleKey(pathTo(roots, focused), key);
+						}
+					}
+				});
+				host.requestFrame();
+				return true;
+			},
+		};
+		this.#overlayProjection = { host, root, focused, layers, block, projection };
+		return projection;
+	}
+
+	#paintNativeOverlay(root: UiNode, focused: UiNode, columns: number, rows: number, theme: Theme): Block {
+		ensureTerminalStylesLoaded();
+		const env = (this.#overlayPaint ??= staticEnvironment(theme, { now: Date.now(), reduceMotion: true }));
+		env.setTheme(theme);
+		env.setFocus(focused);
+		return renderBlock(root, columns, { height: rows, env });
 	}
 
 	/** See every input event before the focused node (see {@link InputInterceptor}). Newest first; returns its removal. */

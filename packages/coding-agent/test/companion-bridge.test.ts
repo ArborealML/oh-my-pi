@@ -4,13 +4,15 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { CompanionAlerts } from "../src/modes/companion-alerts";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { UiNode } from "@oh-my-pi/pi-tui";
+import { type KeyEvent, signal, UiNode } from "@oh-my-pi/pi-tui";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
 import type { CompanionControls } from "../src/modes/companion-controls";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
 import type { TodoPhase } from "../src/tools/details/todo";
+import { Shell, type OverlayProjection } from "../src/ui/shell/shell";
 import { initTheme } from "../src/ui/theme/service";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
@@ -20,7 +22,10 @@ interface StateFrame {
 		session: { id: string; busy: boolean };
 		revision: string;
 		commands: string[];
+		branch: string;
+		history: { before: [number, number]; positions: [number, number][] };
 		decision?: { id: string; options: string[]; wait?: string };
+		dialog?: { id: string; cols: number; lines: string[] };
 		notice?: string;
 		stream: string;
 		messages: {
@@ -35,6 +40,7 @@ interface StateFrame {
 
 type Frame =
 	| StateFrame
+	| { type: "history"; messages: StateFrame["state"]["messages"]; history: StateFrame["state"]["history"] }
 	| { type: "result"; id: string; request: string; error?: string }
 	| { type: "stream"; id: string; stream: string };
 
@@ -46,7 +52,12 @@ const pixel: ImageContent = {
 
 function link(
 	submit: (text: string, id: string, images?: ImageContent[]) => Promise<void>,
-	options: { todos?: () => TodoPhase[]; controls?: CompanionControls; mask?: (text: string) => string } = {},
+	options: {
+		todos?: () => TodoPhase[];
+		controls?: CompanionControls;
+		mask?: (text: string) => string;
+		overlay?: () => OverlayProjection | undefined;
+	} = {},
 ) {
 	const token = "TestCompanionBearerToken0123456789012345";
 	let peer: Bun.ServerWebSocket<undefined> | undefined;
@@ -813,6 +824,20 @@ it("marks a transcript truncated even when only part of the oldest message fits"
 		const { state } = await connection.next("state");
 		expect(state.messages[0]?.text).toMatch(/omitted/i);
 		expect(state.messages.at(-1)?.text).toBe("message 198");
+		const page = {
+			type: "history",
+			id: "first",
+			request: "older",
+			branch: state.branch,
+			before: state.history.before,
+		};
+		connection.send(page);
+		const older = await connection.next("history");
+		expect(older.messages).toEqual([{ role: "assistant", text: "oldest assistant text" }]);
+		expect(older.history.before).toEqual([0, 0]);
+		connection.session.navigation++;
+		connection.send({ ...page, request: "stale" });
+		expect((await connection.next("result", frame => frame.request === "stale")).error).toContain("history changed");
 	} finally {
 		connection.close();
 	}
@@ -884,6 +909,136 @@ it("persists only final errors and qualifying completions, including time before
 	alerts.resolve(id);
 	expect(records().some(record => record.id === id)).toBe(false);
 	expect(errors).toEqual([]);
+});
+
+it("forwards only current overlay cells and scoped input while a submit is pending", async () => {
+	initTheme();
+	const shell = new Shell();
+	const terminal = memoryTerminal({ columns: 64, rows: 16 });
+	const pending = Promise.withResolvers<void>();
+	const screen = signal("Ready");
+	const global: string[] = [];
+	const tokenRow = 1;
+	function open(): void {
+		const navigation = connection.session.navigation;
+		const overlay = shell.overlays.show(
+			() =>
+				new UiNode("overlay", {
+					size: "full",
+					role: "omp.app.screen",
+					children: new UiNode("canvas", {
+						paint: () => [`  界  \x1b[1m${screen()}\x1b[0m`, connection.token],
+						onMouse: (mouse: MouseEvent) => {
+							if (mouse.button === "wheel-down") screen.set("Scrolled");
+							else if (mouse.button === "left" && mouse.col === 6 && mouse.row === 0) screen.set("Clicked");
+							else return false;
+							return true;
+						},
+					}),
+					onKey: (key: KeyEvent) => {
+						if (key.id !== "escape") return false;
+						overlay.close();
+						connection.session.terminalOnly = false;
+						return true;
+					},
+				}),
+			{ companion: () => navigation === connection.session.navigation },
+		);
+		connection.session.terminalOnly = true;
+	}
+	const connection = link(
+		async () => {
+			open();
+			await pending.promise;
+		},
+		{
+			controls: {
+				snapshot: () => ({ running: false, queue: [], agents: [] }),
+				execute: async () => {
+					throw new Error("Overlay input must not run session controls");
+				},
+				dispose: () => {},
+			},
+			overlay: () => shell.projectOverlay(320, 160),
+		},
+	);
+	try {
+		await shell.start({
+			native: false,
+			theme: currentTheme,
+			driver: terminal.options,
+			onKey: key => {
+				global.push(key.id);
+				return true;
+			},
+		});
+		shell.transcript.append(() => new UiNode("text", { text: "The transcript must stay out of the overlay" }));
+		const initial = (await connection.next("state")).state;
+		expect(initial.dialog).toBeUndefined();
+		connection.send({ type: "submit", id: "first", request: "open", revision: initial.revision, text: "/example" });
+		const opened = (await connection.next("state", frame => !!frame.state.dialog)).state;
+		const dialog = opened.dialog!;
+		expect(opened.session.busy).toBe(true);
+		expect(opened.controls?.queue).toEqual([]);
+		expect(opened.notice).toBeUndefined();
+		expect(dialog.cols).toBe(64);
+		expect(dialog.lines).toHaveLength(16);
+		expect(dialog.lines[0]).toBe(`  界  Ready${" ".repeat(53)}`);
+		expect(dialog.lines[tokenRow]).toBe(" ".repeat(64));
+		expect(dialog.lines.join("\n")).not.toContain("transcript");
+		expect(dialog.lines.join("\n")).not.toContain("\x1b");
+
+		// The terminal's startup cursor-position reply may parse as F3.
+		const beforeInput = global.slice();
+		const send = (state: StateFrame["state"], request: string, key: string, x = 0, y = 0, id = "first") => {
+			connection.send({
+				type: "control",
+				id,
+				request,
+				revision: state.revision,
+				action: { op: "dialog", target: state.dialog!.id, key, x, y },
+			});
+			return connection.next("result", frame => frame.request === request);
+		};
+		expect((await send(opened, "out-of-range", "click", dialog.cols)).error).toBeDefined();
+		expect((await send(opened, "other-session", "escape", 0, 0, "second")).error).toMatch(/session/);
+		expect((await send(opened, "redacted", "click", 0, tokenRow)).error).toBeDefined();
+		expect((await send(opened, "not-navigation", "ctrl+c")).error).toBeDefined();
+		expect((await send(opened, "unhandled", "left")).error).toBeUndefined();
+		expect(global).toEqual(beforeInput);
+
+		expect((await send(opened, "click", "click", 6)).error).toBeUndefined();
+		const clicked = (await connection.next("state", frame => !!frame.state.dialog?.lines[0]?.includes("Clicked")))
+			.state;
+		expect((await send(opened, "old-cells", "wheelDown")).error).toBeDefined();
+		expect((await send(clicked, "wheel", "wheelDown")).error).toBeUndefined();
+		const scrolled = (await connection.next("state", frame => !!frame.state.dialog?.lines[0]?.includes("Scrolled")))
+			.state;
+
+		const covered = shell.overlays.show(
+			() => new UiNode("overlay", { size: "full", children: new UiNode("editor", { text: "Private draft" }) }),
+			{ companion: () => true },
+		);
+		expect((await send(scrolled, "covered", "escape")).error).toBeDefined();
+		const privateState = (await connection.next("state", frame => frame.state.notice?.includes("terminal") === true))
+			.state;
+		expect(privateState.dialog).toBeUndefined();
+		expect(JSON.stringify(privateState)).not.toContain("Private draft");
+		covered.close();
+		const revealed = (
+			await connection.next("state", frame => !!frame.state.dialog && frame.state.dialog.id !== scrolled.dialog!.id)
+		).state;
+		expect((await send(revealed, "escape", "escape")).error).toBeUndefined();
+		expect(shell.overlays.open()).toBe(false);
+		expect(connection.received.some(frame => frame.type === "result" && frame.request === "open")).toBe(false);
+		pending.resolve();
+		expect((await connection.next("result", frame => frame.request === "open")).error).toBeUndefined();
+	} finally {
+		pending.resolve();
+		connection.close();
+		shell.overlays.closeAll();
+		await shell.stop();
+	}
 });
 
 it("opts in only with a supported port and a separate high-entropy token shape", () => {

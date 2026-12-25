@@ -577,6 +577,22 @@ describe("interactive /usage account visibility", () => {
 		expect(mounted()?.children()[0]?.children().at(-1)?.key()).toBe("actions");
 		expect(ui.node("button", "close").parent).toBe(footer.id);
 
+		// The same live sheet also has a terminal paint and hits, even though Tern draws the local view.
+		const projected = ui.shell.projectOverlay(320, 160)!;
+		const lines = projected.lines.map(line => stripVTControlCharacters(line));
+		const row = lines.findIndex(line => line.includes(" details"));
+		expect(row).toBeGreaterThan(0);
+		const col = visibleWidth(lines[row]!.slice(0, lines[row]!.indexOf("details")));
+		expect(
+			projected.dispatch({ type: "mouse", mouse: { row, col, button: "left", action: "press", mods: [] } }),
+		).toBe(true);
+		expect(ui.node("tabs", "tabs").p.active).toBe("detail");
+		const details = ui.shell.projectOverlay(320, 160)!;
+		expect(details.lines.map(line => stripVTControlCharacters(line)).join("\n")).toContain("Usage · Details");
+		expect(projected.dispatch({ type: "key", key: { id: "escape", raw: "\x1b", kind: "press" } })).toBe(false);
+		expect(details.dispatch({ type: "key", key: { id: "escape", raw: "\x1b", kind: "press" } })).toBe(true);
+		expect(ui.node("tabs", "tabs").p.active).toBe("overview");
+
 		ui.send({
 			ev: "select",
 			sf: ui.sf,

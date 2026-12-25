@@ -27,7 +27,6 @@ import {
 	usageUnavailable,
 } from "../../../session/usage-display";
 import "../../styles/panels/usage-dashboard";
-import { rowsRole } from "../sheet";
 import { ActionButton, segmentedVariant } from "./common";
 import {
 	type ActivityFigures,
@@ -794,12 +793,13 @@ export function UsageDashboard(props: { readonly model: UsageDashboardModel }): 
 			return (
 				<col
 					gap="lg"
-					role={rowsRole("omp.usage.dashboard")}
-					term={{ model, rev: untrack(model.rev) }}
+					term={{ role: "omp.usage.dashboard", model, rev: untrack(model.rev) }}
 					onKey={key => model.key(key.id)}
 					onAction={act => {
 						if (act === "refresh") void model.refresh();
 						else if (act === "close") model.close();
+						else if (act === "details") model.setView("detail");
+						else if (act === "overview") model.setView("overview");
 					}}
 					onSelect={(item, event) => {
 						if (event.key.split("/").pop() === "tabs" && (item === "overview" || item === "detail"))
