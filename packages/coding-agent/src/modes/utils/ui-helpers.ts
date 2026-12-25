@@ -370,6 +370,12 @@ export class UiHelpers {
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
 
+	readonly #compactionDispatches = new WeakMap<CompactionQueuedMessage | AgentMessage, number>();
+
+	isCompactionDispatching(item: CompactionQueuedMessage | AgentMessage): boolean {
+		return this.#compactionDispatches.has(item);
+	}
+
 	constructor(private ctx: InteractiveModeContext) {}
 
 	/**
@@ -1725,6 +1731,18 @@ export class UiHelpers {
 		}
 
 		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
+		const hold = (messages: readonly (CompactionQueuedMessage | AgentMessage)[]) => {
+			for (const message of messages)
+				this.#compactionDispatches.set(message, (this.#compactionDispatches.get(message) ?? 0) + 1);
+		};
+		const release = (messages: readonly (CompactionQueuedMessage | AgentMessage)[]) => {
+			for (const message of messages) {
+				const owners = this.#compactionDispatches.get(message)!;
+				if (owners === 1) this.#compactionDispatches.delete(message);
+				else this.#compactionDispatches.set(message, owners - 1);
+			}
+		};
+		hold(queuedMessages);
 		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
 		this.ctx.updatePendingMessagesDisplay();
 		// On failure the batch goes back to the compaction queue, so the messages this flush pushed
@@ -1733,6 +1751,7 @@ export class UiHelpers {
 		// stays queued.
 		const deliveredByFlush: AgentMessage[] = [];
 		const onDelivered = (queued: readonly AgentMessage[]) => {
+			hold(queued);
 			deliveredByFlush.push(...queued);
 		};
 		let restored = false;
@@ -1740,6 +1759,7 @@ export class UiHelpers {
 		// started): a restore then leaves it out of the batch, and keeps its queued messages, instead
 		// of sending it again on the next flush — unless the prompt itself fails.
 		let firstPrompt: CompactionQueuedMessage | undefined;
+		let firstDispatch: Promise<unknown> | undefined;
 		/** Set once the first prompt is admitted: the messages it queued, or none if its turn started. */
 		let firstAdmitted: readonly AgentMessage[] | undefined;
 		let firstQueued: readonly AgentMessage[] = [];
@@ -1803,6 +1823,7 @@ export class UiHelpers {
 			}
 
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
+				hold(queued);
 				firstQueued = queued;
 			};
 			const onFirstAdmitted = () => {
@@ -1863,7 +1884,7 @@ export class UiHelpers {
 					first.richText,
 				);
 				if (built) {
-					this.ctx.session
+					firstDispatch = this.ctx.session
 						.promptCustomMessage(built.message, {
 							...built.options,
 							onPromptQueued: onFirstQueued,
@@ -1879,7 +1900,7 @@ export class UiHelpers {
 					first.images?.length ?? 0,
 					first.richText,
 				);
-				this.ctx.session
+				firstDispatch = this.ctx.session
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
@@ -1908,6 +1929,16 @@ export class UiHelpers {
 			if (this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
 		} catch (error) {
 			restoreQueue(error);
+		} finally {
+			// Even a restored row is not mutable while this dispatch can still
+			// admit it or roll back the Agent queue records it published.
+			const finish = () => {
+				release(queuedMessages);
+				release(deliveredByFlush);
+				release(firstQueued);
+			};
+			if (firstDispatch) void firstDispatch.then(finish, finish);
+			else finish();
 		}
 	}
 

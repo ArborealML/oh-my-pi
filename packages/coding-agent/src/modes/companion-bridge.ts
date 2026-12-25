@@ -9,9 +9,17 @@ import { truncateHeadBytes } from "../tools/streaming-output";
 import type { OverlayProjection } from "../ui/shell/shell";
 import { commandOutput, type CommandOutput, type CommandOutputReply } from "./command-output";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
-import type { CompanionControls, ControlAction, ControlState } from "./companion-controls";
+import { type CompanionControls, type ControlAction, type ControlState, QUEUE_EDIT_BYTES } from "./companion-controls";
 import type { CompanionFile } from "./companion-files";
 import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
+import {
+	type CompanionTurnAction,
+	CompanionTurnError,
+	type CompanionTurns,
+	companionTurnPage,
+	isCompanionTurnId,
+	requireCompanionTurn,
+} from "./companion-turns";
 
 const FRAME_BYTES = 16 * 1024 * 1024;
 const SNAPSHOT_TEXT_BYTES = 512 * 1024;
@@ -84,6 +92,7 @@ interface CompanionHost {
 	imageRoot?(): string;
 	controls?: CompanionControls;
 	overlay?(): OverlayProjection | undefined;
+	turns?: CompanionTurns;
 	complete?(text: string, signal: AbortSignal): Promise<string[]>;
 	view(): SessionView;
 	todos?(): readonly TodoPhase[];
@@ -94,6 +103,8 @@ interface CompanionHost {
 
 type Action = { id: string; request: string } & (
 	| { type: "history"; branch: string; before: Cursor }
+	| { type: "turns"; revision: string; before?: string }
+	| { type: "turnControl"; revision: string; action?: CompanionTurnAction }
 	| { type: "submit"; text: string; revision: string; images?: unknown; files?: unknown }
 	| { type: "answer"; decision: string; choice: number | null; text?: string }
 	| {
@@ -157,6 +168,7 @@ interface SentView {
 	messages: Message[];
 	todos?: Todo[];
 	commands: string[];
+	turns?: boolean;
 	decision?: Decision;
 	dialog?: ProjectedDialog;
 	notice?: string;
@@ -191,6 +203,7 @@ export class CompanionBridge {
 	#closed = false;
 	#submitting = false;
 	#controlling = false;
+	#turnLeaf: string | null | undefined;
 	#controls?: ControlState;
 	#output?: {
 		id: string;
@@ -489,7 +502,7 @@ export class CompanionBridge {
 		);
 	}
 
-	#observeControls(view: SessionView): void {
+	#observeControls(view: SessionView): ControlState | undefined {
 		let next = this.host.controls?.snapshot();
 		if (next?.model !== undefined && !this.#safeModelId(next.model)) next = { ...next, model: undefined };
 		const output = this.#output;
@@ -509,8 +522,25 @@ export class CompanionBridge {
 			if (output.masked.replyTo !== replyTo) output.masked = { ...output.masked, replyTo };
 			next = { ...next, output: output.masked };
 		}
+		// Cache target identity and editability, not the full queued draft. The next state
+		// frame gets its text from a new snapshot of what is still pending.
+		let cached = next;
+		if (next?.queueTargets) {
+			next = {
+				...next,
+				queueTargets: next.queueTargets.map(target =>
+					target?.text !== undefined && this.#masked(target.text) !== target.text ? { id: target.id } : target,
+				),
+			};
+			cached = {
+				...next,
+				queueTargets: next.queueTargets?.map(target =>
+					target?.text === undefined ? target : { id: target.id, text: "" },
+				),
+			};
+		}
 		const policy = this.#alerts.enabled ? this.#alerts.policy(view.id) : undefined;
-		if (!Bun.deepEquals(next, this.#controls) || !Bun.deepEquals(policy, this.#policy)) {
+		if (!Bun.deepEquals(cached, this.#controls) || !Bun.deepEquals(policy, this.#policy)) {
 			// Streaming inspection text is display-only. A changing agent transcript
 			// must not invalidate every click, but a different generation must.
 			if (
@@ -521,13 +551,15 @@ export class CompanionBridge {
 				next?.recall !== this.#controls?.recall ||
 				next?.steering !== this.#controls?.steering ||
 				!Bun.deepEquals(next?.queue, this.#controls?.queue) ||
+				!Bun.deepEquals(cached?.queueTargets, this.#controls?.queueTargets) ||
 				!Bun.deepEquals(next?.agents, this.#controls?.agents) ||
 				!Bun.deepEquals(policy, this.#policy)
 			)
 				this.#generation++;
-			this.#controls = next;
+			this.#controls = cached;
 			this.#policy = policy;
 		}
+		return next;
 	}
 
 	#verifyModelIdle(view: SessionView): void {
@@ -608,9 +640,15 @@ export class CompanionBridge {
 		}
 		const action = command.action;
 		const input = action.op === "steer" || action.op === "followUp";
-		if ((input || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
+		const queueAction = action.op === "cancelQueued" || action.op === "editQueued";
+		if ((input || queueAction || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
 			throw new Error(TERMINAL_DIALOG_NOTICE);
-		if (this.#controlling) throw new Error("Another control action is pending.");
+		if (this.#controlling || (queueAction && this.#submitting)) throw new Error("Another control action is pending.");
+		if (queueAction) {
+			const target = this.#last?.controls?.queueTargets?.find(item => item?.id === action.target);
+			if (!target || (action.op === "editQueued" && target.text === undefined))
+				throw new Error("That queued message is no longer available for this action.");
+		}
 		if (action.op === "model") {
 			this.#verifyModelIdle(verify());
 			if (!controls.models || !action.target || !this.#safeModelId(action.target)) {
@@ -660,6 +698,72 @@ export class CompanionBridge {
 		return false;
 	}
 
+	#observeTurns(view: SessionView): boolean {
+		const leaf =
+			!this.#starting &&
+			!this.#dialogs.size &&
+			!view.busy &&
+			!view.terminalOnly &&
+			!view.transitioning &&
+			!this.#controls?.queue.length
+				? this.host.turns?.leaf()
+				: undefined;
+		if (leaf !== this.#turnLeaf) {
+			this.#turnLeaf = leaf;
+			this.#generation++;
+		}
+		// A control's temporary lock must not stale its own generation-bound verification.
+		return leaf !== undefined && !this.#submitting && !this.#controlling;
+	}
+
+	async #receiveTurn(
+		socket: WebSocket,
+		command: Extract<Action, { type: "turns" | "turnControl" }>,
+		view: SessionView,
+	): Promise<boolean> {
+		const turns = this.host.turns;
+		const verifyLink = () => {
+			const current = this.host.view();
+			if (socket !== this.#socket || socket.readyState !== WebSocket.OPEN)
+				throw new CompanionTurnError("The Companion link changed.");
+			if (this.#dialogs.size || current.terminalOnly) throw new CompanionTurnError(TERMINAL_DIALOG_NOTICE);
+		};
+		verifyLink();
+		if (!turns) throw new CompanionTurnError("Message actions are unavailable for this session.");
+		this.#observeControls(view);
+		if (!this.#observeTurns(view))
+			throw new CompanionTurnError("Message actions require an idle main session with no queued input.");
+		if (command.revision !== this.#revision(view))
+			throw new CompanionTurnError("The session changed. Open the message list again.");
+		const safe = (text: string) => this.#masked(text);
+		const entries = turns.entries();
+		if (command.type === "turns") {
+			const page = companionTurnPage(entries, command.before, safe);
+			this.#send(socket, { type: "turns", id: view.id, request: command.request, ...page });
+			return true;
+		}
+		if (!command.action) throw new CompanionTurnError("The message action is missing a valid target or prompt.");
+		const target = requireCompanionTurn(entries, command.action, safe);
+		this.#controlling = true;
+		this.#generation++;
+		this.changed();
+		let forked: string | undefined;
+		try {
+			forked = await turns.execute(command.action, target, verifyLink);
+		} finally {
+			this.#controlling = false;
+		}
+		if (command.action.op !== "forkTurn") return false;
+		verifyLink();
+		const current = this.host.view();
+		if (!forked || current.transitioning || current.id !== forked || forked === command.id)
+			throw new CompanionTurnError("The terminal switched before the fork could be opened.");
+		// The hub must know this live session before the client attempts to select it.
+		this.#flush();
+		this.#send(socket, { type: "forked", id: command.id, request: command.request, session: forked });
+		return true;
+	}
+
 	async #receive(socket: WebSocket, action: Action): Promise<void> {
 		let error: string | undefined;
 		const view = this.host.view();
@@ -690,6 +794,13 @@ export class CompanionBridge {
 					return;
 				}
 			}
+		} else if (action.type === "turns" || action.type === "turnControl") {
+			try {
+				if (await this.#receiveTurn(socket, action, view)) return;
+			} catch (cause) {
+				error = cause instanceof CompanionTurnError ? cause.message : "The message action could not be completed.";
+			}
+			this.#flush();
 		} else if (action.type === "control" || action.type === "complete" || action.type === "models") {
 			try {
 				if (await this.#control(socket, action, view)) return;
@@ -782,7 +893,7 @@ export class CompanionBridge {
 			return;
 		}
 		const previous = this.#last;
-		this.#observeControls(view);
+		const controls = this.#observeControls(view);
 		const switched = previous?.id !== view.id;
 		if (this.#notice?.sessionId !== view.id) this.#notice = undefined;
 		const now = performance.now();
@@ -832,6 +943,7 @@ export class CompanionBridge {
 		const dialog = this.#observeOverlay(view)?.dialog;
 		const explicitTerminalDialog = this.#dialogs.size > 0 && !decision;
 		const terminalOnly = explicitTerminalDialog || (view.terminalOnly && !decision && !dialog);
+		const turns = this.#observeTurns(view) || undefined;
 		const notice = terminalOnly
 			? TERMINAL_DIALOG_NOTICE
 			: this.#notice?.sessionId === view.id
@@ -850,6 +962,7 @@ export class CompanionBridge {
 			history,
 			todos,
 			commands,
+			turns,
 			decision,
 			dialog,
 			notice,
@@ -867,6 +980,7 @@ export class CompanionBridge {
 			previous.messages !== messages ||
 			previous.todos !== todos ||
 			previous.commands !== commands ||
+			previous.turns !== turns ||
 			previous.decision !== decision ||
 			previous.dialog !== dialog ||
 			previous.notice !== notice
@@ -877,7 +991,7 @@ export class CompanionBridge {
 				state: {
 					revision: next.revision,
 					branch: next.branch,
-					controls: next.controls,
+					controls,
 					policy: next.policy,
 					session: { id, title, project, busy, live: true },
 					messages,
@@ -885,6 +999,7 @@ export class CompanionBridge {
 					imageRoot: this.host.imageRoot?.(),
 					todos,
 					commands,
+					turns,
 					decision,
 					dialog,
 					notice,
@@ -1167,6 +1282,22 @@ function parseAction(data: unknown): Action | undefined {
 	}
 	if (!isRecord(value) || typeof value.id !== "string" || typeof value.request !== "string") return undefined;
 	const { type, id, request, decision, choice, text, revision } = value;
+	if (
+		type === "turns" &&
+		typeof revision === "string" &&
+		(value.before === undefined || isCompanionTurnId(value.before))
+	) {
+		return { type, id, request, revision, before: value.before };
+	}
+	if (type === "control" && typeof revision === "string" && isRecord(value.action)) {
+		const { op, target, text: body } = value.action;
+		if (op === "editTurn" && isCompanionTurnId(target) && typeof body === "string")
+			return { type: "turnControl", id, request, revision, action: { op, target, text: body } };
+		if ((op === "rewind" || op === "forkTurn") && isCompanionTurnId(target))
+			return { type: "turnControl", id, request, revision, action: { op, target } };
+		if (op === "editTurn" || op === "rewind" || op === "forkTurn")
+			return { type: "turnControl", id, request, revision };
+	}
 	if (type === "history" && typeof value.branch === "string") {
 		const cursor = value.before;
 		if (Array.isArray(cursor) && cursor.length === 2 && cursor.every(n => Number.isSafeInteger(n) && n >= 0)) {
@@ -1183,6 +1314,13 @@ function parseAction(data: unknown): Action | undefined {
 			case "interrupt":
 			case "recall":
 				return { type, id, request, revision, action: { op } };
+			case "cancelQueued":
+			case "editQueued":
+				if (typeof target !== "string" || target.length === 0 || Buffer.byteLength(target) > 128) break;
+				if (op === "cancelQueued") return { type, id, request, revision, action: { op, target } };
+				if (typeof body === "string" && body.trim() && Buffer.byteLength(body) <= QUEUE_EDIT_BYTES)
+					return { type, id, request, revision, action: { op, target, text: body } };
+				break;
 			case "inspect":
 			case "stop":
 			case "revive":

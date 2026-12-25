@@ -351,6 +351,32 @@ describe("queued message preparation", () => {
 		expect(agent.state.messages[1]).toBe(second);
 	});
 
+	it("edits a pending duplicate without aborting the already claimed original", async () => {
+		const { mock, agent } = setup();
+		const [claimed, pending, tail, replacement] = [
+			user("duplicate"),
+			user("duplicate"),
+			user("tail"),
+			user("edited"),
+		];
+		const preparation = blockingPreparation(agent);
+		agent.steer(claimed);
+		const running = agent.prompt("ordinary");
+		const signal = await preparation.started;
+		try {
+			agent.steer(pending);
+			agent.steer(tail);
+			expect(agent.splicePendingQueue("steering", [claimed])).toBe(false);
+			expect(agent.splicePendingQueue("steering", [pending], replacement)).toBe(true);
+			expect(agent.peekPendingQueue("steering")).toEqual([replacement, tail]);
+			expect(signal.aborted).toBe(false);
+		} finally {
+			preparation.release();
+			await running;
+		}
+		expect(sent(mock).at(-1)).toEqual(["ordinary", "duplicate", "edited", "tail"]);
+	});
+
 	it("restores a live claim on preparation failure and preserves it for the next run", async () => {
 		const { mock, agent } = setup({ steeringMode: "all" });
 		const [original, later] = [user("retry me"), user("later")];

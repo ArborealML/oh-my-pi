@@ -153,6 +153,7 @@ import {
 	richTextToPlainCopy,
 	SessionAtomRefs,
 } from "../atoms";
+import { expandEmoticons } from "../autocomplete/emoji";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import {
@@ -270,6 +271,8 @@ import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionStat
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
 import { containsMagicKeyword } from "./magic-keywords";
 import { parseTurnBudget } from "../modes/turn-budget";
+import { parseQueueShorthand } from "../modes/view-model/prompt/queue-input";
+import { PLACEHOLDER_RE } from "../secrets/placeholder";
 import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
@@ -554,6 +557,7 @@ import {
 	sanitizeAssistantForReparentedHistory,
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+	isUserWrittenPrompt,
 } from "./messages";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
 import {
@@ -572,12 +576,15 @@ import {
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
 	isHiddenUserCompanion,
+	isQueuedAttachmentCompanion,
 	isUserAuthoredQueuedMessage,
 	isUserQueuedMessage,
 	queueChipRichText,
 	queueChipText,
 	queuedSubmissionQuery,
+	queuedTextRegion,
 	readMessageRichText,
+	replaceQueuedTextRegion,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
@@ -765,6 +772,7 @@ import {
 	cfgMagicKeywordsEnabled,
 	cfgThemeDark,
 	cfgThemeLight,
+	isContinueShortcut,
 } from "../modes/settings";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
 import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
@@ -14054,6 +14062,143 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  count: that request carries it, and interrupting would only restart it. */
 	get hasInterruptibleInput(): boolean {
 		return this.queuedMessageCount > 0 || this.agent.peekLiveSteeredMessages().some(isDisplayableQueuedMessage);
+	}
+
+	/** Listed queue records and, for unclaimed user input, the identity Companion can change. */
+	getCompanionQueue(): {
+		steering: { text: string; pending?: AgentMessage; editText?: string }[];
+		followUp: { text: string; pending?: AgentMessage; editText?: string }[];
+		liveSteered: number;
+	} {
+		const rows = (queue: QueuedMessageQueue, delivering: AgentMessage[]) => {
+			const result: { text: string; pending?: AgentMessage; editText?: string }[] = [];
+			for (const message of delivering) {
+				if (isUserAuthoredQueuedMessage(message)) result.push({ text: queueChipText(message) });
+			}
+			const active = result.length;
+			const all = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
+			const claimed = all.length - this.agent.peekPendingQueue(queue).length;
+			for (let i = 0; i < all.length; i++) {
+				const message = all[i];
+				if (!isUserAuthoredQueuedMessage(message)) continue;
+				const row: (typeof result)[number] = { text: queueChipText(message) };
+				if (
+					result.length < 128 &&
+					isUserWrittenPrompt(message) &&
+					!(message.role === "user" && message.parentIrc)
+				) {
+					const start = this.#queuedUserGroupStart(all, i);
+					if (start >= claimed && all.indexOf(message) === i && all.lastIndexOf(message) === i) {
+						row.pending = message;
+						row.editText = this.#companionQueueTextRegion(all, start, i)?.text;
+					}
+				}
+				result.push(row);
+			}
+			return { result, active };
+		};
+		const steering = rows("steering", [
+			...this.agent.peekLiveSteeredMessages(),
+			...this.agent.peekDeliveringMessages("steering"),
+		]);
+		return {
+			steering: steering.result,
+			followUp: rows("followUp", this.agent.peekDeliveringMessages("followUp")).result,
+			liveSteered: steering.active,
+		};
+	}
+
+	/** Amend only the literal text of admitted input. Replaying a submission hook here
+	 * can send another steer outside the queue, even if the original is already gone. */
+	isPlainQueueEdit(text: string): boolean {
+		if (text.length > 65_536 || Buffer.byteLength(text) > 65_536) return false;
+		const trimmed = text.trim();
+		const obfuscator = this.#obfuscator;
+		return (
+			!this.hasPendingDeferredExtensions &&
+			!obfuscator?.hasIrreversibleReplacements() &&
+			(!obfuscator || obfuscator.obfuscate(text) === text) &&
+			text.search(PLACEHOLDER_RE) < 0 &&
+			!/^(?:[/!?]|\${1,2}\s)/u.test(trimmed) &&
+			parseQueueShorthand(trimmed) === undefined &&
+			!isContinueShortcut(this.settings, trimmed, false) &&
+			expandEmoticons(text) === text &&
+			!parseTurnBudget(text) &&
+			!MAGIC_KEYWORDS.some(
+				keyword => this.#magicKeywordEnabled(keyword.id) && containsMagicKeyword(text, keyword.word),
+			) &&
+			this.#parseUserAtoms(text).every(part => typeof part === "string")
+		);
+	}
+
+	#companionQueueTextRegion(queue: readonly AgentMessage[], start: number, index: number) {
+		const message = queue[index];
+		if (message.role !== "user" || message.providerPayload) return undefined;
+		for (let i = start; i < index; i++) if (!isQueuedAttachmentCompanion(queue[i])) return undefined;
+
+		const raw = this.#queuedMessageRawText.get(message);
+		// Commands and template expansions can have side effects we cannot replay in place.
+		if (raw?.trimStart().startsWith("/")) return undefined;
+		const { content } = message;
+		let text = "";
+		if (typeof content === "string") text = content;
+		else {
+			let foundText = false;
+			for (const part of content) {
+				if (part.type !== "text") continue;
+				if (foundText) return undefined;
+				foundText = true;
+				text = part.text;
+			}
+		}
+		const region = queuedTextRegion(text, message.richText);
+		if (!region || !this.isPlainQueueEdit(region.text)) return undefined;
+		if (raw !== undefined && raw !== text && raw !== region.text) {
+			const rich = message.richText;
+			if (!rich) return undefined;
+			// Submission binds draft-local media numbers to session-scoped wire IDs.
+			const draft = rich.map(part =>
+				typeof part !== "string" && (part.type === "image" || part.type === "audio" || part.type === "video")
+					? { ...part, ref: undefined }
+					: part,
+			);
+			if (raw !== richTextToLlmText(rich).trim() && raw !== richTextToLlmText(draft).trim()) return undefined;
+		}
+		return region;
+	}
+
+	/** Change one still-pending user message by identity without restoring drafts or requeuing a claim. */
+	changeCompanionQueuedMessage(queue: QueuedMessageQueue, message: AgentMessage, text?: string): boolean {
+		if (!isUserWrittenPrompt(message) || (message.role === "user" && message.parentIrc)) return false;
+		const all = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
+		const index = all.indexOf(message);
+		const claimed = all.length - this.agent.peekPendingQueue(queue).length;
+		if (index < claimed || all.lastIndexOf(message) !== index) return false;
+		const start = this.#queuedUserGroupStart(all, index);
+		if (start < claimed) return false;
+		if (text === undefined) {
+			if (!this.agent.splicePendingQueue(queue, all.slice(start, index + 1))) return false;
+			this.#reconcileQueuedMessageDrain();
+			return true;
+		}
+		const region = this.#companionQueueTextRegion(all, start, index);
+		if (message.role !== "user" || !region || !text.trim() || !this.isPlainQueueEdit(text)) return false;
+		const richText = message.richText && replaceQueuedTextRegion(message.richText, region, text);
+		const display = richText ? richTextToPlainCopy(richText) : text;
+		let content: typeof message.content = display;
+		if (typeof message.content !== "string") {
+			content = message.content.slice();
+			const at = content.findIndex(part => part.type === "text");
+			content.splice(Math.max(0, at), at < 0 ? 0 : 1, { type: "text", text: display });
+		}
+		const replacement: AgentMessage = { ...message, richText, content };
+		this.#queuedMessageRawText.set(replacement, text);
+		if (queue === "steering") {
+			this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.map(group =>
+				group.includes(message) ? group.map(part => (part === message ? replacement : part)) : group,
+			);
+		}
+		return this.agent.splicePendingQueue(queue, [message], replacement);
 	}
 
 	/** Chip texts for the queue display. Input the agent already took stays listed, first in its

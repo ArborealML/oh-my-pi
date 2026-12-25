@@ -1615,6 +1615,28 @@ export class Agent {
 		}
 	}
 
+	/** Only messages the run has not claimed; unlike the display-oriented queue views. */
+	peekPendingQueue(queue: QueuedMessageQueue): readonly AgentMessage[] {
+		return queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+	}
+
+	/** Replace or remove an exact pending group without disturbing claims or in-flight deliveries. */
+	splicePendingQueue(
+		queue: QueuedMessageQueue,
+		expected: readonly AgentMessage[],
+		replacement?: AgentMessage,
+	): boolean {
+		if (expected.length === 0) return false;
+		const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+		const start = pending.indexOf(expected[0]);
+		if (start < 0 || !expected.every((message, offset) => pending[start + offset] === message)) return false;
+		if (replacement) pending.splice(start, expected.length, replacement);
+		else pending.splice(start, expected.length);
+		if (queue === "steering") this.#notifySteeringWaiters();
+		this.#emitQueueChanged();
+		return true;
+	}
+
 	replaceQueues(steering: AgentMessage[], followUp: AgentMessage[]) {
 		this.#steeringQueue = steering.slice();
 		this.#followUpQueue = followUp.slice();

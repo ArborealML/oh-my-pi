@@ -13,8 +13,10 @@ import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
 import type { CompanionControls, ControlState } from "../src/modes/companion-controls";
 import type { CompanionFile } from "../src/modes/companion-files";
+import type { CompanionTurns } from "../src/modes/companion-turns";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
+import type { SessionEntry } from "../src/session/session-entries";
 import type { TodoPhase } from "../src/tools/details/todo";
 import { Shell, type OverlayProjection } from "../src/ui/shell/shell";
 import { initTheme } from "../src/ui/theme/service";
@@ -27,6 +29,7 @@ interface StateFrame {
 		session: { id: string; busy: boolean };
 		revision: string;
 		commands: string[];
+		turns?: boolean;
 		branch: string;
 		history: { before: [number, number]; positions: [number, number][] };
 		decision?: { id: string; options: string[]; wait?: string };
@@ -46,6 +49,13 @@ interface StateFrame {
 type Frame =
 	| StateFrame
 	| { type: "history"; messages: StateFrame["state"]["messages"]; history: StateFrame["state"]["history"] }
+	| {
+			type: "turns";
+			id: string;
+			request: string;
+			items: { id: string; role: string; text: string; editable: boolean; images: number }[];
+	  }
+	| { type: "forked"; id: string; request: string; session: string }
 	| { type: "result"; id: string; request: string; error?: string }
 	| { type: "completions"; id: string; request: string; items: string[] }
 	| { type: "stream"; id: string; stream: string };
@@ -63,6 +73,7 @@ function link(
 		controls?: CompanionControls;
 		mask?: (text: string) => string;
 		overlay?: () => OverlayProjection | undefined;
+		turns?: CompanionTurns;
 	} = {},
 ) {
 	const token = "TestCompanionBearerToken0123456789012345";
@@ -153,6 +164,69 @@ function link(
 		},
 	};
 }
+
+it("publishes an idle turn page on request and publishes the new live state before acknowledging a fork", async () => {
+	const target = "fixture-entry";
+	const entries: SessionEntry[] = [
+		{
+			type: "message",
+			id: target,
+			parentId: null,
+			timestamp: "1970-01-01T00:00:00.000Z",
+			message: { role: "user", content: "An editable prompt", timestamp: 0 },
+		},
+	];
+	// The host refuses all ordinary inputs: none of these frames may become a new prompt.
+	const connection = link(
+		async () => {
+			throw new Error("Unexpected prompt");
+		},
+		{
+			turns: {
+				leaf: () => target,
+				entries: () => entries,
+				async execute(action, _target, verify) {
+					verify();
+					if (action.op !== "forkTurn") throw new Error("Unexpected message action");
+					connection.session.id = "fork";
+					return "fork";
+				},
+			},
+		},
+	);
+	try {
+		const { state } = await connection.next("state");
+		expect(state.turns).toBe(true);
+		const send = (request: string, fields: object, revision = state.revision) =>
+			connection.send({ id: "first", request, revision, ...fields });
+		send("page", { type: "turns" });
+		expect(await connection.next("turns")).toEqual({
+			type: "turns",
+			id: "first",
+			request: "page",
+			items: [{ id: target, role: "user", text: "An editable prompt", editable: true, images: 0 }],
+		});
+		send("missing", { type: "control", action: { op: "editTurn", text: "Replacement" } });
+		expect((await connection.next("result", f => f.request === "missing")).error).toMatch(/target/i);
+		connection.session.busy = true;
+		send("busy", { type: "turns" });
+		expect((await connection.next("result", f => f.request === "busy")).error).toMatch(/idle/i);
+		connection.session.busy = false;
+		send("stale", { type: "control", action: { op: "forkTurn", target } });
+		expect((await connection.next("result", f => f.request === "stale")).error).toMatch(/changed/i);
+		const { state: refreshed } = await connection.next("state", f => f.state.turns === true);
+		send("fork", { type: "control", action: { op: "forkTurn", target } }, refreshed.revision);
+		const fork = await connection.next("forked");
+		expect(fork).toEqual({ type: "forked", id: "first", request: "fork", session: "fork" });
+		expect(connection.received[connection.received.indexOf(fork) - 1]).toMatchObject({
+			type: "state",
+			state: { session: { id: "fork" } },
+		});
+		expect(connection.received.some(frame => frame.type === "result" && frame.request === "fork")).toBe(false);
+	} finally {
+		connection.close();
+	}
+});
 
 it("returns only safe, bounded model identifiers on demand", async () => {
 	const expected = ["test/publisher/模型", ...Array.from({ length: 1023 }, (_, n) => `test/model-${n}`)];
@@ -903,6 +977,71 @@ it("invalidates stale controls when text moves between the two queues", async ()
 			action: { op: "recall" },
 		});
 		expect((await connection.next("result")).error).toMatch(/session changed/i);
+	} finally {
+		connection.close();
+	}
+});
+
+it("fences queue edits by the published target even when a replacement has the same preview", async () => {
+	let target = "first-target";
+	let body = "";
+	let queued = true;
+	let calls = 0;
+	const connection = link(async () => {}, {
+		controls: {
+			snapshot: () => ({
+				running: true,
+				agents: [],
+				queue: queued ? ["Same preview"] : [],
+				queueTargets: queued ? [{ id: target, text: body }] : undefined,
+			}),
+			execute: async action => {
+				calls++;
+				if (action.op === "editQueued") {
+					target = "replacement-target";
+					body = action.text!;
+				} else if (action.op === "cancelQueued") queued = false;
+			},
+			dispose: () => {},
+		},
+	});
+	try {
+		const { state: initial } = await connection.next("state");
+		expect(initial.controls?.queueTargets).toEqual([{ id: target, text: "" }]);
+		connection.send({
+			type: "control",
+			id: "first",
+			request: "edit",
+			revision: initial.revision,
+			action: { op: "editQueued", target, text: "New full text\nwith second line" },
+		});
+		expect((await connection.next("result")).error).toBeUndefined();
+		const { state: edited } = await connection.next("state");
+		expect(edited.controls?.queue).toEqual(initial.controls?.queue);
+		expect(edited.controls?.queueTargets).toEqual([{ id: target, text: body }]);
+		connection.send({
+			type: "control",
+			id: "first",
+			request: "old-target",
+			revision: edited.revision,
+			action: { op: "cancelQueued", target: "first-target" },
+		});
+		expect((await connection.next("result")).error).toMatch(/no longer available/i);
+		expect(calls).toBe(1);
+
+		queued = false;
+		connection.bridge.changed();
+		const { state: delivered } = await connection.next("state");
+		expect(delivered.controls?.queueTargets).toBeUndefined();
+		connection.send({
+			type: "control",
+			id: "first",
+			request: "delivered-target",
+			revision: edited.revision,
+			action: { op: "cancelQueued", target },
+		});
+		expect((await connection.next("result")).error).toMatch(/session changed/i);
+		expect(calls).toBe(1);
 	} finally {
 		connection.close();
 	}

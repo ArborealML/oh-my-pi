@@ -8,7 +8,7 @@ import { Settings } from "../src/config/settings";
 import { type CompanionControls, createCompanionControls } from "../src/modes/companion-controls";
 import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveMode } from "../src/modes/interactive-mode";
-import type { InteractiveModeContext } from "../src/modes/types";
+import type { CompactionQueuedMessage, InteractiveModeContext } from "../src/modes/types";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { AgentSession } from "../src/session/agent-session";
 import type { AgentSessionHandle } from "../src/session/agent-session-handle";
@@ -16,6 +16,7 @@ import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
+import { useSessionHarness } from "./helpers/agent-session-8";
 import { testModel } from "./helpers/t-model-3";
 
 const controlsToDispose: CompanionControls[] = [];
@@ -26,6 +27,12 @@ afterEach(() => {
 
 function userMessage(text: string): AgentMessage {
 	return { role: "user", content: text, timestamp: 1 };
+}
+
+const harness = useSessionHarness();
+
+function queueRows(texts: readonly string[]) {
+	return texts.map(text => ({ text }));
 }
 
 function fixture(
@@ -44,9 +51,11 @@ function fixture(
 			isRunActive: false,
 			isStreaming: false,
 			isSessionTransitioning: false,
-			getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
+			getCompanionQueue: () => ({ steering: queueRows([]), followUp: queueRows([]), liveSteered: 0 }),
+			isPlainQueueEdit: () => true,
 		},
-		compactionQueuedMessages: [],
+		compactionQueuedMessages: [] as CompactionQueuedMessage[],
+		updatePendingMessagesDisplay: () => {},
 		collabGuest: options.guest,
 	};
 	const controls = createCompanionControls(mode as unknown as InteractiveMode, {
@@ -273,9 +282,9 @@ it("inspects the Collab transcript but refuses mutations through its name-only m
 it("separates live and compaction steering from subsequent queued follow-ups", () => {
 	const { controls, mode } = fixture();
 	Object.assign(mode.session, {
-		getQueuedMessages: () => ({
-			steering: ["Already delivered", "Steer next"],
-			followUp: ["After the run"],
+		getCompanionQueue: () => ({
+			steering: queueRows(["Already delivered", "Steer next"]),
+			followUp: queueRows(["After the run"]),
 			liveSteered: 1,
 		}),
 	});
@@ -293,6 +302,87 @@ it("separates live and compaction steering from subsequent queued follow-ups", (
 	expect(queue[recall!]).toBe("Steer next");
 });
 
+it("changes only the chosen duplicate and never removes the other message's attachments or hidden context", async () => {
+	const { session, sessionManager, agent } = harness.create();
+	const token = "QueueFixtureToken01234567890123456789";
+	const controls = createCompanionControls(
+		{ session, sessionManager, compactionQueuedMessages: [] } as unknown as InteractiveMode,
+		{ terminalOnly: () => false, bridgeToken: token },
+	);
+	controlsToDispose.push(controls);
+	const image: ImageContent = { type: "image", mimeType: "image/png", data: "cXVldWVk" };
+	const source: AgentMessage = {
+		role: "custom",
+		customType: "image-attachment",
+		display: false,
+		attribution: "user",
+		content: "attachment metadata",
+		timestamp: 1,
+	};
+	const first = userMessage("Duplicate");
+	const second: AgentMessage = {
+		role: "user",
+		content: [{ type: "text", text: "Duplicate" }, image],
+		timestamp: 1,
+	};
+	const internal: AgentMessage = { role: "user", content: "Internal", synthetic: true, timestamp: 1 };
+	const hidden: AgentMessage = { ...source, customType: "unrelated-notice" };
+	const masked = userMessage(`Do not reveal ${token}`);
+	const long = userMessage("é".repeat(33_000));
+	const otherQueue = userMessage("Leave the steer alone");
+	agent.steer(otherQueue);
+	for (const message of [first, hidden, source, second, internal, masked, long]) agent.followUp(message);
+
+	const before = controls.snapshot();
+	const targets = before.queueTargets!;
+	expect(before.queue.slice(1, 3)).toEqual(["Duplicate", "Duplicate"]);
+	expect(targets[1]?.id).not.toBe(targets[2]?.id);
+	expect(targets[3]).toBeNull();
+	expect(targets[4]?.text).toBeUndefined();
+	expect(targets[5]?.text).toBeUndefined();
+	expect(JSON.stringify(before)).not.toContain(token);
+	expect(controls.snapshot().queueTargets).toEqual(targets);
+	const target = targets[2]!.id;
+	await expect(controls.execute({ op: "editQueued", target, text: "/template" })).rejects.toThrow();
+	await controls.execute({ op: "editQueued", target, text: "Revised" });
+	await expect(controls.execute({ op: "cancelQueued", target })).rejects.toThrow("no longer available");
+
+	const revised = controls.snapshot();
+	expect(revised.queue.slice(0, 3)).toEqual(["Leave the steer alone", "Duplicate", "Revised"]);
+	expect(revised.queueTargets?.[1]?.id).toBe(targets[1]!.id);
+	const edited = revised.queueTargets![2]!;
+	expect(edited.id).not.toBe(target);
+	expect(agent.peekFollowUpQueue().slice(0, 4)).toEqual([
+		first,
+		hidden,
+		source,
+		{ ...second, content: [{ type: "text", text: "Revised" }, image] },
+	]);
+	await controls.execute({ op: "cancelQueued", target: edited.id });
+	expect(agent.peekFollowUpQueue()).toEqual([first, hidden, internal, masked, long]);
+	expect(agent.peekSteeringQueue()).toEqual([otherQueue]);
+});
+
+it("keeps compaction-held queue slots and media, and refuses a target already taken by the flush", async () => {
+	const { controls, mode } = fixture();
+	const media: ImageContent = { type: "image", mimeType: "image/png", data: "cXVldWVk" };
+	const first: CompactionQueuedMessage = { mode: "followUp", text: "Duplicate" };
+	const attachment: CompactionQueuedMessage = { mode: "steer", text: "", images: [media] };
+	const last: CompactionQueuedMessage = { mode: "followUp", text: "Duplicate" };
+	mode.compactionQueuedMessages = [first, attachment, last];
+	const before = controls.snapshot();
+	expect(before.queueTargets?.[0]?.text).toBe("");
+	const target = before.queueTargets![0]!.id;
+	await controls.execute({ op: "editQueued", target, text: "Use the attachment" });
+	expect(mode.compactionQueuedMessages).toEqual([first, { ...attachment, text: "Use the attachment" }, last]);
+	await controls.execute({ op: "cancelQueued", target: before.queueTargets![2]!.id });
+	expect(mode.compactionQueuedMessages).toEqual([first, { ...attachment, text: "Use the attachment" }]);
+	const handoff = controls.snapshot().queueTargets![1]!.id;
+	mode.compactionQueuedMessages = [{ ...first }];
+	await expect(controls.execute({ op: "cancelQueued", target: handoff })).rejects.toThrow("no longer available");
+	expect(mode.compactionQueuedMessages).toEqual([first]);
+});
+
 it("advertises the follow-up that recall will actually restore", async () => {
 	initTheme();
 	const { controls, mode } = fixture();
@@ -301,7 +391,7 @@ it("advertises the follow-up that recall will actually restore", async () => {
 	const session = Object.assign(mode.session, {
 		agent: { peekSteeringQueue: () => [], peekFollowUpQueue: () => queue.map(userMessage) },
 		popLastQueuedMessage: () => ({ text: queue.pop(), queue: "followUp" }),
-		getQueuedMessages: () => ({ steering: [], followUp: queue.slice(), liveSteered: 0 }),
+		getCompanionQueue: () => ({ steering: [], followUp: queueRows(queue), liveSteered: 0 }),
 	});
 	const input = new InputController(
 		Object.assign(mode, {
@@ -335,7 +425,7 @@ it("recalls one item into the terminal while keeping the draft and both images",
 	const session = Object.assign(mode.session, {
 		agent: { peekSteeringQueue: () => queue.map(item => userMessage(item.text)), peekFollowUpQueue: () => [] },
 		popLastQueuedMessage: () => queue.pop(),
-		getQueuedMessages: () => ({ steering: queue.map(item => item.text), followUp: [], liveSteered: 0 }),
+		getCompanionQueue: () => ({ steering: queueRows(queue.map(item => item.text)), followUp: [], liveSteered: 0 }),
 	});
 	const input = new InputController(
 		Object.assign(mode, {

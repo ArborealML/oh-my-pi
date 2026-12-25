@@ -14,6 +14,9 @@
 - OMP Companion now confirms uploads when the agent starts the turn, without waiting for the reply.
 - Change the model for an idle session in OMP Companion without changing your default model.
 - Navigate the model and reasoning effort pickers from OMP Companion with `/switch` and `/effort`.
+- Open Model Hub with `/model` in OMP Companion to assign models to roles. Sign in from the terminal.
+- Edit or cancel a pending steer or follow-up in OMP Companion without recalling the rest of the queue.
+- In an idle session, edit and resend a prompt, rewind the conversation or fork a separate session from OMP Companion.
 
 ## [19.8.2] - 2026-12-18
 

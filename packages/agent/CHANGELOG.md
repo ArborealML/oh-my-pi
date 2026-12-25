@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Inspect or change pending steering and follow-up messages with `Agent.peekPendingQueue()` and `Agent.splicePendingQueue()`. Messages already in delivery are not included.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

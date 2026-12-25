@@ -91,6 +91,7 @@ import { persistSessionMediaFile } from "../../utils/media-file";
 import { isVideoPath } from "../../utils/video-preview";
 import type { RunningInput } from "../companion-controls";
 import { type CompanionFile, persistCompanionFiles } from "../companion-files";
+import { CompanionTurnError } from "../companion-turns";
 import { openLocalFileInEditor } from "../local-file-editor";
 import { createModelBrowserSource } from "../model-browser-source";
 import {
@@ -134,6 +135,7 @@ const MAX_COMPANION_IMAGE_PIXELS = 24 * 1024 * 1024;
 interface CompanionSubmission {
 	dispatched?: () => void;
 	run?: RunningInput;
+	verifyEdit?: () => void;
 	sessionId: string;
 	images?: ImageContent[];
 	files?: readonly CompanionFile[];
@@ -1664,18 +1666,33 @@ export class InputController {
 		return { text, images, imageLinks, richText };
 	}
 
+	validateCompanionEditText(raw: string, richText?: RichText): void {
+		const text = raw.trim();
+		if (
+			text.startsWith("/") ||
+			parseBtwShortcutInput(text) !== undefined ||
+			isCommandDraft(text, richText) ||
+			parseQueueShorthand(text) !== undefined ||
+			isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())
+		) {
+			throw new CompanionTurnError("Edit the prompt as a message, not a command.");
+		}
+	}
+
 	setupEditorSubmitHandler(): (
 		text: string,
 		sessionId: string,
 		images?: ImageContent[],
 		files?: readonly CompanionFile[],
 		run?: RunningInput,
+		verifyEdit?: () => void,
 	) => Promise<void> {
 		const submit = async (raw: string, document: readonly RichTextPart[], companion?: CompanionSubmission) => {
 			const remote = companion !== undefined;
 			const uploadedImages = companion?.images;
 			const uploadedFiles = companion?.files;
 			const hasFiles = Boolean(uploadedFiles?.length);
+			const verifyEdit = companion?.verifyEdit;
 			const navigation = remote ? this.ctx.sessionManager.branchNavigationRevision : undefined;
 			const run = companion?.run;
 			const transcriptEpoch = remote ? this.ctx.session.transcriptEpoch : undefined;
@@ -1697,6 +1714,10 @@ export class InputController {
 							this.ctx.session.isEvalRunning))
 				)
 					throw new Error("The session is busy.");
+				if (verifyEdit) {
+					if (this.#submissionDispatches.size > 1) throw new CompanionTurnError("Another submission is pending.");
+					verifyEdit();
+				}
 				run?.verify();
 				if (hasFiles || run) {
 					if (this.ctx.collabGuest) throw new Error("Send input from the Collab host.");
@@ -1736,6 +1757,7 @@ export class InputController {
 			if (btwQuestion) text = `/btw ${btwQuestion}`;
 
 			const verifyAttachmentPrompt = () => {
+				if (verifyEdit) this.validateCompanionEditText(text, richText);
 				if (!uploadedImages?.length && !hasFiles) return;
 				if (
 					text.startsWith("/") ||
@@ -1879,6 +1901,7 @@ export class InputController {
 				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
 					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks, richText, hasFiles);
 					if (!input) {
+						if (verifyEdit) throw new CompanionTurnError("An extension cancelled the edit.");
 						if (hasFiles) throw new Error("An extension cancelled the file prompt.");
 						// The handler consumed the submission. The editor text was reset
 						// before this callback ran, so anything in it now is a newer draft;
@@ -2238,7 +2261,7 @@ export class InputController {
 			// First, move any pending bash components to chat
 			this.ctx.flushPendingExecRuns();
 
-			if (this.ctx.onInputCallback && !uploadedImages?.length) {
+			if (this.ctx.onInputCallback && !uploadedImages?.length && !verifyEdit) {
 				// Include any pending images from clipboard paste
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				// Render user message immediately, then let session events catch up.
@@ -2281,6 +2304,7 @@ export class InputController {
 					forwarded => {
 						if (forwarded) return;
 						parkLoop();
+						if (verifyEdit) throw new CompanionTurnError("The session did not accept the edited prompt.");
 						if (uploadedImages?.length) throw new Error("The session did not accept the image prompt.");
 					},
 					parkLoop,
@@ -2298,18 +2322,19 @@ export class InputController {
 		// expansion, `/queue`, mode commands), the same as for the follow-up key. The returned promise
 		// settles when this submission's dispatch ends.
 		this.ctx.composer.onSubmit = (text, richText) => this.#trackSubmission(text, richText, submit);
-		return async (text, sessionId, images, files, run) => {
+		return async (text, sessionId, images, files, run, verifyEdit) => {
 			const transformed = this.ctx.composer.transformSubmission(text);
 			if (transformed === undefined) throw new Error("An extension cancelled the submission.");
 			// Uploads bypass the terminal's input waiter. Acknowledge the actual
 			// dispatch, not the end of inference. Keep tracking the full operation
 			// for compaction and cleanup; preflight errors still reach the sender.
-			const started = images?.length || files?.length ? Promise.withResolvers<void>() : undefined;
+			const started = images?.length || files?.length || verifyEdit ? Promise.withResolvers<void>() : undefined;
 			const dispatch = this.#trackSubmission(transformed, [transformed], submit, {
 				sessionId,
 				images,
 				files,
 				run,
+				verifyEdit,
 				dispatched: started?.resolve,
 			});
 			await (started ? Promise.race([dispatch, started.promise]) : dispatch);

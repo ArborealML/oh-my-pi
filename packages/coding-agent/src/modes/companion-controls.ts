@@ -1,6 +1,7 @@
-import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage, type QueuedMessageQueue } from "@oh-my-pi/pi-agent-core";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { richTextToPlainCopy } from "../atoms";
 import type { CollabGuestLink } from "../collab/guest";
 import { formatModelString } from "../config/model-resolver";
 import { IrcBus } from "../irc/bus";
@@ -16,12 +17,14 @@ import {
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
-import { isUserAuthoredQueuedMessage } from "../session/queued-messages";
+import { isUserAuthoredQueuedMessage, queuedTextRegion, replaceQueuedTextRegion } from "../session/queued-messages";
 import type { CommandOutput } from "./command-output";
 import { buildSessionContext } from "../session/session-context";
 import { loadSessionTranscriptReadOnly, parseSessionEntries } from "../session/session-loader";
 import { truncateHeadBytes } from "../tools/streaming-output";
 import type { InteractiveMode } from "./interactive-mode";
+import type { CompactionQueuedMessage } from "./types";
+import { continuesConversation } from "./utils/conversation-position";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 
 export interface ControlState {
@@ -32,6 +35,7 @@ export interface ControlState {
 	runningInput?: true;
 	output?: CommandOutput;
 	queue: string[];
+	queueTargets?: (null | { id: string; text?: string })[];
 	steering?: number;
 	recall?: number;
 	agents: AgentControl[];
@@ -39,7 +43,18 @@ export interface ControlState {
 }
 
 export interface ControlAction {
-	op: "interrupt" | "steer" | "followUp" | "recall" | "inspect" | "message" | "stop" | "revive" | "model";
+	op:
+		| "interrupt"
+		| "steer"
+		| "followUp"
+		| "recall"
+		| "cancelQueued"
+		| "editQueued"
+		| "inspect"
+		| "message"
+		| "stop"
+		| "revive"
+		| "model";
 	target?: string;
 	text?: string;
 }
@@ -71,6 +86,7 @@ interface ControlOptions {
 	imageInput?: boolean;
 	fileInput?: boolean;
 	submitRunning?: (text: string, id: string, run: RunningInput) => Promise<void>;
+	isCompactionDispatching?: (item: CompactionQueuedMessage | AgentMessage) => boolean;
 }
 
 interface ScopeKey {
@@ -88,6 +104,8 @@ interface Scope extends ScopeKey {
 	token: string | undefined;
 	targets: Map<string, Target>;
 	identities: WeakMap<AgentRef, Target>;
+	queueIdentities: WeakMap<AgentMessage | CompactionQueuedMessage, QueueTarget>;
+	queueTargets: Map<string, { target: QueueTarget; editable: boolean }>;
 	unsubscribe: () => void;
 	scanned: boolean;
 	inspection?: ControlState["inspection"];
@@ -101,6 +119,15 @@ interface Target {
 	session: AgentRef["session"];
 	phase: "live" | "parked" | "aborted";
 }
+
+type QueueTarget = { id: string } & (
+	| { queue: QueuedMessageQueue; item: WeakRef<AgentMessage> }
+	| { queue: "compaction"; item: WeakRef<CompactionQueuedMessage> }
+);
+
+export const QUEUE_EDIT_BYTES = 65_536;
+// Bound the aggregate as well so escaping editable text cannot overflow a state frame.
+const QUEUE_EDIT_BUDGET = 512 * 1024;
 
 // Reserve space for the 6 MiB image budget and worst-case JSON escaping in the 16 MiB state frame.
 const MAX_AGENTS = 512;
@@ -127,7 +154,17 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			const target = identities.get(ref);
 			if (target && (ref.session !== target.session || phase(ref) !== target.phase)) identities.delete(ref);
 		});
-		return (scope = { ...key, registry, token, targets: new Map(), identities, unsubscribe, scanned: false });
+		return (scope = {
+			...key,
+			registry,
+			token,
+			targets: new Map(),
+			identities,
+			queueIdentities: new WeakMap(),
+			queueTargets: new Map(),
+			unsubscribe,
+			scanned: false,
+		});
 	};
 
 	const running = (current: Scope): boolean =>
@@ -221,7 +258,9 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 						: undefined,
 				files:
 					options.fileInput && !current.guest && current.session.model?.input.includes("text") ? true : undefined,
-				...(current.guest ? { queue: [] } : queueDisplay(current, mode)),
+				...(current.guest
+					? { queue: [] }
+					: queueDisplay(current, mode, canWrite && !current.session.isAborting, options.isCompactionDispatching)),
 				agents,
 				inspection: current.inspection,
 			};
@@ -347,6 +386,64 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					} finally {
 						unsubscribe();
 					}
+					return;
+				}
+				case "cancelQueued":
+				case "editQueued": {
+					const selection = action.target && current.queueTargets.get(action.target);
+					if (!selection || session.isAborting) throw new Error("That queued message is no longer available.");
+					const { target, editable } = selection;
+					let text: string | undefined;
+					if (action.op === "editQueued") {
+						text = action.text;
+						if (!editable) throw new Error("Edit this queued message from the terminal.");
+						if (
+							text === undefined ||
+							!text.trim() ||
+							text.length > QUEUE_EDIT_BYTES ||
+							Buffer.byteLength(text) > QUEUE_EDIT_BYTES ||
+							maskText(current, text, QUEUE_EDIT_BYTES) !== text
+						) {
+							throw new Error("Enter plain message text. Use the terminal for commands or structured input.");
+						}
+					}
+					if (target.queue === "compaction") {
+						const entry = target.item.deref();
+						const queue = mode.compactionQueuedMessages;
+						const index = entry ? queue.indexOf(entry) : -1;
+						if (
+							!entry ||
+							index < 0 ||
+							queue.lastIndexOf(entry) !== index ||
+							!compactionQueueCurrent(mode) ||
+							options.isCompactionDispatching?.(entry)
+						)
+							throw new Error("That queued message is no longer available.");
+						if (text === undefined) {
+							queue.splice(index, 1);
+						} else {
+							const region = queuedTextRegion(entry.text, entry.richText);
+							if (
+								!region ||
+								!session.isPlainQueueEdit(region.text) ||
+								!session.isPlainQueueEdit(text) ||
+								maskText(current, region.text, QUEUE_EDIT_BYTES) !== region.text
+							)
+								throw new Error("Edit this queued message from the terminal.");
+							const richText = entry.richText && replaceQueuedTextRegion(entry.richText, region, text);
+							queue[index] = { ...entry, text: richText ? richTextToPlainCopy(richText) : text, richText };
+						}
+						mode.updatePendingMessagesDisplay();
+					} else {
+						const item = target.item.deref();
+						if (
+							!item ||
+							options.isCompactionDispatching?.(item) ||
+							!session.changeCompanionQueuedMessage(target.queue, item, text)
+						)
+							throw new Error("That queued message is no longer available.");
+					}
+					current.queueTargets.delete(target.id);
 					return;
 				}
 				case "recall": {
@@ -533,19 +630,79 @@ function queuedAudio(message: AgentMessage): boolean {
 	);
 }
 
-function queueDisplay(scope: Scope, mode: InteractiveMode): Pick<ControlState, "queue" | "steering" | "recall"> {
-	const queued = scope.session.getQueuedMessages();
+function compactionQueueCurrent(mode: InteractiveMode): boolean {
+	const origin = mode.compactionQueueOrigin ?? mode.yieldCompaction;
+	return !origin || continuesConversation(mode.sessionManager, origin);
+}
+
+function queueDisplay(
+	scope: Scope,
+	mode: InteractiveMode,
+	canWrite: boolean,
+	isCompactionDispatching: ControlOptions["isCompactionDispatching"],
+): Pick<ControlState, "queue" | "queueTargets" | "steering" | "recall"> {
+	const queued = scope.session.getCompanionQueue();
 	const result: string[] = [];
-	const add = (text: string) => {
-		if (result.length < 128) result.push(maskText(scope, text, 1024) || "[Attachment]");
-		else if (result.length === 128) result.push("More queued messages omitted.");
+	const targets: NonNullable<ControlState["queueTargets"]> = [];
+	let remaining = QUEUE_EDIT_BUDGET;
+	scope.queueTargets.clear();
+	const add = (text: string, target?: QueueTarget, editText?: string) => {
+		if (result.length >= 128) {
+			if (result.length === 128) {
+				result.push("More queued messages omitted.");
+				targets.push(null);
+			}
+			return;
+		}
+		result.push(maskText(scope, text, 1024) || "[Attachment]");
+		if (!target) {
+			targets.push(null);
+			return;
+		}
+		const bytes = editText === undefined ? 0 : Buffer.byteLength(editText);
+		const editable =
+			editText !== undefined &&
+			bytes <= remaining &&
+			bytes <= QUEUE_EDIT_BYTES &&
+			maskText(scope, editText, QUEUE_EDIT_BYTES) === editText;
+		scope.queueTargets.set(target.id, { target, editable });
+		targets.push(editable ? { id: target.id, text: editText } : { id: target.id });
+		if (editable) remaining -= bytes;
 	};
-	for (const text of queued.steering) add(text);
-	for (const entry of mode.compactionQueuedMessages) if (entry.mode === "steer") add(entry.text);
+	type QueueRow = (typeof queued.steering)[number];
+	const addSession = (row: QueueRow, queue: QueuedMessageQueue) => {
+		const item = row.pending;
+		let target: QueueTarget | undefined;
+		if (canWrite && item && result.length < 128 && !isCompactionDispatching?.(item)) {
+			target = scope.queueIdentities.get(item);
+			if (target?.queue !== queue) {
+				target = { id: crypto.randomUUID(), item: new WeakRef(item), queue };
+				scope.queueIdentities.set(item, target);
+			}
+		}
+		add(row.text, target, row.editText);
+	};
+	const canWriteCompaction = canWrite && compactionQueueCurrent(mode);
+	const addCompaction = (entry: CompactionQueuedMessage) => {
+		let target: QueueTarget | undefined;
+		let editText: string | undefined;
+		if (canWriteCompaction && result.length < 128 && !isCompactionDispatching?.(entry)) {
+			target = scope.queueIdentities.get(entry);
+			if (!target) {
+				target = { id: crypto.randomUUID(), queue: "compaction", item: new WeakRef(entry) };
+				scope.queueIdentities.set(entry, target);
+			}
+			const region = queuedTextRegion(entry.text, entry.richText);
+			if (region && scope.session.isPlainQueueEdit(region.text)) editText = region.text;
+		}
+		add(entry.text, target, editText);
+	};
+	for (const row of queued.steering) addSession(row, "steering");
+	for (const entry of mode.compactionQueuedMessages) if (entry.mode === "steer") addCompaction(entry);
 	const followStart = result.length;
-	for (const text of queued.followUp) add(text);
+	for (const row of queued.followUp) addSession(row, "followUp");
 	if (mode.yieldCompaction) add(mode.yieldCompaction.text);
-	for (const entry of mode.compactionQueuedMessages) if (entry.mode === "followUp") add(entry.text);
+	for (const entry of mode.compactionQueuedMessages) if (entry.mode === "followUp") addCompaction(entry);
 	// Match InputController's Alt+Up order. The leading live/delivering messages
 	// are still displayed, but the model has already taken them.
 	let recall: number | undefined;
@@ -561,6 +718,7 @@ function queueDisplay(scope: Scope, mode: InteractiveMode): Pick<ControlState, "
 	else if (mode.yieldCompaction) recall = followStart + queued.followUp.length;
 	return {
 		queue: result,
+		queueTargets: scope.queueTargets.size ? targets : undefined,
 		steering: followStart,
 		recall: !mode.focusedAgentId && recall !== undefined && recall < 128 ? recall : undefined,
 	};

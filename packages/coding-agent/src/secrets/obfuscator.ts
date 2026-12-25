@@ -1228,6 +1228,11 @@ export class SecretObfuscator {
 		return result;
 	}
 
+	/** Replace-mode redaction cannot be distinguished from ordinary text after submission. */
+	hasIrreversibleReplacements(): boolean {
+		return this.#replaceMappings.size > 0 || this.#hasReplaceRegex;
+	}
+
 	/** Restore keyed placeholders for actual tool execution. */
 	deobfuscate(text: string): string {
 		return this.#deobfuscate(text);

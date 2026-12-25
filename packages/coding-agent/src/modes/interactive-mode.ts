@@ -275,6 +275,7 @@ import { CompanionBridge, companionOptions } from "./companion-bridge";
 import { createCompanionControls, type RunningInput } from "./companion-controls";
 import type { CompanionFile } from "./companion-files";
 import { DIALOG_MAX_COLUMNS, DIALOG_MAX_ROWS } from "./companion-overlay";
+import { createCompanionTurns } from "./companion-turns";
 import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
@@ -1459,6 +1460,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				images?: ImageContent[],
 				files?: readonly CompanionFile[],
 				run?: RunningInput,
+				verifyEdit?: () => void,
 		  ) => Promise<void>)
 		| undefined;
 	#recorder: SessionRecorder | undefined;
@@ -6285,6 +6287,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				imageRoot: () => process.cwd(),
 				todos: () => this.session.getTodoPhases(),
 				commands: () => this.#companionCommandNames(),
+				turns: createCompanionTurns(this, {
+					dispatching: () => this.#inputController.isDispatchingSubmission,
+					refreshIdentity: () =>
+						setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd()),
+					validate: text => this.#inputController.validateCompanionEditText(text),
+					submit: (text, id, images, verify) => submit(text, id, images, undefined, undefined, verify),
+				}),
 				overlay: () => {
 					if (
 						this.#isShuttingDown ||
@@ -6302,6 +6311,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					imageInput: true,
 					fileInput: true,
 					submitRunning: (text, id, run) => submit(text, id, undefined, undefined, run),
+					isCompactionDispatching: item => this.#uiHelpers.isCompactionDispatching(item),
 					terminalOnly: () =>
 						this.editorAreaDialogOpen() ||
 						this.shell.overlays.open() ||

@@ -140,6 +140,52 @@ export function isUserCompanionNotice(message: Pick<CustomMessage, "customType" 
 	);
 }
 
+/** Hidden companions that still describe the same attachments after a text edit. */
+export function isQueuedAttachmentCompanion(message: AgentMessage): boolean {
+	return (
+		message.role === "custom" &&
+		isUserCompanionNotice(message) &&
+		(message.customType === IMAGE_ATTACHMENT_TYPE ||
+			message.customType === AUDIO_ATTACHMENT_TYPE ||
+			message.customType === VIDEO_ATTACHMENT_TYPE ||
+			message.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE)
+	);
+}
+
+/** Locate one plain text region without flattening structured input or losing media positions. */
+export function queuedTextRegion(text: string, richText?: readonly RichTextPart[]) {
+	if (richText === undefined) return { text, start: 0, end: 0 };
+	let start = 0;
+	let end = 0;
+	let found = false;
+	let separated = false;
+	let hasMedia = false;
+	for (let i = 0; i < richText.length; i++) {
+		const part = richText[i];
+		if (typeof part === "string") {
+			if (!part.trim() && (!found || separated)) continue;
+			if (separated) return undefined;
+			if (!found) start = i;
+			found = true;
+			end = i + 1;
+		} else {
+			if (part.type !== "image" && part.type !== "audio" && part.type !== "video") return undefined;
+			hasMedia = true;
+			separated = found;
+		}
+	}
+	if (!hasMedia) return { text: richText.join(""), start: 0, end: richText.length };
+	return { text: richText.slice(start, end).join(""), start, end };
+}
+
+export function replaceQueuedTextRegion(
+	richText: readonly RichTextPart[],
+	region: { start: number; end: number },
+	text: string,
+): readonly RichTextPart[] {
+	return [...richText.slice(0, region.start), text, ...richText.slice(region.end)];
+}
+
 /** Read an authored document without interpreting older text encodings. */
 export function readMessageRichText(message: AgentMessage): readonly RichTextPart[] | undefined {
 	if (message.role === "user") return message.richText;

@@ -342,14 +342,15 @@ export class SelectorController {
 	 */
 	#showScreen(
 		view: () => JSXNode,
-		{ companion, ...options }: Omit<OverlayOptions, "companion"> & { companion?: boolean } = {},
+		{ companion, ...options }: Omit<OverlayOptions, "companion"> & { companion?: true | (() => boolean) } = {},
 	): OverlayHandle {
+		const scope = companion && companionOverlayScope(this.ctx);
 		// Tern draws a menu as a sheet beside or over the session, which hides it only when modal.
 		return this.ctx.shell.overlays.show(view, {
 			...options,
 			mouse: "any",
 			blockUnderlyingFocus: !this.ctx.shell.native(),
-			companion: companion ? companionOverlayScope(this.ctx) : undefined,
+			companion: scope && (() => scope() && (companion === true || !!companion?.())),
 		});
 	}
 
@@ -364,11 +365,17 @@ export class SelectorController {
 		kind: MenuKind,
 		menu: OpenMenu,
 		view: () => JSXNode,
-		options: { focus?: (screen: UiNode) => UiNode; onKey?: (key: KeyEvent) => boolean; onClose?: () => void } = {},
+		options: {
+			focus?: (screen: UiNode) => UiNode;
+			onKey?: (key: KeyEvent) => boolean;
+			onClose?: () => void;
+			companion?: () => boolean;
+		} = {},
 	): OverlayHandle {
 		// Tern docks a prefs sheet beside the session when it is a direct layer child.
 		const sheet = kind === "settings" && this.ctx.shell.host?.feature("aside");
 		const handle = this.#showScreen(sheet ? view : () => fullscreenMenuView(kind, view(), options.onKey), {
+			companion: options.companion,
 			focus: root => {
 				const screen = sheet ? root : layerContent(root);
 				menu.focus = options.onKey ? root : (options.focus?.(screen) ?? screen);
@@ -1371,10 +1378,17 @@ export class SelectorController {
 			},
 
 			onLoginRequest: providerId => {
+				if (this.ctx.shell.companionInput) {
+					this.ctx.showStatus("Sign in from the terminal.");
+					return;
+				}
 				done();
 				void this.#loginThenReopenModelHub(providerId);
 			},
-			onManageAccess: url => openPath(url),
+			onManageAccess: url => {
+				if (!this.ctx.shell.companionInput) return openPath(url);
+				this.ctx.showStatus("Manage provider access from the terminal.");
+			},
 			onPickProviderIcon: providerId => this.#showProviderIconSelector(providerId),
 			onCatalogRefreshed: async () => {
 				await this.ctx.session.refreshScopedModels();
@@ -1479,7 +1493,11 @@ export class SelectorController {
 						hub = state;
 					},
 				}),
-			{ onClose: () => (closed = true) },
+			{
+				focus: pickerFocus,
+				companion: () => !!hub && hub.strip?.kind !== "name",
+				onClose: () => (closed = true),
+			},
 		);
 	}
 

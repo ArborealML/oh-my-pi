@@ -173,6 +173,12 @@ export class Shell {
 	#stopping: Promise<void> | undefined;
 	#theme: Accessor<Theme> | undefined;
 	#overlayProjection: ProjectedOverlay | undefined;
+	#companionInput = false;
+
+	/** True only while dispatching a key or click from the projected dialog. */
+	get companionInput(): boolean {
+		return this.#companionInput;
+	}
 	#overlayPaint: StaticEnvironment | undefined;
 
 	constructor() {
@@ -454,40 +460,49 @@ export class Shell {
 			rows: height,
 			lines: block.rows,
 			dispatch: event => {
-				if (this.projectOverlay(maxColumns, maxRows) !== projection) return false;
-				batch(() => {
-					const roots = [root];
-					const context = (path: readonly UiNode[]) =>
-						widgetContext(path, {
-							focus: node => {
-								if (node && (node === root || within(node, root))) this.focus(node);
-							},
-							pageRows: Math.max(1, rows - 2),
-						});
-					if (event.type === "key") {
-						const path = pathTo(roots, focused);
-						if (!bubbleKey(path, event.key)) widgetFor(focused)?.key?.(focused, event.key, context(path));
-					} else {
-						const mouse = event.mouse;
-						if (mouse.row < 0 || mouse.col < 0 || mouse.row >= height || mouse.col >= columns) return;
-						const hits = block.hits;
-						for (let i = (hits?.length ?? 0) - 1; i >= 0; i--) {
-							const hit = hits![i]!;
-							const row = mouse.row - hit.row;
-							const col = mouse.col - hit.col;
-							if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
-							const path = pathTo(roots, hit.node);
-							if (path.length && dispatchHit(path, hit, mouse, { row, col }, () => context(path))) return;
+				if (this.#companionInput || this.projectOverlay(maxColumns, maxRows) !== projection) return false;
+				this.#companionInput = true;
+				try {
+					batch(() => {
+						const roots = [root];
+						const context = (path: readonly UiNode[]) =>
+							widgetContext(path, {
+								focus: node => {
+									if (node && (node === root || within(node, root))) this.focus(node);
+								},
+								pageRows: Math.max(1, rows - 2),
+							});
+						if (event.type === "key") {
+							const path = pathTo(roots, focused);
+							if (!bubbleKey(path, event.key)) widgetFor(focused)?.key?.(focused, event.key, context(path));
+						} else {
+							const mouse = event.mouse;
+							if (mouse.row < 0 || mouse.col < 0 || mouse.row >= height || mouse.col >= columns) return;
+							const hits = block.hits;
+							for (let i = (hits?.length ?? 0) - 1; i >= 0; i--) {
+								const hit = hits![i]!;
+								const row = mouse.row - hit.row;
+								const col = mouse.col - hit.col;
+								if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
+								const path = pathTo(roots, hit.node);
+								if (path.length && dispatchHit(path, hit, mouse, { row, col }, () => context(path))) return;
+							}
+							// Some read-only pages rely on the terminal translating wheel
+							// notches to arrows. Stay inside this layer's focus path.
+							if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
+								const down = mouse.button === "wheel-down";
+								const key: KeyEvent = {
+									id: down ? "down" : "up",
+									raw: down ? "\x1b[B" : "\x1b[A",
+									kind: "press",
+								};
+								bubbleKey(pathTo(roots, focused), key);
+							}
 						}
-						// Some read-only pages rely on the terminal translating wheel
-						// notches to arrows. Stay inside this layer's focus path.
-						if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
-							const down = mouse.button === "wheel-down";
-							const key: KeyEvent = { id: down ? "down" : "up", raw: down ? "\x1b[B" : "\x1b[A", kind: "press" };
-							bubbleKey(pathTo(roots, focused), key);
-						}
-					}
-				});
+					});
+				} finally {
+					this.#companionInput = false;
+				}
 				host.requestFrame();
 				return true;
 			},
