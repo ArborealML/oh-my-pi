@@ -360,11 +360,13 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		}
 	}
 	const built = buildModel({ ...toModelSpec(result), compat } as ModelSpec<Api>);
-	// A patch offering persistent must keep the catalog's result: it supplies
-	// the Codex wire mapping and removes the mode on unsupported transports.
+	// Only restore an explicit effort list. A JS provider can send a mode
+	// without efforts; keep the catalog's normalized result in that case.
+	// Persistent also needs the catalog's transport checks and wire mapping.
 	if (
-		patch.thinking !== undefined &&
 		built.thinking !== undefined &&
+		Array.isArray(patch.thinking?.efforts) &&
+		patch.thinking.efforts.length > 0 &&
 		!patch.thinking.efforts.includes(Effort.Persistent)
 	) {
 		// Config-authored capability metadata owns the explicit surface; build

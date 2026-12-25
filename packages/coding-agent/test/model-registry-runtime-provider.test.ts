@@ -617,6 +617,35 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(ids("hanging-runtime-provider")).toEqual([]);
 	});
 
+	test.each([{ mode: "none" }, { mode: "effort", efforts: [] }])(
+		"an extension without an effort list keeps the same reasoning controls over a configured model: %j",
+		async thinking => {
+			const provider = "runtime-provider";
+			const configured = withConfig({
+				[provider]: { baseUrl: runtimeUrl, api: "openai-completions", models: [baseModel] },
+			});
+			// JavaScript extensions can supply shapes outside the TypeScript contract.
+			const model = spec(baseModel.id, {
+				reasoning: true,
+				thinking: thinking as unknown as ModelSpec["thinking"],
+				compat: { thinkingFormat: "qwen-chat-template", supportsReasoningEffort: true },
+			});
+			const config = runtime({ models: [model] });
+			register(provider, config);
+			const expected = registry.find(provider, model.id)?.thinking;
+			expect(expected?.efforts).toContain(Effort.High);
+			register(provider, config, undefined, configured);
+			await acrossRefresh(
+				provider,
+				() => {
+					const [merged] = getProviderModels(configured, provider);
+					expect(merged?.thinking).toEqual(expected);
+				},
+				configured,
+			);
+		},
+	);
+
 	test("registerProvider preserves explicit thinking and backfills wire facts", () => {
 		const efforts = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
 		register(
