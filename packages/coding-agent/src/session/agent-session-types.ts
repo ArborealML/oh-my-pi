@@ -570,6 +570,8 @@ export interface PromptOptions {
 	 * failed before admission still only settles through the returned promise.
 	 */
 	onPromptAdmitted?: () => void;
+	/** The agent claimed this prompt's own turn, after preflight and any busy retries. */
+	onPromptDispatched?: () => void;
 	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it

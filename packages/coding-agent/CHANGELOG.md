@@ -10,6 +10,8 @@
 - Attach files to prompts in OMP Companion, even when the current model only accepts text.
 - Read provider-supplied reasoning summaries in OMP Companion when available. Private reasoning stays on the host.
 - Use slash commands from OMP Companion while a turn runs. OMP applies the same command handlers and input hooks as the terminal. Ask a side question with `/btw` or `?` and read the answer separately.
+- Read side answers as they stream and follow up in OMP Companion without sending the question to the main agent.
+- OMP Companion now confirms uploads when the agent starts the turn, without waiting for the reply.
 
 ## [19.8.2] - 2026-12-18
 

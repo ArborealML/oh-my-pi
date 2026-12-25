@@ -3,7 +3,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { CompanionAlerts } from "../src/modes/companion-alerts";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { type KeyEvent, signal, UiNode } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
@@ -12,10 +13,12 @@ import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
 import type { CompanionControls } from "../src/modes/companion-controls";
 import type { CompanionFile } from "../src/modes/companion-files";
+import { BtwController } from "../src/modes/controllers/btw-controller";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
 import type { TodoPhase } from "../src/tools/details/todo";
 import { Shell, type OverlayProjection } from "../src/ui/shell/shell";
 import { initTheme } from "../src/ui/theme/service";
+import { messageTexts, useSessionHarness } from "./helpers/agent-session-8";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 interface StateFrame {
@@ -636,6 +639,150 @@ it("masks asynchronous command results and drops updates after a branch switch",
 		expect(next.controls?.output).toBeUndefined();
 	} finally {
 		connection.close();
+	}
+});
+
+const sideSessions = useSessionHarness();
+
+it("streams and replies to the current side answer without sending anything to the main run", async () => {
+	const pending = Array.from({ length: 3 }, () =>
+		Promise.withResolvers<{ stream: AssistantMessageEventStream; messages: Message[] }>(),
+	);
+	let turn = 0;
+	const providerError = {
+		...assistantMessage([]),
+		stopReason: "error" as const,
+		errorMessage: "Side model unavailable",
+	};
+	const { session, sessionManager, settings, agent } = sideSessions.create({
+		config: {
+			sideStreamFn: (_model, context, options) => {
+				const stream = new AssistantMessageEventStream();
+				options?.signal?.addEventListener(
+					"abort",
+					() => stream.push({ type: "error", reason: "error", error: providerError }),
+					{ once: true },
+				);
+				pending[turn++]!.resolve({ stream, messages: context.messages });
+				return stream;
+			},
+		},
+	});
+	const mainMessage = { role: "user" as const, content: "Keep working on the main task", timestamp: 1 };
+	agent.replaceMessages([mainMessage]);
+	const controller = new BtwController(createInteractiveModeContext({ session, sessionManager, settings }));
+	let running = false;
+	const connection = link(
+		async text => {
+			if (!(await controller.start(text.slice("/btw ".length)))) throw new Error("Side question did not start");
+		},
+		{
+			controls: {
+				snapshot: () => ({ running, queue: [], agents: [] }),
+				execute: async () => {
+					throw new Error("Side reply was routed to the main controls");
+				},
+				dispose: () => {},
+			},
+			mask: text => text.replaceAll("private-word", "[masked]"),
+		},
+	);
+	const waitForOutput = async (where: (output: CommandOutput) => boolean) => {
+		const { state } = await connection.next("state", frame => {
+			const output = frame.state.controls?.output;
+			return !!output && where(output);
+		});
+		return { state, output: state.controls!.output! };
+	};
+	const reply = (state: StateFrame["state"], request: string, target: string, text: string) => {
+		connection.send({
+			type: "control",
+			id: "first",
+			request,
+			revision: state.revision,
+			action: { op: "reply", target, text },
+		});
+		return connection.next("result", frame => frame.request === request);
+	};
+	try {
+		const { state } = await connection.next("state");
+		connection.send({ type: "submit", id: "first", request: "cmd", revision: state.revision, text: "/btw Why?" });
+		expect((await connection.next("result")).error).toBeUndefined();
+		const { stream: first } = await pending[0]!.promise;
+		const partial = "First thought: private-word";
+		first.push({
+			type: "text_delta",
+			contentIndex: 0,
+			delta: partial,
+			partial: assistantMessage([{ type: "text", text: partial }]),
+		});
+		const streamed = await waitForOutput(output => output.status === "running" && !!output.text);
+		expect(streamed.output).toEqual({
+			id: expect.any(String),
+			title: "Side question: Why?",
+			text: "First thought: [masked]",
+			status: "running",
+		});
+		expect((await reply(streamed.state, "early", streamed.output.id!, "Too soon")).error).toMatch(/side answer/i);
+
+		running = true;
+		connection.session.busy = true;
+		first.push({
+			type: "done",
+			reason: "stop",
+			message: assistantMessage([{ type: "text", text: `${partial}. End of first answer.` }]),
+		});
+		const completed = await waitForOutput(output => output.status === "complete");
+		expect(completed.state.session.busy).toBe(true);
+		expect(completed.output).toEqual({
+			...streamed.output,
+			text: "First thought: [masked]. End of first answer.",
+			status: "complete",
+			replyTo: streamed.output.id,
+		});
+
+		const followed = reply(completed.state, "accepted", completed.output.replyTo!, "/new");
+		const duplicate = reply(completed.state, "duplicate", completed.output.replyTo!, "Duplicate question");
+		expect((await followed).error).toBeUndefined();
+		expect((await duplicate).error).toBeDefined();
+		const { stream: second, messages } = await pending[1]!.promise;
+		const replay = messageTexts(messages).join("\n");
+		expect(replay).toContain("Why?");
+		expect(replay).toContain("End of first answer.");
+		expect(replay).toContain("/new");
+		expect(replay).not.toContain("Duplicate question");
+
+		second.push({
+			type: "done",
+			reason: "stop",
+			message: assistantMessage([{ type: "text", text: "Answer to the second side question only." }]),
+		});
+		const followUp = await waitForOutput(output => output.status === "complete" && output.id !== completed.output.id);
+		expect(followUp.output).toEqual({
+			id: expect.any(String),
+			title: "Side question: /new",
+			text: "Answer to the second side question only.",
+			status: "complete",
+			replyTo: followUp.output.id,
+		});
+		expect((await reply(followUp.state, "stale", completed.output.replyTo!, "Wrong answer")).error).toMatch(
+			/side answer/i,
+		);
+		const refreshed = await waitForOutput(output => output.replyTo === followUp.output.replyTo);
+		expect(
+			(await reply(refreshed.state, "failure", followUp.output.replyTo!, "One more question")).error,
+		).toBeUndefined();
+		const { stream: third } = await pending[2]!.promise;
+		third.push({ type: "error", reason: "error", error: providerError });
+		const failed = await waitForOutput(output => output.status === "error");
+		expect(failed.output.text).toBe("Side model unavailable");
+		expect(failed.output.replyTo).toBeUndefined();
+		expect(session.messages).toEqual([mainMessage]);
+		expect(agent.peekSteeringQueue()).toEqual([]);
+		expect(agent.peekFollowUpQueue()).toEqual([]);
+	} finally {
+		connection.close();
+		await controller.dispose();
 	}
 });
 

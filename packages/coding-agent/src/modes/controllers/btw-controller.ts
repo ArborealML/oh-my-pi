@@ -43,7 +43,7 @@ import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
-import { commandOutput, type CommandOutput } from "../command-output";
+import { commandOutput, type CommandOutputReply, type CommandOutputSink } from "../command-output";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -70,7 +70,7 @@ interface BtwRequest extends BtwTurnStart {
 	span?: BtwSpan;
 	/** The message a span turn answers: what main or the composer gets if the turn cannot judge it. */
 	spanMessage?: BtwSpanMessage;
-	publish?: (output: CommandOutput) => void;
+	output?: { id: string; title: string; publish: CommandOutputSink["publish"] };
 }
 
 /** A message sent while main works, as the side turn reads it and as the user typed it. */
@@ -1047,14 +1047,25 @@ export class BtwController {
 		spanTurn?: { span: BtwSpan; message: BtwSpanMessage },
 	): Promise<boolean> {
 		if (signal?.aborted) return false;
-		const output = commandOutput.getStore();
+		// Automatic asides belong to the terminal, even if started by a task
+		// that inherited a Companion command's asynchronous context.
+		const output = spanTurn ? undefined : commandOutput.getStore();
 		// A span turn that cannot start says nothing: its message still reaches main the usual way.
 		const refuse = (message: string): false => (spanTurn ? false : this.#hint(message));
 		const fail = (message: string): false => (spanTurn ? false : this.#error(message));
 		const trimmedQuestion = question.trim();
 		if (this.#busy()) return refuse("A /btw action is in progress. Please wait.");
 		const viewSession = this.ctx.focusedAgentId ? this.ctx.viewSession : this.ctx.session;
-		const sessionId = this.#sessionManager.getSessionId();
+		const sessionManager = this.#sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		const verifyOutput = () => {
+			if (!output) return;
+			output.verify();
+			if (this.ctx.focusedAgentId || viewSession !== this.ctx.session || sessionManager !== this.ctx.sessionManager)
+				throw new Error("Return the terminal to the main session before asking a side question.");
+			if (this.ctx.collabGuest || this.ctx.isShuttingDown)
+				throw new Error("Side questions are not available from Companion in this session.");
+		};
 		const active = this.#activeRequest;
 		if (active && isRunning(active.record)) {
 			if (active.session !== viewSession) {
@@ -1066,14 +1077,17 @@ export class BtwController {
 		}
 		this.#starting = true;
 		try {
+			verifyOutput();
 			const store = await this.#loadHistory();
 			const generation = this.#generation;
 			const stale = (): boolean =>
 				signal?.aborted === true ||
 				generation !== this.#generation ||
 				store !== this.#store ||
-				sessionId !== this.#sessionManager.getSessionId();
+				sessionManager !== this.#sessionManager ||
+				sessionId !== sessionManager.getSessionId();
 			if (stale()) return false;
+			verifyOutput();
 			if (!trimmedQuestion) {
 				const panel = this.#showHistory(store);
 				// Tern: reopening lands on the side question put away while it answered.
@@ -1090,12 +1104,12 @@ export class BtwController {
 			if (recordId && (!previous || isRunning(previous)))
 				return refuse("This side conversation is unavailable or still running.");
 			if (!viewSession.model) return fail("No active model available for /btw.");
-			await this.#sessionManager.ensureOnDisk();
+			await sessionManager.ensureOnDisk();
 			if (stale()) return false;
-			output?.verify();
+			verifyOutput();
 			if (!previous) this.#historyOverlay?.close();
 			this.#activeRequest?.panel.close();
-			const leafId = this.#sessionManager.getLeafId();
+			const leafId = sessionManager.getLeafId();
 			const request: BtwRequest = {
 				...beginBtwTurn(trimmedQuestion, leafId, previous, images, title),
 				panel: new BtwPanelState(title),
@@ -1105,7 +1119,7 @@ export class BtwController {
 				leafId,
 				sessionId,
 				session: viewSession,
-				sessionManager: this.#sessionManager,
+				sessionManager,
 				store,
 				persisted: false,
 				// A span's blocks are how its messages reach main: always asked for, whatever `btw.inject` says.
@@ -1134,7 +1148,7 @@ export class BtwController {
 			if (generation !== this.#generation || !this.#isActiveRequest(request) || !isRunning(request.record))
 				return false;
 			try {
-				output?.verify();
+				verifyOutput();
 			} catch (error) {
 				this.handleCancel();
 				await this.flush();
@@ -1159,7 +1173,13 @@ export class BtwController {
 				if (spanTurn.message.aside) views.push(spanTurn.message.aside);
 				this.#asideTopics.set(request.record.id, views);
 			}
-			request.publish = output?.publish;
+			if (output) {
+				request.output = {
+					id: crypto.randomUUID(),
+					title: (!previous && title) || `Side question: ${trimmedQuestion}`,
+					publish: output.publish,
+				};
+			}
 			this.#publishTurn(request);
 			void this.#runRequest(request);
 			return true;
@@ -1325,13 +1345,31 @@ export class BtwController {
 	}
 
 	#publishTurn(request: BtwRequest): void {
-		if (!request.publish) return;
-		const { question, answer, status, error } = getBtwLatestTurn(request.record);
-		request.publish({
-			title: request.record.title ?? `Side question: ${question}`,
-			text: answer || error || "",
-			status,
-		});
+		if (!request.output) return;
+		const { answer, status, error } = getBtwLatestTurn(request.record);
+		let reply: CommandOutputReply | undefined;
+		if (status === "complete") {
+			const isCurrent = () =>
+				!this.#busy() &&
+				this.#isActiveRequest(request) &&
+				request.session === this.ctx.session &&
+				request.sessionManager === this.ctx.sessionManager &&
+				!this.ctx.focusedAgentId &&
+				!this.ctx.collabGuest &&
+				!this.ctx.isShuttingDown;
+			reply = {
+				isCurrent,
+				run: async text => {
+					if (!isCurrent()) throw new Error("This side answer is no longer available for replies.");
+					if (!(await this.startFollowUp(request.record.id, text))) {
+						commandOutput.getStore()?.verify();
+						throw new Error("The side follow-up did not start. Check the terminal for details.");
+					}
+				},
+			};
+		}
+		const { id, title, publish } = request.output;
+		publish({ id, title, text: answer || error || "", status }, reply);
 	}
 
 	#updateRequest(request: BtwRequest, patch: Partial<BtwHistoryTurn>): void {

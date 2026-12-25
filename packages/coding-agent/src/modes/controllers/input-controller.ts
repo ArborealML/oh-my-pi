@@ -132,6 +132,7 @@ const BARE_EXIT_WORDS: Record<string, true> = { exit: true, quit: true, q: true 
 const MAX_COMPANION_IMAGE_PIXELS = 24 * 1024 * 1024;
 
 interface CompanionSubmission {
+	dispatched?: () => void;
 	run?: RunningInput;
 	sessionId: string;
 	images?: ImageContent[];
@@ -675,6 +676,7 @@ export class InputController {
 		restoreDraft = true,
 		onPromptAdmitted?: () => void,
 		run?: RunningInput,
+		onPromptDispatched?: () => void,
 	): Promise<void> {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
@@ -685,6 +687,7 @@ export class InputController {
 						audios,
 						richText,
 						...(onPromptAdmitted && { onPromptAdmitted }),
+						...(onPromptDispatched && { onPromptDispatched }),
 						...(restoreDraft
 							? { streamingBehavior: "steer" as const }
 							: { notifyOnDrop: false, throwOnDrop: true }),
@@ -2210,6 +2213,8 @@ export class InputController {
 						() => {
 							admitted = true;
 						},
+						undefined,
+						companion?.dispatched,
 					);
 					admitted = true;
 					this.ctx.updatePendingMessagesDisplay();
@@ -2281,6 +2286,9 @@ export class InputController {
 					parkLoop,
 					inputAudios,
 					!remote,
+					undefined,
+					undefined,
+					companion?.dispatched,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
@@ -2293,7 +2301,18 @@ export class InputController {
 		return async (text, sessionId, images, files, run) => {
 			const transformed = this.ctx.composer.transformSubmission(text);
 			if (transformed === undefined) throw new Error("An extension cancelled the submission.");
-			await this.#trackSubmission(transformed, [transformed], submit, { sessionId, images, files, run });
+			// Uploads bypass the terminal's input waiter. Acknowledge the actual
+			// dispatch, not the end of inference. Keep tracking the full operation
+			// for compaction and cleanup; preflight errors still reach the sender.
+			const started = images?.length || files?.length ? Promise.withResolvers<void>() : undefined;
+			const dispatch = this.#trackSubmission(transformed, [transformed], submit, {
+				sessionId,
+				images,
+				files,
+				run,
+				dispatched: started?.resolve,
+			});
+			await (started ? Promise.race([dispatch, started.promise]) : dispatch);
 		};
 	}
 

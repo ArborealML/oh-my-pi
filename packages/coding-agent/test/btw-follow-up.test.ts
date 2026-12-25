@@ -6,6 +6,11 @@ import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { SPACE_HOLD_RELEASE_MS, type SpaceHoldHandler } from "@oh-my-pi/pi-coding-agent/config/keybindings/space-hold";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	commandOutput,
+	type CommandOutputReply,
+	type CommandOutputSink,
+} from "@oh-my-pi/pi-coding-agent/modes/command-output";
 import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { type BtwHistoryRecord, BtwHistoryStore, getBtwTurns } from "@oh-my-pi/pi-coding-agent/session/btw-history";
@@ -327,6 +332,54 @@ describe("BTW follow-up lifecycle", () => {
 		expect(await starts.at(-1)).toBe(true);
 		expect(JSON.stringify(h.last().args.history)).toContain("Other process answer");
 		await h.complete("Retried answer");
+	});
+
+	it("refuses a remote reply if the session changes while it waits for admission", async () => {
+		const h = await harness();
+		let sameSession = true;
+		let reply: CommandOutputReply | undefined;
+		const output: CommandOutputSink = {
+			verify: () => {
+				if (!sameSession) throw new Error("The session changed.");
+			},
+			publish: (_output, handler) => {
+				reply = handler;
+			},
+		};
+		await commandOutput.run(output, () => h.controller.start("Original side question"));
+		await h.complete("Original side answer");
+
+		const gate = barrier();
+		vi.spyOn(h.manager, "ensureOnDisk").mockImplementation(gate.pass);
+		const following = commandOutput.run(output, () => reply!.run("Wrong branch"));
+		try {
+			await gate.entered;
+			sameSession = false;
+		} finally {
+			gate.release();
+		}
+		await expect(following).rejects.toThrow("The session changed.");
+		expect(h.runEphemeralTurn).toHaveBeenCalledTimes(1);
+		expect((await records(h.manager))[0]?.followUps).toBeUndefined();
+	});
+
+	it("does not let an old remote answer target a topic the terminal already continued", async () => {
+		const h = await harness();
+		let reply: CommandOutputReply | undefined;
+		const output: CommandOutputSink = {
+			verify: () => {},
+			publish: (_output, handler) => {
+				reply = handler;
+			},
+		};
+		await commandOutput.run(output, () => h.controller.start("Original side question"));
+		await h.complete("Original side answer");
+		const topic = (await records(h.manager))[0]!;
+		expect(await h.controller.startFollowUp(topic.id, "From the terminal")).toBe(true);
+		await h.complete("Newer side answer on the same topic");
+
+		await expect(commandOutput.run(output, () => reply!.run("Old answer"))).rejects.toThrow("no longer available");
+		expect((await records(h.manager))[0]?.followUps?.map(turn => turn.question)).toEqual(["From the terminal"]);
 	});
 
 	it("copies the preceding answer when the last follow-up fails without text", async () => {

@@ -7,7 +7,7 @@ import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { TodoPhase, TodoStatus } from "../tools/details/todo";
 import { truncateHeadBytes } from "../tools/streaming-output";
 import type { OverlayProjection } from "../ui/shell/shell";
-import { commandOutput, type CommandOutput } from "./command-output";
+import { commandOutput, type CommandOutput, type CommandOutputReply } from "./command-output";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import type { CompanionControls, ControlAction, ControlState } from "./companion-controls";
 import type { CompanionFile } from "./companion-files";
@@ -94,7 +94,11 @@ type Action = { id: string; request: string } & (
 	| {
 			type: "control";
 			revision: string;
-			action: ControlAction | DialogAction | { op: "notify"; policy: CompanionAlertPolicy };
+			action:
+				| ControlAction
+				| DialogAction
+				| { op: "notify"; policy: CompanionAlertPolicy }
+				| { op: "reply"; target: string; text: string };
 	  }
 	| { type: "complete"; revision: string; text: string }
 );
@@ -182,7 +186,14 @@ export class CompanionBridge {
 	#submitting = false;
 	#controlling = false;
 	#controls?: ControlState;
-	#output?: { id: string; branch: string; value: CommandOutput; masked?: CommandOutput };
+	#output?: {
+		id: string;
+		branch: string;
+		value: Omit<CommandOutput, "replyTo">;
+		masked?: CommandOutput;
+		reply?: CommandOutputReply;
+		claimed?: boolean;
+	};
 	#policy?: CompanionAlertPolicy;
 	#starting = false;
 	#incarnation = crypto.randomUUID();
@@ -443,22 +454,25 @@ export class CompanionBridge {
 					});
 	}
 
-	#dispatchInput(view: SessionView, dispatch: () => Promise<void>): Promise<void> {
+	#dispatchInput(socket: WebSocket, view: SessionView, dispatch: () => Promise<void>): Promise<void> {
 		const branch = this.#branch(view);
 		const { id } = view;
 		const current = () => {
-			if (this.#closed) return false;
+			if (this.#closed) return undefined;
 			const session = this.host.view();
-			return !session.transitioning && session.id === id && this.#branch(session) === branch;
+			if (!session.transitioning && session.id === id && this.#branch(session) === branch) return session;
 		};
 		return commandOutput.run(
 			{
 				verify: () => {
-					if (!current()) throw new Error("The session changed. Review it before trying again.");
+					const session = current();
+					if (!session || socket !== this.#socket || socket.readyState !== WebSocket.OPEN)
+						throw new Error("The session changed. Review it before trying again.");
+					if (this.#dialogs.size || session.terminalOnly) throw new Error(TERMINAL_DIALOG_NOTICE);
 				},
-				publish: value => {
+				publish: (value, reply) => {
 					if (!current()) return;
-					this.#output = { id, branch, value };
+					this.#output = { id, branch, value, reply };
 					this.changed();
 				},
 			},
@@ -471,11 +485,18 @@ export class CompanionBridge {
 		const output = this.#output;
 		if (output && (output.id !== view.id || output.branch !== this.#branch(view))) this.#output = undefined;
 		else if (next && output) {
+			const replyTo =
+				!output.claimed && !view.terminalOnly && !this.#dialogs.size && output.reply?.isCurrent()
+					? output.value.id
+					: undefined;
 			output.masked ??= {
+				id: output.value.id,
 				title: this.#text(output.value.title, 1024),
 				text: this.#text(output.value.text, STREAM_BYTES),
 				status: this.#text(output.value.status, 64),
+				replyTo,
 			};
+			if (output.masked.replyTo !== replyTo) output.masked = { ...output.masked, replyTo };
 			next = { ...next, output: output.masked };
 		}
 		const policy = this.#alerts.enabled ? this.#alerts.policy(view.id) : undefined;
@@ -555,23 +576,39 @@ export class CompanionBridge {
 			if (!overlay.source.dispatch(event)) throw new Error("The dialog changed. Review it before trying again.");
 			return false;
 		}
-		const input = command.action.op === "steer" || command.action.op === "followUp";
-		if (input && (this.#dialogs.size || view.terminalOnly)) throw new Error(TERMINAL_DIALOG_NOTICE);
+		const action = command.action;
+		const input = action.op === "steer" || action.op === "followUp";
+		if ((input || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
+			throw new Error(TERMINAL_DIALOG_NOTICE);
 		if (this.#controlling) throw new Error("Another control action is pending.");
 		// An agent message can await the entire turn. Stop must remain available.
-		const exclusive = command.action.op !== "message" && command.action.op !== "inspect";
+		const exclusive = action.op !== "message" && action.op !== "inspect";
 		this.#controlling = exclusive;
 		this.#generation++;
 		this.changed();
 		try {
-			if (command.action.op === "notify") this.#alerts.configure(view.id, command.action.policy);
-			else {
-				const action = command.action;
-				if (input) {
-					this.#notice = undefined;
-					await this.#dispatchInput(view, () => controls.execute(action, verify));
-				} else await controls.execute(action, verify);
-			}
+			if (action.op === "notify") this.#alerts.configure(view.id, action.policy);
+			else if (action.op === "reply") {
+				const output = this.#output;
+				const reply = output?.reply;
+				if (!output || output.claimed || output.value.id !== action.target || !reply?.isCurrent())
+					throw new Error("This side answer is no longer available for replies.");
+				const text = action.text.trim();
+				if (!text) throw new Error("Enter a follow-up question first.");
+				verify();
+				output.claimed = true;
+				this.#notice = undefined;
+				try {
+					await this.#dispatchInput(socket, view, () => reply.run(text));
+				} catch (error) {
+					// A refused start may be retried if its answer is still current.
+					output.claimed = false;
+					throw error;
+				}
+			} else if (input) {
+				this.#notice = undefined;
+				await this.#dispatchInput(socket, view, () => controls.execute(action, verify));
+			} else await controls.execute(action, verify);
 		} finally {
 			if (exclusive) this.#controlling = false;
 		}
@@ -678,7 +715,7 @@ export class CompanionBridge {
 				this.#notice = undefined;
 				this.changed();
 				try {
-					await this.#dispatchInput(view, () => this.host.submit(action.text, action.id, images, files));
+					await this.#dispatchInput(socket, view, () => this.host.submit(action.text, action.id, images, files));
 				} finally {
 					this.#submitting = false;
 					this.#flush();
@@ -1104,6 +1141,10 @@ function parseAction(data: unknown): Action | undefined {
 				break;
 			case "message":
 				if (typeof target === "string" && typeof body === "string")
+					return { type, id, request, revision, action: { op, target, text: body } };
+				break;
+			case "reply":
+				if (typeof target === "string" && target.length > 0 && target.length <= 128 && typeof body === "string")
 					return { type, id, request, revision, action: { op, target, text: body } };
 				break;
 			case "steer":

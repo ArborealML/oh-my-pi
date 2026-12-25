@@ -12076,7 +12076,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "onPromptDispatched"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -12401,6 +12401,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// the dispatch so they admit into the run they targeted.
 					this.#wakeDispatchLiveWaiters();
 					options?.followUpBatch?.release();
+					options?.onPromptDispatched?.();
 				});
 				await run;
 			} finally {
@@ -17246,6 +17247,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let providerReplyText = "";
 		let emittedReplyText = "";
 		let assistantMessage: AssistantMessage | undefined;
+		const deliverReplyDelta = () => {
+			if (!args.onTextDelta) return;
+			const readyText = this.#obfuscator?.hasSecrets()
+				? stripPendingSecretPlaceholderSuffix(providerReplyText)
+				: providerReplyText;
+			if (readyText.length <= emittedReplyText.length) return;
+			const delta = readyText.slice(emittedReplyText.length);
+			emittedReplyText = readyText;
+			return args.onTextDelta(delta);
+		};
 		// Reported where the provider settles the request, before any later step can throw it away.
 		const reportUsage = (message: AssistantMessage) => {
 			try {
@@ -17265,22 +17276,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (let round = 0; ; round++) {
 				// Rounds read as one reply: what the model wrote before its calls, then after them.
 				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
+				const roundStart = providerReplyText.length;
 				let roundMessage: AssistantMessage | undefined;
 				const source = await this.#sideStreamFn(model, context, options);
 				const stream = obfuscateProviderStream(this.#obfuscator, source);
 				for await (const event of stream) {
 					if (event.type === "text_delta") {
 						providerReplyText += event.delta;
-						if (args.onTextDelta) {
-							const readyText = this.#obfuscator?.hasSecrets()
-								? stripPendingSecretPlaceholderSuffix(providerReplyText)
-								: providerReplyText;
-							if (readyText.length > emittedReplyText.length) {
-								const delta = readyText.slice(emittedReplyText.length);
-								emittedReplyText = readyText;
-								await args.onTextDelta(delta);
-							}
-						}
+						if (args.onTextDelta) await deliverReplyDelta();
 						continue;
 					}
 					if (event.type === "done") {
@@ -17294,6 +17297,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
 						roundMessage = { ...event.message, content: rawContent };
 						reportUsage(roundMessage);
+						// Providers may finish a round with text that never arrived as a delta.
+						let roundText = "";
+						for (const part of rawContent) {
+							if (part.type === "text") roundText += part.text;
+						}
+						const streamedLength = providerReplyText.length - roundStart;
+						if (roundText.length > streamedLength && roundText.startsWith(providerReplyText.slice(roundStart))) {
+							providerReplyText += roundText.slice(streamedLength);
+							if (args.onTextDelta) await deliverReplyDelta();
+						}
 						break;
 					}
 					if (event.type === "error") {

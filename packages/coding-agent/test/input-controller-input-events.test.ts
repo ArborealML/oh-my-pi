@@ -131,6 +131,7 @@ async function createHarness(factory: ExtensionFactory) {
 		blobs,
 		generatedMessages,
 		companionSubmit,
+		controller,
 		press,
 		pressSubmit,
 		draftWithImage,
@@ -228,6 +229,7 @@ describe("interactive native input ingress", () => {
 		h.draftWithImage();
 
 		await h.companionSubmit("", h.ctx.sessionManager.getSessionId(), [uploadedImage]);
+		await h.controller.waitForSubmissionDispatches();
 
 		const user = model.calls[0]?.context.messages.find(message => message.role === "user");
 		const images = Array.isArray(user?.content) ? user.content.filter(part => part.type === "image") : [];
@@ -274,6 +276,7 @@ describe("interactive native input ingress", () => {
 			{ name: "../data`$(printf bad)`.bin", data: bytes.toString("base64") },
 		];
 		await h.companionSubmit(text, manager.getSessionId(), images, files);
+		await h.controller.waitForSubmissionDispatches();
 
 		const user = model.calls[0]?.context.messages.find(message => message.role === "user");
 		const content =
