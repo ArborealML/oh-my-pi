@@ -9,12 +9,14 @@ import { truncateHeadBytes } from "../tools/streaming-output";
 import type { OverlayProjection } from "../ui/shell/shell";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import type { CompanionControls, ControlAction, ControlState } from "./companion-controls";
+import type { CompanionFile } from "./companion-files";
 import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
 
 const FRAME_BYTES = 16 * 1024 * 1024;
 const SNAPSHOT_TEXT_BYTES = 512 * 1024;
-const IMAGE_BYTES = 6 * 1024 * 1024;
-const SUBMIT_IMAGES = 4;
+const ATTACHMENT_BYTES = 6 * 1024 * 1024;
+const SUBMIT_ATTACHMENTS = 4;
+const SUBMIT_FILE_NAME_BYTES = 1024;
 const MESSAGE_BYTES = 8 * 1024;
 const STREAM_BYTES = 32 * 1024;
 const TODO_BYTES = 64 * 1024;
@@ -80,13 +82,13 @@ interface CompanionHost {
 	view(): SessionView;
 	todos?(): readonly TodoPhase[];
 	commands(): Iterable<string>;
-	submit(text: string, sessionId: string, images?: ImageContent[]): Promise<void>;
+	submit(text: string, sessionId: string, images?: ImageContent[], files?: readonly CompanionFile[]): Promise<void>;
 	mask(text: string): string;
 }
 
 type Action = { id: string; request: string } & (
 	| { type: "history"; branch: string; before: Cursor }
-	| { type: "submit"; text: string; revision: string; images?: unknown }
+	| { type: "submit"; text: string; revision: string; images?: unknown; files?: unknown }
 	| { type: "answer"; decision: string; choice: number | null; text?: string }
 	| {
 			type: "control";
@@ -448,6 +450,7 @@ export class CompanionBridge {
 			if (
 				next?.running !== this.#controls?.running ||
 				next?.images !== this.#controls?.images ||
+				next?.files !== this.#controls?.files ||
 				next?.recall !== this.#controls?.recall ||
 				next?.steering !== this.#controls?.steering ||
 				!Bun.deepEquals(next?.queue, this.#controls?.queue) ||
@@ -535,8 +538,14 @@ export class CompanionBridge {
 	async #receive(socket: WebSocket, action: Action): Promise<void> {
 		let error: string | undefined;
 		const view = this.host.view();
-		if (action.type === "submit" && action.id === view.id && !view.transitioning && action.images !== undefined)
+		if (
+			action.type === "submit" &&
+			action.id === view.id &&
+			!view.transitioning &&
+			(action.images !== undefined || action.files !== undefined)
+		) {
 			this.#observeControls(view);
+		}
 		if (action.id !== view.id) error = "The terminal switched to another session.";
 		else if (view.transitioning) error = "The terminal is switching sessions.";
 		else if (action.type === "history") {
@@ -606,12 +615,19 @@ export class CompanionBridge {
 			this.changed();
 		} else {
 			try {
-				const images = parseSubmitImages(action.images);
+				const { images, files } = parseSubmitAttachments(action.images, action.files, this.options.token);
 				if (images && !this.#controls?.images)
 					throw new Error("The current session cannot accept image attachments.");
-				if (!action.text.trim() && !images) {
+				if (files && !this.#controls?.files) throw new Error("The current session cannot accept file attachments.");
+				const text = action.text.trim();
+				if (files && text.startsWith("/")) throw new Error("Send files with a prompt, not a command.");
+				if (!text && !images && !files) {
 					throw new Error(
-						this.#controls?.images ? "Enter a prompt or attach an image." : "Enter a prompt or a slash command.",
+						this.#controls?.files
+							? "Enter a prompt or add an attachment."
+							: this.#controls?.images
+								? "Enter a prompt or attach an image."
+								: "Enter a prompt or a slash command.",
 					);
 				}
 				this.#submitting = true;
@@ -619,7 +635,7 @@ export class CompanionBridge {
 				this.#notice = undefined;
 				this.changed();
 				try {
-					await this.host.submit(action.text, action.id, images);
+					await this.host.submit(action.text, action.id, images, files);
 				} finally {
 					this.#submitting = false;
 					this.#flush();
@@ -791,7 +807,7 @@ export class CompanionBridge {
 		const positions: Cursor[] = [];
 		const first = Math.max(0, end - MAX_MESSAGES);
 		let remaining = SNAPSHOT_TEXT_BYTES - TRANSCRIPT_OMITTED.length;
-		let imageBytes = IMAGE_BYTES;
+		let imageBytes = ATTACHMENT_BYTES;
 		let before: Cursor = [first, 0];
 		outer: for (let i = end - 1; i >= first; i--) {
 			let offset = 0;
@@ -959,23 +975,49 @@ function boundedImage(value: unknown, remaining: number): ImageContent | undefin
 	return { type: "image", mimeType, data: padding ? data + "=".repeat(padding) : data };
 }
 
-function parseSubmitImages(value: unknown): ImageContent[] | undefined {
-	if (value === undefined) return undefined;
-	if (!Array.isArray(value) || value.length > SUBMIT_IMAGES)
-		throw new Error("Attach up to four PNG, JPEG, WebP, or GIF images.");
-	if (value.length === 0) return undefined;
+function parseSubmitAttachments(
+	imageField: unknown,
+	fileField: unknown,
+	token: string,
+): { images?: ImageContent[]; files?: CompanionFile[] } {
+	const imageItems = imageField === undefined ? [] : imageField;
+	const fileItems = fileField === undefined ? [] : fileField;
+	if (!Array.isArray(imageItems)) throw new Error("Send image attachments as a list.");
+	if (!Array.isArray(fileItems)) throw new Error("Send file attachments as a list.");
+	if (imageItems.length + fileItems.length > SUBMIT_ATTACHMENTS) throw new Error("Attach up to four files or images.");
+
 	const images: ImageContent[] = [];
-	let remaining = IMAGE_BYTES;
-	for (const item of value) {
+	const files: CompanionFile[] = [];
+	let remaining = ATTACHMENT_BYTES;
+	for (const item of imageItems) {
 		const data = isRecord(item) ? item.data : undefined;
 		if (typeof data === "string" && Math.ceil(data.length / 4) * 4 > remaining)
-			throw new Error("Attachments exceed the 6 MiB encoded image limit.");
+			throw new Error("Attachments exceed the 6 MiB encoded upload limit.");
 		const image = boundedImage(item, remaining);
 		if (!image) throw new Error("Each attachment must contain valid PNG, JPEG, WebP, or GIF image data.");
 		images.push(image);
 		remaining -= image.data.length;
 	}
-	return images;
+	for (const item of fileItems) {
+		if (!isRecord(item)) throw new Error("Each file attachment needs a name and data.");
+		const { name, data } = item;
+		if (
+			typeof name !== "string" ||
+			name.length > SUBMIT_FILE_NAME_BYTES ||
+			Buffer.byteLength(name) > SUBMIT_FILE_NAME_BYTES ||
+			!name.trim() ||
+			typeof data !== "string" ||
+			Object.keys(item).length !== 2
+		)
+			throw new Error("Each file attachment needs a valid name and data.");
+		if (data.length > remaining) throw new Error("Attachments exceed the 6 MiB encoded upload limit.");
+		// Unlike images, files can be empty and must use standard padding.
+		if (data.length > 0 && (data.length % 4 !== 0 || base64ImageDataFailureReason(data)))
+			throw new Error("File attachments must use valid Base64 data.");
+		files.push({ name: name.includes(token) ? "file" : name, data });
+		remaining -= data.length;
+	}
+	return { images: images.length ? images : undefined, files: files.length ? files : undefined };
 }
 
 function parseAction(data: unknown): Action | undefined {
@@ -1038,7 +1080,7 @@ function parseAction(data: unknown): Action | undefined {
 		}
 	}
 	if (typeof text === "string" && typeof revision === "string") {
-		if (type === "submit") return { type, id, request, text, revision, images: value.images };
+		if (type === "submit") return { type, id, request, text, revision, images: value.images, files: value.files };
 		if (type === "complete") return { type, id, request, text, revision };
 	}
 	if (

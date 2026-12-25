@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -8,6 +9,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionFactory, InputEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { InternalUrlRouter, sessionLocalProtocolOptions } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgContinueShortcuts, cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -17,6 +19,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInputContext, draftParts, type Gate, gate } from "./helpers/tcodingagen16";
@@ -79,7 +82,7 @@ async function createHarness(factory: ExtensionFactory) {
 		},
 	});
 	const { ctx, editor, session } = t;
-	Object.assign(ctx, { clearEditor: () => editor.clearDraft() });
+	Object.assign(ctx, { clearEditor: () => editor.clearDraft(), editorAreaDialogOpen: () => false });
 	const helpers = new UiHelpers(ctx);
 	ctx.queueCompactionMessage = (text, mode, images, options) =>
 		helpers.queueCompactionMessage(text, mode, images, options);
@@ -197,6 +200,106 @@ describe("interactive native input ingress", () => {
 		expect(images).toEqual([uploadedImage]);
 		expect(h.editor.expandedText()).toBe('original <IMG id="1" path="local://original.png"/>');
 		expect(h.draft()).toEqual(ORIGINAL);
+	});
+
+	it.each([
+		{ variant: "file-only on a text-only model", text: "", withImage: false },
+		{ variant: "text, images, and files together", text: "Compare these files.", withImage: true },
+	])("delivers $variant with readable session file references", async ({ text, withImage }) => {
+		const images = withImage ? [uploadedImage] : undefined;
+		using dir = TempDir.createSync("omp-companion-files-");
+		const authStorage = await AuthStorage.create(":memory:");
+		using _auth = { [Symbol.dispose]: () => authStorage.close() };
+		const h = await createHarness(pi => pi.on("input", () => undefined));
+		const manager = h.ctx.sessionManager;
+		vi.spyOn(manager, "getArtifactsDir").mockReturnValue(dir.path());
+		const model = createMockModel({ responses: [{ content: ["Received"] }] });
+		if (images) model.input.push("image");
+		authStorage.keys.setRuntime(model.provider, "test-key");
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				getApiKey: () => "test-key",
+				streamFn: model.stream,
+				convertToLlm,
+			}),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false, "images.noAutoResize": true }),
+			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+		});
+		await using _session = { [Symbol.asyncDispose]: () => session.dispose() };
+		h.ctx.session = session;
+		h.ctx.onInputCallback = vi.fn();
+		h.draftWithImage();
+
+		const notes = "A line from the attached notes.\n";
+		const bytes = Buffer.from([0x00, 0xff, 0x0a]);
+		const files = [
+			{ name: "C:\\outside\\..\\Résumé été.txt", data: Buffer.from(notes).toString("base64") },
+			{ name: "../Résumé été.txt", data: "" },
+			{ name: "../data`$(printf bad)`.bin", data: bytes.toString("base64") },
+		];
+		await h.companionSubmit(text, manager.getSessionId(), images, files);
+
+		const user = model.calls[0]?.context.messages.find(message => message.role === "user");
+		const content =
+			typeof user?.content === "string" ? [{ type: "text" as const, text: user.content }] : user?.content;
+		const sent = content?.find(part => part.type === "text")?.text ?? "";
+		if (text) expect(sent).toContain(text);
+		expect(content?.filter(part => part.type === "image")).toEqual(images ?? []);
+		expect(sent).not.toContain(files[0].data);
+		expect(sent).not.toMatch(/outside|\$\(|`/);
+		const [first, second, third] = sent.match(/local:\/\/\S+/gu) ?? [];
+		expect(first).toEndWith("1-Résumé_été.txt");
+		expect(second).toEndWith("2-Résumé_été.txt");
+		expect(third).toEndWith("3-data_printf_bad_.bin");
+
+		const localProtocolOptions = sessionLocalProtocolOptions(manager);
+		const read = new ReadTool({
+			cwd: dir.path(),
+			hasUI: false,
+			settings: session.settings,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getArtifactsDir: () => dir.path(),
+			localProtocolOptions,
+		});
+		const result = await read.execute("companion-read", { path: first! });
+		expect(result.content.some(part => part.type === "text" && part.text.includes(notes.trim()))).toBe(true);
+		const router = InternalUrlRouter.instance();
+		const emptyPath = router.locateSync(second!, { localProtocolOptions });
+		const binaryPath = router.locateSync(third!, { localProtocolOptions });
+		expect(await Bun.file(emptyPath!).stat()).toMatchObject({ size: 0 });
+		expect(Buffer.from(await Bun.file(binaryPath!).arrayBuffer())).toEqual(bytes);
+		expect(h.draft()).toEqual(ORIGINAL);
+		expect(h.editor.expandedText()).toBe('original <IMG id="1" path="local://original.png"/>');
+	});
+
+	it("rejects commands and extension-consumed file uploads without saving any bytes", async () => {
+		using dir = TempDir.createSync("omp-companion-refused-files-");
+		const h = await createHarness(pi => pi.on("input", () => ({ handled: true })));
+		h.session.isStreaming = false;
+		const manager = h.ctx.sessionManager;
+		vi.spyOn(manager, "getArtifactsDir").mockReturnValue(dir.path());
+		const id = manager.getSessionId();
+		const files = [{ name: "notes.txt", data: "aGVsbG8=" }];
+		await expect(h.companionSubmit("/clear", id, undefined, files)).rejects.toThrow(/not a command/);
+		await expect(h.companionSubmit("!echo bad", id, undefined, files)).rejects.toThrow(/not a command/);
+		await expect(h.companionSubmit("Inspect", id, undefined, files)).rejects.toThrow(/extension cancelled/);
+		expect(await fs.readdir(dir.path())).toEqual([]);
+		expect(h.prompt).not.toHaveBeenCalled();
+	});
+
+	it("removes staged files if the session rejects their prompt before admission", async () => {
+		using dir = TempDir.createSync("omp-companion-rejected-files-");
+		const h = await createHarness(() => {});
+		h.session.isStreaming = false;
+		const manager = h.ctx.sessionManager;
+		vi.spyOn(manager, "getArtifactsDir").mockReturnValue(dir.path());
+		h.prompt.mockRejectedValueOnce(new Error("Prompt rejected."));
+		const pending = h.companionSubmit("Read", manager.getSessionId(), undefined, [{ name: "empty.txt", data: "" }]);
+		await expect(pending).rejects.toThrow("Prompt rejected.");
+		expect(await fs.readdir(dir.join("local"))).toEqual([]);
 	});
 
 	it("returns image decoding and dispatch failures to Companion without replacing the terminal draft", async () => {

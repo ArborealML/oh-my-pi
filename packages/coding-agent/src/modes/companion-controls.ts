@@ -24,6 +24,7 @@ import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 export interface ControlState {
 	running: boolean;
 	images?: true;
+	files?: true;
 	queue: string[];
 	steering?: number;
 	recall?: number;
@@ -56,6 +57,7 @@ interface ControlOptions {
 	terminalOnly?: () => boolean;
 	bridgeToken?: string;
 	imageInput?: boolean;
+	fileInput?: boolean;
 }
 
 interface ScopeKey {
@@ -183,6 +185,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					options.imageInput && !current.guest && current.session.model?.input.includes("image")
 						? true
 						: undefined,
+				files:
+					options.fileInput && !current.guest && current.session.model?.input.includes("text") ? true : undefined,
 				...(current.guest ? { queue: [] } : queueDisplay(current, mode)),
 				agents,
 				inspection: current.inspection,

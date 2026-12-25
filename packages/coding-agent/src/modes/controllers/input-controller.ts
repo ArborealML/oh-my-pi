@@ -89,6 +89,7 @@ import { AudioError, prepareAudioContent } from "../../utils/audio";
 import { audioMimeForPath, isAudioPath } from "../../utils/audio-preview";
 import { persistSessionMediaFile } from "../../utils/media-file";
 import { isVideoPath } from "../../utils/video-preview";
+import { type CompanionFile, persistCompanionFiles } from "../companion-files";
 import { openLocalFileInEditor } from "../local-file-editor";
 import { createModelBrowserSource } from "../model-browser-source";
 import {
@@ -132,6 +133,7 @@ const MAX_COMPANION_IMAGE_PIXELS = 24 * 1024 * 1024;
 interface CompanionSubmission {
 	sessionId: string;
 	images?: ImageContent[];
+	files?: readonly CompanionFile[];
 }
 
 const APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT = `${path.join(
@@ -669,6 +671,7 @@ export class InputController {
 		onError?: () => void,
 		audios?: AudioContent[],
 		restoreDraft = true,
+		onPromptAdmitted?: () => void,
 	): Promise<void> {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
@@ -678,6 +681,7 @@ export class InputController {
 						images,
 						audios,
 						richText,
+						...(onPromptAdmitted && { onPromptAdmitted }),
 						...(restoreDraft
 							? { streamingBehavior: "steer" as const }
 							: { notifyOnDrop: false, throwOnDrop: true }),
@@ -1627,6 +1631,7 @@ export class InputController {
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
 		richText?: readonly RichTextPart[],
+		hasFiles = false,
 	): Promise<
 		| {
 				text: string;
@@ -1648,24 +1653,47 @@ export class InputController {
 			images = result.images;
 			imageLinks = await materializeImageChipLinks(images, this.ctx.sessionManager);
 		}
-		if (!text && !images?.length && !richText?.length) return undefined;
+		if (!text && !images?.length && !richText?.length && !hasFiles) return undefined;
 		return { text, images, imageLinks, richText };
 	}
 
-	setupEditorSubmitHandler(): (text: string, sessionId: string, images?: ImageContent[]) => Promise<void> {
+	setupEditorSubmitHandler(): (
+		text: string,
+		sessionId: string,
+		images?: ImageContent[],
+		files?: readonly CompanionFile[],
+	) => Promise<void> {
 		const submit = async (raw: string, document: readonly RichTextPart[], companion?: CompanionSubmission) => {
 			const remote = companion !== undefined;
 			const uploadedImages = companion?.images;
+			const uploadedFiles = companion?.files;
+			const hasFiles = Boolean(uploadedFiles?.length);
 			const navigation = remote ? this.ctx.sessionManager.branchNavigationRevision : undefined;
+			const transcriptEpoch = hasFiles ? this.ctx.session.transcriptEpoch : undefined;
 			const verifyDestination = () => {
 				if (!remote) return;
 				if (
 					this.ctx.sessionManager.getSessionId() !== companion.sessionId ||
 					this.ctx.sessionManager.branchNavigationRevision !== navigation ||
-					this.ctx.session.isSessionTransitioning
+					this.ctx.session.isSessionTransitioning ||
+					(hasFiles && this.ctx.session.transcriptEpoch !== transcriptEpoch)
 				)
 					throw new Error("The terminal switched sessions or branches. Review it before sending again.");
-				if (this.ctx.session.isRunActive || this.ctx.session.isStreaming) throw new Error("The session is busy.");
+				if (
+					this.ctx.session.isRunActive ||
+					this.ctx.session.isStreaming ||
+					(hasFiles &&
+						(this.ctx.isShuttingDown ||
+							this.ctx.session.isCompacting ||
+							this.ctx.session.isBashRunning ||
+							this.ctx.session.isEvalRunning))
+				)
+					throw new Error("The session is busy.");
+				if (hasFiles) {
+					if (this.ctx.collabGuest) throw new Error("Send files from the Collab host.");
+					if (this.ctx.editorAreaDialogOpen() || this.ctx.shell.overlays.open() || this.ctx.approvalOwnsComposer)
+						throw new Error("Finish the open dialog in the terminal.");
+				}
 			};
 			const submittedText = raw;
 			const submittedImages = remote ? undefined : [...this.ctx.composer.pendingImages];
@@ -1684,7 +1712,7 @@ export class InputController {
 				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
 			const hasPendingImages = Boolean(inputImages?.length || inputAudios?.length);
 			// The user is at the keyboard: peers this instance is talking to get a fresh wake budget.
-			if (text || hasPendingImages || richText?.length) agentMesh()?.noteUserInput();
+			if (text || hasPendingImages || richText?.length || hasFiles) agentMesh()?.noteUserInput();
 			if (
 				(!isSettingsInitialized() || cfgEmojiAutocomplete.get(settings)) &&
 				text &&
@@ -1697,19 +1725,23 @@ export class InputController {
 			const btwQuestion = parseBtwShortcutInput(text);
 			if (btwQuestion) text = `/btw ${btwQuestion}`;
 
-			const verifyImagePrompt = () => {
-				if (!uploadedImages?.length) return;
+			const verifyAttachmentPrompt = () => {
+				if (!uploadedImages?.length && !hasFiles) return;
 				if (
 					text.startsWith("/") ||
 					isCommandDraft(text, richText) ||
 					parseQueueShorthand(text) !== undefined ||
 					isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())
 				)
-					throw new Error("Send images with a prompt, not a command.");
-				if (!this.ctx.session.model?.input.includes("image"))
+					throw new Error(
+						hasFiles ? "Send files with a prompt, not a command." : "Send images with a prompt, not a command.",
+					);
+				if (uploadedImages?.length && !this.ctx.session.model?.input.includes("image"))
 					throw new Error("The current model does not accept images.");
+				if (hasFiles && !this.ctx.session.model?.input.includes("text"))
+					throw new Error("The current session cannot accept file attachments.");
 			};
-			verifyImagePrompt();
+			verifyAttachmentPrompt();
 
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
@@ -1780,7 +1812,7 @@ export class InputController {
 			// Empty submit while streaming with queued (or live-steered) messages:
 			// abort the active turn and let the post-unwind drain deliver the
 			// agent-core queue.
-			if (!text && !hasPendingImages && !richText?.length && this.ctx.session.isStreaming) {
+			if (!text && !hasPendingImages && !richText?.length && !hasFiles && this.ctx.session.isStreaming) {
 				if (this.ctx.session.hasInterruptibleInput) {
 					const aborting = this.ctx.session.abort({
 						reason: USER_INTERRUPT_LABEL,
@@ -1793,7 +1825,7 @@ export class InputController {
 				return;
 			}
 
-			if (!text && !hasPendingImages && !richText?.length) return;
+			if (!text && !hasPendingImages && !richText?.length && !hasFiles) return;
 
 			// Continue shortcuts resume the agent without a visible user message,
 			// interrupting a running turn (see AgentSession.resume).
@@ -1834,8 +1866,9 @@ export class InputController {
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
 				verifyDestination();
 				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
-					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks, richText);
+					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks, richText, hasFiles);
 					if (!input) {
+						if (hasFiles) throw new Error("An extension cancelled the file prompt.");
 						// The handler consumed the submission. The editor text was reset
 						// before this callback ran, so anything in it now is a newer draft;
 						// only the submitted attachments are dropped, and only while they
@@ -1849,12 +1882,12 @@ export class InputController {
 				hooksDone.resolve();
 			}
 			verifyDestination();
-			verifyImagePrompt();
+			verifyAttachmentPrompt();
 			const submittedMode = parseSlashCommand(text)?.name;
 			const source = remote ? ("companion" as const) : undefined;
 			const draftDetached = !remote && submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
 
-			if (!text && !hasInputImages && !richText?.length) return;
+			if (!text && !hasInputImages && !richText?.length && !hasFiles) return;
 
 			const queueBody = parseQueueShorthand(text);
 			if (queueBody !== undefined) {
@@ -2128,6 +2161,53 @@ export class InputController {
 				this.ctx.updatePendingMessagesDisplay();
 				return;
 			}
+			if (uploadedFiles?.length) {
+				const files = await persistCompanionFiles(
+					uploadedFiles,
+					this.ctx.sessionManager,
+					name => this.ctx.session.obfuscator?.obfuscate(name) ?? name,
+				);
+				let admitted = false;
+				try {
+					verifyDestination();
+					verifyAttachmentPrompt();
+					const document = [
+						...(richText ?? [text]),
+						text ? "\n\nAttached files:" : "Attached files:",
+						...files.references,
+					];
+					const prompt = richTextToLlmText(document);
+					if (this.#capturesLoopPrompt()) this.ctx.setLoopPrompt(prompt);
+					this.ctx.flushPendingExecRuns();
+					const parkLoop = () => {
+						if (this.ctx.loopPrompt === prompt) this.ctx.pauseLoop();
+					};
+					await this.#promptSteer(
+						prompt,
+						document,
+						inputImages,
+						inputImageLinks,
+						forwarded => {
+							if (forwarded) return;
+							parkLoop();
+							throw new Error("The session did not accept the file prompt.");
+						},
+						parkLoop,
+						undefined,
+						false,
+						() => {
+							admitted = true;
+						},
+					);
+					admitted = true;
+					this.ctx.updatePendingMessagesDisplay();
+				} finally {
+					// Once admitted, a failed turn can still leave a transcript that refers to these files.
+					if (!admitted) await files.discard();
+				}
+				return;
+			}
+
 			// Normal message submission
 			// While loop mode is on without a captured prompt (fresh or paused), an idle
 			// user-typed prompt becomes the loop prompt that auto-resubmits after each yield. This arms synchronously,
@@ -2198,10 +2278,10 @@ export class InputController {
 		// expansion, `/queue`, mode commands), the same as for the follow-up key. The returned promise
 		// settles when this submission's dispatch ends.
 		this.ctx.composer.onSubmit = (text, richText) => this.#trackSubmission(text, richText, submit);
-		return async (text, sessionId, images) => {
+		return async (text, sessionId, images, files) => {
 			const transformed = this.ctx.composer.transformSubmission(text);
 			if (transformed === undefined) throw new Error("An extension cancelled the submission.");
-			await this.#trackSubmission(transformed, [transformed], submit, { sessionId, images });
+			await this.#trackSubmission(transformed, [transformed], submit, { sessionId, images, files });
 		};
 	}
 

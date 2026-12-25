@@ -10,6 +10,7 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
 import type { CompanionControls } from "../src/modes/companion-controls";
+import type { CompanionFile } from "../src/modes/companion-files";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
 import type { TodoPhase } from "../src/tools/details/todo";
 import { Shell, type OverlayProjection } from "../src/ui/shell/shell";
@@ -34,7 +35,7 @@ interface StateFrame {
 			tool?: { id: string; name: string; failed?: boolean; target?: string; intent?: string };
 		}[];
 		todos?: TodoPhase[];
-		controls?: { queue: string[]; steering?: number; images?: true };
+		controls?: { queue: string[]; steering?: number; images?: true; files?: true };
 	};
 }
 
@@ -51,7 +52,7 @@ const pixel: ImageContent = {
 };
 
 function link(
-	submit: (text: string, id: string, images?: ImageContent[]) => Promise<void>,
+	submit: (text: string, id: string, images?: ImageContent[], files?: readonly CompanionFile[]) => Promise<void>,
 	options: {
 		todos?: () => TodoPhase[];
 		controls?: CompanionControls;
@@ -394,6 +395,72 @@ it("does not accept image input without an advertised image capability", async (
 			images: [pixel],
 		});
 		expect((await connection.next("result")).error).toMatch(/cannot accept image/i);
+	} finally {
+		connection.close();
+	}
+});
+
+it("rejects invalid file batches without sending any part of them and accepts a mixed retry", async () => {
+	const calls: { text: string; images?: ImageContent[]; files?: readonly CompanionFile[] }[] = [];
+	const connection = link(
+		async (text, _id, images, files) => {
+			calls.push({ text, images, files });
+		},
+		{
+			controls: {
+				snapshot: () => ({ running: false, queue: [], agents: [], images: true, files: true }),
+				execute: async () => {},
+				dispose: () => {},
+			},
+		},
+	);
+	try {
+		const { state } = await connection.next("state");
+		const file = { name: "fixture.bin", data: "AP8=" };
+		const empty = { name: "empty.txt", data: "" };
+		const send = (request: string, files: unknown, images?: ImageContent[], text = "", revision = state.revision) => {
+			connection.send({ type: "submit", id: "first", request, revision, text, images, files });
+			return connection.next("result", frame => frame.request === request);
+		};
+		expect((await send("not-list", null)).error).toMatch(/list/i);
+		expect((await send("untrusted-mime", [file, { ...empty, mimeType: "text/plain" }])).error).toMatch(
+			/name and data/i,
+		);
+		expect((await send("no-name", [{ ...file, name: "" }])).error).toMatch(/name and data/i);
+		expect((await send("bad-padding-bits", [file, { ...empty, data: "AR==" }])).error).toMatch(/base64/i);
+		expect((await send("missing-padding", [{ ...file, data: "AP8" }])).error).toMatch(/base64/i);
+		expect((await send("too-many", [file, empty, file, empty], [pixel])).error).toMatch(/up to four/i);
+		const full = { ...file, data: "A".repeat(6 * 1024 * 1024) };
+		expect((await send("too-large-together", [full], [pixel])).error).toMatch(/6 MiB/i);
+		expect((await send("slash", [file], undefined, "  /clear")).error).toMatch(/not a command/i);
+		expect(calls).toEqual([]);
+
+		expect((await send("mixed", [file, empty], [pixel], "Compare the attachments.")).error).toBeUndefined();
+		expect(calls).toEqual([{ text: "Compare the attachments.", images: [pixel], files: [file, empty] }]);
+
+		connection.reconnect();
+		const reconnected = (await connection.next("state")).state;
+		expect((await send("stale-retry", [empty])).error).toMatch(/session changed/i);
+		expect((await send("file-only", [empty], undefined, "", reconnected.revision)).error).toBeUndefined();
+		expect(calls.slice(1)).toEqual([{ text: "", images: undefined, files: [empty] }]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("does not discard a file while still accepting the text when file support is absent", async () => {
+	const submit = Promise.withResolvers<string>();
+	const connection = link(async text => {
+		submit.resolve(text);
+	});
+	try {
+		const { state } = await connection.next("state");
+		const action = { type: "submit", id: "first", revision: state.revision, text: "Inspect" };
+		connection.send({ ...action, request: "file", files: [{ name: "empty.txt", data: "" }] });
+		expect((await connection.next("result")).error).toMatch(/cannot accept file/i);
+		connection.send({ ...action, request: "text" });
+		expect((await connection.next("result")).error).toBeUndefined();
+		expect(await submit.promise).toBe("Inspect");
 	} finally {
 		connection.close();
 	}

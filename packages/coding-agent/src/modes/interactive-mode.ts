@@ -273,6 +273,7 @@ import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
 import { CompanionBridge, companionOptions } from "./companion-bridge";
 import { createCompanionControls } from "./companion-controls";
+import type { CompanionFile } from "./companion-files";
 import { DIALOG_MAX_COLUMNS, DIALOG_MAX_ROWS } from "./companion-overlay";
 import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
@@ -1451,7 +1452,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	#streamPublisher: StreamPublisher | undefined;
 	#companion: CompanionBridge | undefined;
-	#companionSubmit: ((text: string, sessionId: string, images?: ImageContent[]) => Promise<void>) | undefined;
+	#companionSubmit:
+		| ((text: string, sessionId: string, images?: ImageContent[], files?: readonly CompanionFile[]) => Promise<void>)
+		| undefined;
 	#recorder: SessionRecorder | undefined;
 	#recorderStarting = false;
 
@@ -6291,6 +6294,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				controls: createCompanionControls(this, {
 					bridgeToken: token,
 					imageInput: true,
+					fileInput: true,
 					terminalOnly: () =>
 						this.editorAreaDialogOpen() ||
 						this.shell.overlays.open() ||

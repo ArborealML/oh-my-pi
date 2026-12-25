@@ -27,7 +27,9 @@ function userMessage(text: string): AgentMessage {
 	return { role: "user", content: text, timestamp: 1 };
 }
 
-function fixture(options: { guest?: CollabGuestLink; bridgeToken?: string; imageInput?: boolean } = {}) {
+function fixture(
+	options: { guest?: CollabGuestLink; bridgeToken?: string; imageInput?: boolean; fileInput?: boolean } = {},
+) {
 	const manager = {
 		getSessionId: () => "current-root",
 		getSessionFile: () => undefined,
@@ -50,6 +52,7 @@ function fixture(options: { guest?: CollabGuestLink; bridgeToken?: string; image
 		terminalOnly: () => false,
 		bridgeToken: options.bridgeToken,
 		imageInput: options.imageInput,
+		fileInput: options.fileInput,
 	});
 	controlsToDispose.push(controls);
 	return { controls, manager, mode };
@@ -66,13 +69,18 @@ function register(id: string, session: AgentSessionHandle | null, status: "runni
 	});
 }
 
-it("advertises uploads only for an enabled bridge on a local vision session", () => {
-	const { controls, mode } = fixture({ imageInput: true });
-	expect(controls.snapshot().images).toBe(true);
+it("advertises file uploads on text-only models and withholds uploads from Collab guests", () => {
+	const { controls, mode } = fixture({ imageInput: true, fileInput: true });
+	expect(controls.snapshot()).toMatchObject({ images: true, files: true });
 	mode.session.model.input = ["text"];
 	expect(controls.snapshot().images).toBeUndefined();
-	expect(fixture().controls.snapshot().images).toBeUndefined();
-	expect(fixture({ imageInput: true, guest: {} as CollabGuestLink }).controls.snapshot().images).toBeUndefined();
+	expect(controls.snapshot().files).toBe(true);
+	const disabled = fixture().controls.snapshot();
+	const guest = fixture({ imageInput: true, fileInput: true, guest: {} as CollabGuestLink }).controls.snapshot();
+	for (const state of [disabled, guest]) {
+		expect(state.images).toBeUndefined();
+		expect(state.files).toBeUndefined();
+	}
 });
 
 it.each(["steer", "followUp"] as const)("refuses stale %s after preparing the text", async op => {
