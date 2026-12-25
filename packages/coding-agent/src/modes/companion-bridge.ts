@@ -5,7 +5,7 @@ import { base64ImageDataFailureReason, parseImageMetadata, SUPPORTED_IMAGE_MIME_
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { TodoPhase, TodoStatus } from "../tools/details/todo";
-import { truncateHeadBytes } from "../tools/streaming-output";
+import { truncateHeadBytes, truncateTailBytes } from "../tools/streaming-output";
 import type { OverlayProjection } from "../ui/shell/shell";
 import { commandOutput, type CommandOutput, type CommandOutputReply } from "./command-output";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
@@ -43,6 +43,7 @@ const POLL_MS = 250;
 const COMMAND_POLL_MS = 1_000;
 const ELLIPSIS = "…";
 const TRANSCRIPT_OMITTED = "Earlier live transcript omitted.";
+const CHAT_PAGE_BYTES = SNAPSHOT_TEXT_BYTES - TRANSCRIPT_OMITTED.length;
 const TERMINAL_DIALOG_NOTICE = "Finish the open dialog in the terminal.";
 
 interface ToolMetadata {
@@ -936,7 +937,10 @@ export class CompanionBridge {
 		if (switched || this.#streamDirty || this.#partial !== view.partial) {
 			this.#streamDirty = false;
 			this.#partial = view.partial;
-			stream = view.partial?.role === "assistant" ? this.#content(view.partial.content, STREAM_BYTES) : "";
+			stream = view.partial?.role === "assistant" ? this.#chatText(view.partial.content) : "";
+			if (Buffer.byteLength(stream) > CHAT_PAGE_BYTES) {
+				stream = `Earlier text will be available when the reply finishes.\n\n${truncateTailBytes(stream, CHAT_PAGE_BYTES - 64).text}`;
+			}
 		}
 		const remote = this.#activeDialog(view.id)?.remote;
 		const decision = remote?.claimed ? undefined : remote?.decision;
@@ -1046,7 +1050,7 @@ export class CompanionBridge {
 		const messages: Message[] = [];
 		const positions: Cursor[] = [];
 		const first = Math.max(0, end - MAX_MESSAGES);
-		let remaining = SNAPSHOT_TEXT_BYTES - TRANSCRIPT_OMITTED.length;
+		let remaining = CHAT_PAGE_BYTES;
 		let imageBytes = ATTACHMENT_BYTES;
 		let before: Cursor = [first, 0];
 		outer: for (let i = end - 1; i >= first; i--) {
@@ -1102,7 +1106,7 @@ export class CompanionBridge {
 					yield { role: "toolCall", text: tool.name, tool };
 				}
 				yield* this.#images(message.content);
-				yield { role: message.role, text: this.#content(message.content) };
+				yield* this.#chatRows(message);
 				// Only providers that explicitly mark a public summary can supply this row.
 				// Neither raw thinking nor the provider's replay metadata leaves the terminal.
 				for (let index = message.content.length - 1; index >= 0; index--) {
@@ -1115,7 +1119,7 @@ export class CompanionBridge {
 			case "user":
 				if (!message.synthetic && message.attribution !== "agent") {
 					yield* this.#images(message.content);
-					yield { role: message.role, text: this.#content(message.content) };
+					yield* this.#chatRows(message);
 				}
 				break;
 			case "toolResult": {
@@ -1162,6 +1166,37 @@ export class CompanionBridge {
 	#toolIdentity(id: string, name: string): ToolMetadata {
 		// Do not collapse different IDs to the same truncated/redacted ID: an unsafe ID is unpaired.
 		return { id: this.#decisionText(id, 256) === id ? id : "", name: this.#text(name, 128) };
+	}
+
+	#chatText(content: string | readonly { type: string; text?: string }[]): string {
+		let raw = "";
+		if (typeof content === "string") raw = content;
+		else {
+			for (const part of content) {
+				if (part.type !== "text" || !part.text) continue;
+				raw += (raw ? "\n" : "") + part.text;
+				if (raw.length > FRAME_BYTES) break;
+			}
+		}
+		// Never cut through a secret before masking. Keep pathological saved blobs out of the scanner.
+		if (raw.length > FRAME_BYTES || Buffer.byteLength(raw) > FRAME_BYTES) {
+			return "Message exceeds the 16 MiB Companion limit. Read it in the terminal.";
+		}
+		return raw ? this.#masked(raw) : "";
+	}
+
+	*#chatRows(message: Extract<AgentMessage, { role: "assistant" | "user" }>): IterableIterator<Message> {
+		// Give normal replies one intact Markdown row. A reply larger than an entire
+		// snapshot uses the same reverse row cursor as parallel tool calls.
+		let text = this.#chatText(message.content);
+		let bytes = Buffer.byteLength(text);
+		while (bytes > CHAT_PAGE_BYTES) {
+			const tail = truncateTailBytes(text, CHAT_PAGE_BYTES);
+			yield { role: message.role, text: tail.text };
+			text = text.slice(0, text.length - tail.text.length);
+			bytes -= tail.bytes;
+		}
+		yield { role: message.role, text };
 	}
 
 	#content(content: string | readonly { type: string; text?: string }[], bytes = MESSAGE_BYTES): string {

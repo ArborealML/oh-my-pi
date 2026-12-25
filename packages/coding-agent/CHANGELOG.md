@@ -18,6 +18,10 @@
 - Edit or cancel a pending steer or follow-up in OMP Companion without recalling the rest of the queue.
 - In an idle session, edit and resend a prompt, rewind the conversation or fork a separate session from OMP Companion.
 
+### Fixed
+
+- OMP Companion no longer cuts off long prompts and replies at 8 KiB when a turn finishes. Scroll up to read earlier parts of a reply that spans multiple pages.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

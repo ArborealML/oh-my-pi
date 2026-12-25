@@ -721,7 +721,7 @@ it("bounds the public transcript, omits hidden messages, and marks terminal-only
 		expect(state.decision).toBeUndefined();
 		expect(state.commands).toContain("new-extension-command");
 		expect(state.messages[0]?.text).toMatch(/omitted/i);
-		expect(state.messages.at(-1)?.text).toMatch(/^239:界+…$/u);
+		expect(state.messages.at(-1)?.text).toBe(`239:${"界".repeat(8_200)}`);
 		expect(JSON.stringify(state.messages)).not.toContain("hidden-hook-data");
 		expect(Buffer.byteLength(JSON.stringify(state.messages))).toBeLessThan(540_000);
 		finish();
@@ -1304,6 +1304,49 @@ it("sends coalesced absolute text without private thinking and clears partial te
 		const { state } = await connection.next("state");
 		expect(state.stream).toBe("");
 		expect(state.messages).toEqual([{ role: "assistant", text: "the answer is here" }]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("keeps section five and later sections intact while streaming, on completion and in history", async () => {
+	const connection = link(async () => {}, { mask: text => text.replaceAll("sensitive", "[masked]") });
+	try {
+		await connection.next("state");
+		const raw = `${"a".repeat(7976)}\n## 5. Details\n${"界".repeat(425)}\n## 6. Next\n${"b".repeat(40_000)} sensitive`;
+		const expected = raw.replace("sensitive", "[masked]");
+		const message = assistantMessage([{ type: "text", text: raw }]);
+		connection.session.partial = message;
+		connection.bridge.onSessionEvent({
+			type: "message_update",
+			message,
+			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: raw, partial: message },
+		});
+		expect((await connection.next("stream")).stream).toBe(expected);
+		connection.session.partial = null;
+		connection.session.messages.push(message);
+		connection.bridge.onSessionEvent({ type: "message_end", message });
+		expect((await connection.next("state")).state.messages).toEqual([{ role: "assistant", text: expected }]);
+
+		const huge = "界".repeat(190_000) + "END";
+		const next = assistantMessage([{ type: "text", text: huge }]);
+		connection.session.messages.push(next);
+		connection.bridge.onSessionEvent({ type: "message_end", message: next });
+		const { state } = await connection.next("state");
+		const tail = state.messages.at(-1)!.text;
+		expect(tail.endsWith("END")).toBe(true);
+		expect(Buffer.byteLength(tail)).toBeLessThanOrEqual(512 * 1024);
+		connection.send({
+			type: "history",
+			id: "first",
+			request: "prior",
+			branch: state.branch,
+			before: state.history.before,
+		});
+		const older = await connection.next("history");
+		expect(older.messages[0]?.text).toBe(expected);
+		expect(older.messages[1]?.text + tail).toBe(huge);
+		expect(older.history.before).toEqual([0, 0]);
 	} finally {
 		connection.close();
 	}
