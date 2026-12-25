@@ -518,6 +518,8 @@ export interface AgentSessionConfig {
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
+	/** Reject a running-session command whose original turn ended during expansion or preparation. */
+	verifyQueueAdmission?: () => void;
 	/** The submitted document. The string input is only its routing projection. */
 	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */

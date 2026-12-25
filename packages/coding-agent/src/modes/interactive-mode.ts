@@ -272,7 +272,7 @@ import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-over
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
 import { CompanionBridge, companionOptions } from "./companion-bridge";
-import { createCompanionControls } from "./companion-controls";
+import { createCompanionControls, type RunningInput } from "./companion-controls";
 import type { CompanionFile } from "./companion-files";
 import { DIALOG_MAX_COLUMNS, DIALOG_MAX_ROWS } from "./companion-overlay";
 import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
@@ -1453,7 +1453,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	#streamPublisher: StreamPublisher | undefined;
 	#companion: CompanionBridge | undefined;
 	#companionSubmit:
-		| ((text: string, sessionId: string, images?: ImageContent[], files?: readonly CompanionFile[]) => Promise<void>)
+		| ((
+				text: string,
+				sessionId: string,
+				images?: ImageContent[],
+				files?: readonly CompanionFile[],
+				run?: RunningInput,
+		  ) => Promise<void>)
 		| undefined;
 	#recorder: SessionRecorder | undefined;
 	#recorderStarting = false;
@@ -6295,6 +6301,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					bridgeToken: token,
 					imageInput: true,
 					fileInput: true,
+					submitRunning: (text, id, run) => submit(text, id, undefined, undefined, run),
 					terminalOnly: () =>
 						this.editorAreaDialogOpen() ||
 						this.shell.overlays.open() ||

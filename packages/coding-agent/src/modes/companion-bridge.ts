@@ -7,6 +7,7 @@ import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { TodoPhase, TodoStatus } from "../tools/details/todo";
 import { truncateHeadBytes } from "../tools/streaming-output";
 import type { OverlayProjection } from "../ui/shell/shell";
+import { commandOutput, type CommandOutput } from "./command-output";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import type { CompanionControls, ControlAction, ControlState } from "./companion-controls";
 import type { CompanionFile } from "./companion-files";
@@ -181,6 +182,7 @@ export class CompanionBridge {
 	#submitting = false;
 	#controlling = false;
 	#controls?: ControlState;
+	#output?: { id: string; branch: string; value: CommandOutput; masked?: CommandOutput };
 	#policy?: CompanionAlertPolicy;
 	#starting = false;
 	#incarnation = crypto.randomUUID();
@@ -441,8 +443,41 @@ export class CompanionBridge {
 					});
 	}
 
+	#dispatchInput(view: SessionView, dispatch: () => Promise<void>): Promise<void> {
+		const branch = this.#branch(view);
+		const { id } = view;
+		const current = () => {
+			if (this.#closed) return false;
+			const session = this.host.view();
+			return !session.transitioning && session.id === id && this.#branch(session) === branch;
+		};
+		return commandOutput.run(
+			{
+				verify: () => {
+					if (!current()) throw new Error("The session changed. Review it before trying again.");
+				},
+				publish: value => {
+					if (!current()) return;
+					this.#output = { id, branch, value };
+					this.changed();
+				},
+			},
+			dispatch,
+		);
+	}
+
 	#observeControls(view: SessionView): void {
-		const next = this.host.controls?.snapshot();
+		let next = this.host.controls?.snapshot();
+		const output = this.#output;
+		if (output && (output.id !== view.id || output.branch !== this.#branch(view))) this.#output = undefined;
+		else if (next && output) {
+			output.masked ??= {
+				title: this.#text(output.value.title, 1024),
+				text: this.#text(output.value.text, STREAM_BYTES),
+				status: this.#text(output.value.status, 64),
+			};
+			next = { ...next, output: output.masked };
+		}
 		const policy = this.#alerts.enabled ? this.#alerts.policy(view.id) : undefined;
 		if (!Bun.deepEquals(next, this.#controls) || !Bun.deepEquals(policy, this.#policy)) {
 			// Streaming inspection text is display-only. A changing agent transcript
@@ -520,6 +555,8 @@ export class CompanionBridge {
 			if (!overlay.source.dispatch(event)) throw new Error("The dialog changed. Review it before trying again.");
 			return false;
 		}
+		const input = command.action.op === "steer" || command.action.op === "followUp";
+		if (input && (this.#dialogs.size || view.terminalOnly)) throw new Error(TERMINAL_DIALOG_NOTICE);
 		if (this.#controlling) throw new Error("Another control action is pending.");
 		// An agent message can await the entire turn. Stop must remain available.
 		const exclusive = command.action.op !== "message" && command.action.op !== "inspect";
@@ -528,7 +565,13 @@ export class CompanionBridge {
 		this.changed();
 		try {
 			if (command.action.op === "notify") this.#alerts.configure(view.id, command.action.policy);
-			else await controls.execute(command.action, verify);
+			else {
+				const action = command.action;
+				if (input) {
+					this.#notice = undefined;
+					await this.#dispatchInput(view, () => controls.execute(action, verify));
+				} else await controls.execute(action, verify);
+			}
 		} finally {
 			if (exclusive) this.#controlling = false;
 		}
@@ -635,7 +678,7 @@ export class CompanionBridge {
 				this.#notice = undefined;
 				this.changed();
 				try {
-					await this.host.submit(action.text, action.id, images, files);
+					await this.#dispatchInput(view, () => this.host.submit(action.text, action.id, images, files));
 				} finally {
 					this.#submitting = false;
 					this.#flush();
@@ -863,6 +906,14 @@ export class CompanionBridge {
 				}
 				yield* this.#images(message.content);
 				yield { role: message.role, text: this.#content(message.content) };
+				// Only providers that explicitly mark a public summary can supply this row.
+				// Neither raw thinking nor the provider's replay metadata leaves the terminal.
+				for (let index = message.content.length - 1; index >= 0; index--) {
+					const part = message.content[index]!;
+					if (part.type === "thinking" && part.summary === true && typeof part.thinking === "string") {
+						yield { role: "reasoningSummary", text: this.#text(part.thinking) };
+					}
+				}
 				break;
 			case "user":
 				if (!message.synthetic && message.attribution !== "agent") {

@@ -169,6 +169,40 @@ describe("interactive native input ingress", () => {
 		expect(seen.map(event => event.text)).toEqual(["remote prompt", "/unregistered-remote-command"]);
 	});
 
+	it("dispatches hook-transformed commands mid-turn and rejects a turn ending inside a hook", async () => {
+		const g = gate();
+		const h = await createHarness(pi => {
+			pi.on("input", async event => {
+				if (event.text === "change destination") await g.hold();
+				return { text: "/btw Hooked question" };
+			});
+		});
+		h.draftWithImage();
+		const questions: string[] = [];
+		h.ctx.handleBtwCommand = async question => {
+			questions.push(question);
+			return true;
+		};
+		let active = true;
+		const send = (text: string) =>
+			h.companionSubmit(text, h.ctx.sessionManager.getSessionId(), undefined, undefined, {
+				behavior: "followUp",
+				verify() {
+					if (!active) throw new Error("Run changed");
+				},
+			});
+		await send("ask instead");
+		const pending = send("change destination");
+		await g.entered;
+		active = false;
+		g.release();
+		await expect(pending).rejects.toThrow("Run changed");
+		expect(questions).toEqual(["Hooked question"]);
+		expect(h.prompt).not.toHaveBeenCalled();
+		expect(h.draft()).toEqual(ORIGINAL);
+		expect(h.editor.text()).toContain("original");
+	});
+
 	it("delivers an image-only companion prompt to the model without touching the terminal image draft", async () => {
 		using dir = TempDir.createSync("omp-companion-image-");
 		const authStorage = await AuthStorage.create(":memory:");
@@ -400,7 +434,7 @@ describe("interactive native input ingress", () => {
 		h.editor.insertText(" still typing");
 		const draft = h.editor.expandedText();
 		decision.release();
-		await submitted;
+		await expect(submitted).rejects.toThrow("/plan did not start");
 		expect(h.editor.expandedText()).toBe(draft);
 		expect(h.draft()).toEqual(ORIGINAL);
 	});

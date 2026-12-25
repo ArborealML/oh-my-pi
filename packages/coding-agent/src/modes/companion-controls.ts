@@ -15,6 +15,7 @@ import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persis
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { isUserAuthoredQueuedMessage } from "../session/queued-messages";
+import type { CommandOutput } from "./command-output";
 import { buildSessionContext } from "../session/session-context";
 import { loadSessionTranscriptReadOnly, parseSessionEntries } from "../session/session-loader";
 import { truncateHeadBytes } from "../tools/streaming-output";
@@ -25,6 +26,8 @@ export interface ControlState {
 	running: boolean;
 	images?: true;
 	files?: true;
+	runningInput?: true;
+	output?: CommandOutput;
 	queue: string[];
 	steering?: number;
 	recall?: number;
@@ -53,11 +56,17 @@ export interface CompanionControls {
 	dispose(): void;
 }
 
+export interface RunningInput {
+	behavior: "steer" | "followUp";
+	verify(): void;
+}
+
 interface ControlOptions {
 	terminalOnly?: () => boolean;
 	bridgeToken?: string;
 	imageInput?: boolean;
 	fileInput?: boolean;
+	submitRunning?: (text: string, id: string, run: RunningInput) => Promise<void>;
 }
 
 interface ScopeKey {
@@ -181,6 +190,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			if (current.inspection && !current.targets.has(current.inspection.id)) current.inspection = undefined;
 			return {
 				running: running(current),
+				runningInput: options.submitRunning && !current.guest ? true : undefined,
 				images:
 					options.imageInput && !current.guest && current.session.model?.input.includes("image")
 						? true
@@ -242,7 +252,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					};
 					try {
 						verifyRun();
-						if (interrupt) {
+						if (action.op === "interrupt") {
 							// Explicit Stop is not Escape: don't move terminal focus or withdraw queued drafts.
 							if (mode.cancelPendingSubmission()) {
 								if (mode.loopModeEnabled) mode.pauseLoop();
@@ -256,15 +266,11 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 								});
 							}
 						} else {
-							const text = requiredText(action.text);
-							if (mode.isKnownSlashCommand(text))
-								throw new Error("Use the command input to run a slash command.");
-							const options = { verifyQueueAdmission: verifyRun };
-							await mode.withLocalSubmission(text, () =>
-								action.op === "steer"
-									? session.steer(text, undefined, options)
-									: session.followUp(text, undefined, options),
-							);
+							if (!options.submitRunning) throw new Error("Running input is not available.");
+							await options.submitRunning(requiredText(action.text), current.id, {
+								behavior: action.op,
+								verify: verifyRun,
+							});
 						}
 					} finally {
 						unsubscribe();

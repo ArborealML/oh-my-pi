@@ -9,6 +9,7 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
+import { commandOutput, type CommandOutput } from "../src/modes/command-output";
 import type { CompanionControls } from "../src/modes/companion-controls";
 import type { CompanionFile } from "../src/modes/companion-files";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
@@ -35,7 +36,7 @@ interface StateFrame {
 			tool?: { id: string; name: string; failed?: boolean; target?: string; intent?: string };
 		}[];
 		todos?: TodoPhase[];
-		controls?: { queue: string[]; steering?: number; images?: true; files?: true };
+		controls?: { queue: string[]; steering?: number; images?: true; files?: true; output?: CommandOutput };
 	};
 }
 
@@ -605,6 +606,39 @@ it("publishes masked todo phases and clears them without a transcript change", a
 	}
 });
 
+it("masks asynchronous command results and drops updates after a branch switch", async () => {
+	let publish: ((output: CommandOutput) => void) | undefined;
+	const connection = link(
+		async () => {
+			publish = commandOutput.getStore()?.publish;
+		},
+		{
+			controls: {
+				snapshot: () => ({ running: false, queue: [], agents: [] }),
+				execute: async () => {},
+				dispose: () => {},
+			},
+			mask: text => text.replaceAll("sensitive", "[masked]"),
+		},
+	);
+	try {
+		const { state } = await connection.next("state");
+		connection.send({ type: "submit", id: "first", request: "cmd", revision: state.revision, text: "/demo" });
+		expect((await connection.next("result")).error).toBeUndefined();
+		expect(publish).toBeDefined();
+		publish!({ title: "A sensitive title", text: "sensitive", status: "running" });
+		const { state: first } = await connection.next("state", f => !!f.state.controls?.output);
+		expect(first.controls?.output).toEqual({ title: "A [masked] title", text: "[masked]", status: "running" });
+		connection.session.navigation++;
+		publish!({ title: "Old", text: "wrong branch", status: "complete" });
+		connection.bridge.changed();
+		const { state: next } = await connection.next("state", f => f.state.revision !== first.revision);
+		expect(next.controls?.output).toBeUndefined();
+	} finally {
+		connection.close();
+	}
+});
+
 it("invalidates stale controls when text moves between the two queues", async () => {
 	let steering = 1;
 	const connection = link(async () => {}, {
@@ -631,6 +665,28 @@ it("invalidates stale controls when text moves between the two queues", async ()
 			action: { op: "recall" },
 		});
 		expect((await connection.next("result")).error).toMatch(/session changed/i);
+	} finally {
+		connection.close();
+	}
+});
+
+it("shares only explicitly marked, masked reasoning summaries before the answer", async () => {
+	const connection = link(async () => {});
+	try {
+		connection.session.messages.push(
+			assistantMessage([
+				{ type: "thinking", thinking: "unclassified" },
+				{ type: "thinking", summary: false, thinking: "raw" },
+				{ type: "thinking", summary: true, thinking: `Checking ${connection.token}`, thinkingSignature: "opaque" },
+				{ type: "redactedThinking", data: "secret" },
+				{ type: "text", text: "Ready" },
+			]),
+		);
+		const { state } = await connection.next("state");
+		expect(state.messages).toEqual([
+			{ role: "reasoningSummary", text: "Checking [redacted]" },
+			{ role: "assistant", text: "Ready" },
+		]);
 	} finally {
 		connection.close();
 	}

@@ -11285,6 +11285,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+		options?.verifyQueueAdmission?.();
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
@@ -11363,6 +11364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const expandedText = input.model;
 
+		options?.verifyQueueAdmission?.();
 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
 		// agent-initiated turns never trigger them.
@@ -11390,7 +11392,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 
 		// If streaming, queue via steer()/followUp()/aside based on option
-		if (this.isStreaming) {
+		if (this.isStreaming || options?.verifyQueueAdmission) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				// Busy because another client prompt is in flight (agent-started runs were waited
@@ -11410,6 +11412,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				audios: options?.audios,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
+				verifyQueueAdmission: options?.verifyQueueAdmission,
 				preparedInput: input,
 				promptGeneration: queueGeneration,
 			});
@@ -11597,7 +11600,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop" | "verifyQueueAdmission"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -11611,7 +11614,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop" | "verifyQueueAdmission"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -11669,7 +11672,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options:
 			| (Pick<
 					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+					| "streamingBehavior"
+					| "toolChoice"
+					| "onPromptAdmitted"
+					| "followUps"
+					| "throwOnDrop"
+					| "verifyQueueAdmission"
 			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
@@ -11679,6 +11687,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
+		options?.verifyQueueAdmission?.();
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
@@ -11705,7 +11714,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 		}
 
-		if (options?.queueOnly || this.isStreaming) {
+		if (options?.queueOnly || this.isStreaming || options?.verifyQueueAdmission) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
 				// Mirrors #dispatchPrompt: busy because the agent owns a turn claims the
@@ -11716,6 +11725,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
+				verifyQueueAdmission: options?.verifyQueueAdmission,
 				queueChipText: options?.queueChipText,
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -12961,9 +12971,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (verify) {
 			verify();
 			if (
-				this.#abortInProgress || this.#promptGeneration !== guardedGeneration ||
+				this.#abortInProgress ||
+				this.#promptGeneration !== guardedGeneration ||
 				this.#sessionGeneration !== sessionGeneration
-			) throw new PromptDroppedError();
+			)
+				throw new PromptDroppedError();
 		}
 		if (
 			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
@@ -13556,6 +13568,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		deliverAs: "steer" | "followUp" | "aside",
 		options?: {
 			queueChipText?: string;
+			verifyQueueAdmission?: () => void;
 			/** Content already normalized by the caller; skips re-normalizing. */
 			preprocessed?: { content: CustomMessage<T>["content"] };
 			/** Hidden notices published immediately before this message, in the same synchronous group. */
@@ -13595,6 +13608,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedAppMessage = preprocessed
 			? { ...appMessage, content: preprocessed.content }
 			: await this.#normalizeAgentMessageImages(appMessage);
+		options?.verifyQueueAdmission?.();
 		if (deliverAs === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			// Non-interrupting: rides the same step-boundary aside poll as

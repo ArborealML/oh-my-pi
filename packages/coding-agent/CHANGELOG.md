@@ -8,6 +8,8 @@
 - OMP Companion shows the active todo list, distinguishes steering from queued follow-ups, and displays tool targets and results. You can send and receive images in live sessions.
 - Scroll up in OMP Companion to read earlier turns. Open supported fullscreen reports, including `/usage`, and navigate them from the client.
 - Attach files to prompts in OMP Companion, even when the current model only accepts text.
+- Read provider-supplied reasoning summaries in OMP Companion when available. Private reasoning stays on the host.
+- Use slash commands from OMP Companion while a turn runs. OMP applies the same command handlers and input hooks as the terminal. Ask a side question with `/btw` or `?` and read the answer separately.
 
 ## [19.8.2] - 2026-12-18
 

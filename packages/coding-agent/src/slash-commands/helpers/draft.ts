@@ -59,7 +59,7 @@ export async function runWithDetachedDraft(
 	options?: { restoreText?: boolean },
 ): Promise<void> {
 	if (runtime.source === "companion") {
-		await run();
+		if (!(await run())) throw new Error(`/${command.name} did not start. Check the terminal for details.`);
 		return;
 	}
 	const { composer } = runtime.ctx;

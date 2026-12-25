@@ -43,6 +43,7 @@ import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
+import { commandOutput, type CommandOutput } from "../command-output";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -69,6 +70,7 @@ interface BtwRequest extends BtwTurnStart {
 	span?: BtwSpan;
 	/** The message a span turn answers: what main or the composer gets if the turn cannot judge it. */
 	spanMessage?: BtwSpanMessage;
+	publish?: (output: CommandOutput) => void;
 }
 
 /** A message sent while main works, as the side turn reads it and as the user typed it. */
@@ -1045,6 +1047,7 @@ export class BtwController {
 		spanTurn?: { span: BtwSpan; message: BtwSpanMessage },
 	): Promise<boolean> {
 		if (signal?.aborted) return false;
+		const output = commandOutput.getStore();
 		// A span turn that cannot start says nothing: its message still reaches main the usual way.
 		const refuse = (message: string): false => (spanTurn ? false : this.#hint(message));
 		const fail = (message: string): false => (spanTurn ? false : this.#error(message));
@@ -1089,6 +1092,7 @@ export class BtwController {
 			if (!viewSession.model) return fail("No active model available for /btw.");
 			await this.#sessionManager.ensureOnDisk();
 			if (stale()) return false;
+			output?.verify();
 			if (!previous) this.#historyOverlay?.close();
 			this.#activeRequest?.panel.close();
 			const leafId = this.#sessionManager.getLeafId();
@@ -1129,6 +1133,13 @@ export class BtwController {
 			}
 			if (generation !== this.#generation || !this.#isActiveRequest(request) || !isRunning(request.record))
 				return false;
+			try {
+				output?.verify();
+			} catch (error) {
+				this.handleCancel();
+				await this.flush();
+				throw error;
+			}
 			if (signal?.aborted) {
 				// The initial checkpoint may already own a topic lease. Finish it as
 				// cancelled before accepting another turn, without dispatching a model.
@@ -1148,6 +1159,8 @@ export class BtwController {
 				if (spanTurn.message.aside) views.push(spanTurn.message.aside);
 				this.#asideTopics.set(request.record.id, views);
 			}
+			request.publish = output?.publish;
+			this.#publishTurn(request);
 			void this.#runRequest(request);
 			return true;
 		} catch (error) {
@@ -1311,8 +1324,19 @@ export class BtwController {
 		return write;
 	}
 
+	#publishTurn(request: BtwRequest): void {
+		if (!request.publish) return;
+		const { question, answer, status, error } = getBtwLatestTurn(request.record);
+		request.publish({
+			title: request.record.title ?? `Side question: ${question}`,
+			text: answer || error || "",
+			status,
+		});
+	}
+
 	#updateRequest(request: BtwRequest, patch: Partial<BtwHistoryTurn>): void {
 		request.record = patchLatestBtwTurn(request.record, patch);
+		this.#publishTurn(request);
 		const aside = request.spanMessage?.aside;
 		if (aside) {
 			const { answer, status, error } = getBtwLatestTurn(request.record);

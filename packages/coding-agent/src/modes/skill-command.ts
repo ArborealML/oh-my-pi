@@ -39,6 +39,7 @@ type SkillPromptOptions = {
 interface InvokeSkillCommandOptions {
 	/** A remote send must still target the same idle session after skill expansion. */
 	verifyIdleDestination?: () => void;
+	verifyRun?: () => void;
 	propagateErrors?: boolean;
 	throwOnDrop?: boolean;
 	queueOnly?: boolean;
@@ -194,11 +195,13 @@ export async function invokeSkillCommandFromText(
 			return false;
 		}
 		options?.verifyIdleDestination?.();
+		options?.verifyRun?.();
 		const promptOptions = options?.queueOnly
 			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
 			: {
 					...built.options,
 					...(options?.verifyIdleDestination && { streamingBehavior: undefined }),
+					...(options?.verifyRun && { verifyQueueAdmission: options.verifyRun }),
 					followUps: options?.followUps,
 					...(options?.throwOnDrop && { throwOnDrop: true }),
 				};
