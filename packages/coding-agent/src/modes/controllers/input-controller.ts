@@ -75,7 +75,7 @@ import { EnhancedPasteController } from "../../utils/enhanced-paste";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { htmlToPaste, withoutBlankImages } from "../../utils/html-paste";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
-import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-input";
+import { ensureSupportedImageInput, imageDecodeFailureReason, ImageInputTooLargeError } from "../../utils/image-input";
 import { loadImageInput } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
@@ -126,6 +126,13 @@ import {
 
 /** Bare words that quit (as `/<word>`) when typed alone into a session with no messages. */
 const BARE_EXIT_WORDS: Record<string, true> = { exit: true, quit: true, q: true };
+
+const MAX_COMPANION_IMAGE_PIXELS = 24 * 1024 * 1024;
+
+interface CompanionSubmission {
+	sessionId: string;
+	images?: ImageContent[];
+}
 
 const APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT = `${path.join(
 	os.homedir(),
@@ -1645,14 +1652,15 @@ export class InputController {
 		return { text, images, imageLinks, richText };
 	}
 
-	setupEditorSubmitHandler(): (text: string, sessionId: string) => Promise<void> {
-		const submit = async (raw: string, document: readonly RichTextPart[], remoteSessionId?: string) => {
-			const remote = remoteSessionId !== undefined;
+	setupEditorSubmitHandler(): (text: string, sessionId: string, images?: ImageContent[]) => Promise<void> {
+		const submit = async (raw: string, document: readonly RichTextPart[], companion?: CompanionSubmission) => {
+			const remote = companion !== undefined;
+			const uploadedImages = companion?.images;
 			const navigation = remote ? this.ctx.sessionManager.branchNavigationRevision : undefined;
 			const verifyDestination = () => {
 				if (!remote) return;
 				if (
-					this.ctx.sessionManager.getSessionId() !== remoteSessionId ||
+					this.ctx.sessionManager.getSessionId() !== companion.sessionId ||
 					this.ctx.sessionManager.branchNavigationRevision !== navigation ||
 					this.ctx.session.isSessionTransitioning
 				)
@@ -1663,7 +1671,8 @@ export class InputController {
 			const submittedImages = remote ? undefined : [...this.ctx.composer.pendingImages];
 			const submittedAudios = remote ? undefined : [...this.ctx.composer.pendingAudios];
 			const captured = this.#captureDraft(raw.trim(), document, !remote);
-			let { text, richText, images: inputImages, imageLinks: inputImageLinks } = captured;
+			let { text, richText, imageLinks: inputImageLinks } = captured;
+			let inputImages = uploadedImages ?? captured.images;
 			const inputAudios = captured.audios;
 			if (!remote) this.#dropSubmittedPending(submittedImages, submittedAudios);
 			// The composer resets its text before calling onSubmit, so this is normally empty;
@@ -1687,6 +1696,20 @@ export class InputController {
 			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
 			const btwQuestion = parseBtwShortcutInput(text);
 			if (btwQuestion) text = `/btw ${btwQuestion}`;
+
+			const verifyImagePrompt = () => {
+				if (!uploadedImages?.length) return;
+				if (
+					text.startsWith("/") ||
+					isCommandDraft(text, richText) ||
+					parseQueueShorthand(text) !== undefined ||
+					isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())
+				)
+					throw new Error("Send images with a prompt, not a command.");
+				if (!this.ctx.session.model?.input.includes("image"))
+					throw new Error("The current model does not accept images.");
+			};
+			verifyImagePrompt();
 
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
@@ -1799,6 +1822,14 @@ export class InputController {
 			this.#submissionHookOrder = hooksDone.promise;
 			try {
 				await earlier;
+				verifyDestination();
+				if (uploadedImages?.length) {
+					for (const [index, image] of uploadedImages.entries()) {
+						if (await imageDecodeFailureReason(image, MAX_COMPANION_IMAGE_PIXELS))
+							throw new Error(`Attachment ${index + 1} cannot be decoded within the image size limit.`);
+						verifyDestination();
+					}
+				}
 				// A startup-deferred extension's input hook must see the first submission.
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
 				verifyDestination();
@@ -1818,6 +1849,7 @@ export class InputController {
 				hooksDone.resolve();
 			}
 			verifyDestination();
+			verifyImagePrompt();
 			const submittedMode = parseSlashCommand(text)?.name;
 			const source = remote ? ("companion" as const) : undefined;
 			const draftDetached = !remote && submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
@@ -2109,7 +2141,7 @@ export class InputController {
 			// First, move any pending bash components to chat
 			this.ctx.flushPendingExecRuns();
 
-			if (this.ctx.onInputCallback) {
+			if (this.ctx.onInputCallback && !uploadedImages?.length) {
 				// Include any pending images from clipboard paste
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				// Render user message immediately, then let session events catch up.
@@ -2138,7 +2170,9 @@ export class InputController {
 				// real prompt directly; if a background turn starts in the gap,
 				// `streamingBehavior: "steer"` preserves the typed-message queueing
 				// semantics instead of throwing AgentBusyError.
-				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+				// Companion uploads also dispatch here so a preflight failure goes
+				// back to their sender, not just the terminal.
+				const images = inputImages?.length ? inputImages : undefined;
 				const parkLoop = () => {
 					if (this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 				};
@@ -2148,7 +2182,9 @@ export class InputController {
 					images,
 					inputImageLinks,
 					forwarded => {
-						if (!forwarded) parkLoop();
+						if (forwarded) return;
+						parkLoop();
+						if (uploadedImages?.length) throw new Error("The session did not accept the image prompt.");
 					},
 					parkLoop,
 					inputAudios,
@@ -2162,10 +2198,10 @@ export class InputController {
 		// expansion, `/queue`, mode commands), the same as for the follow-up key. The returned promise
 		// settles when this submission's dispatch ends.
 		this.ctx.composer.onSubmit = (text, richText) => this.#trackSubmission(text, richText, submit);
-		return async (text, sessionId) => {
+		return async (text, sessionId, images) => {
 			const transformed = this.ctx.composer.transformSubmission(text);
 			if (transformed === undefined) throw new Error("An extension cancelled the submission.");
-			await this.#trackSubmission(transformed, [transformed], submit, sessionId);
+			await this.#trackSubmission(transformed, [transformed], submit, { sessionId, images });
 		};
 	}
 
@@ -3210,15 +3246,15 @@ export class InputController {
 	async #trackSubmission(
 		text: string,
 		richText: readonly RichTextPart[],
-		dispatch: (text: string, richText: readonly RichTextPart[], remoteSessionId?: string) => Promise<void>,
-		remoteSessionId?: string,
+		dispatch: (text: string, richText: readonly RichTextPart[], companion?: CompanionSubmission) => Promise<void>,
+		companion?: CompanionSubmission,
 	): Promise<void> {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
 		try {
-			await dispatch(text, richText, remoteSessionId);
+			await dispatch(text, richText, companion);
 		} catch (error) {
-			if (remoteSessionId !== undefined) throw error;
+			if (companion) throw error;
 			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
 			logger.error("Interactive submission failed", { err: error });
 			this.#restoreResetSubmission(richText ?? text);

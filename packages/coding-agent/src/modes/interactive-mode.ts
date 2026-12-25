@@ -1450,7 +1450,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	#streamPublisher: StreamPublisher | undefined;
 	#companion: CompanionBridge | undefined;
-	#companionSubmit: ((text: string, sessionId: string) => Promise<void>) | undefined;
+	#companionSubmit: ((text: string, sessionId: string, images?: ImageContent[]) => Promise<void>) | undefined;
 	#recorder: SessionRecorder | undefined;
 	#recorderStarting = false;
 
@@ -6266,9 +6266,11 @@ export class InteractiveMode implements InteractiveModeContext {
 						partial: session.agent.state.streamMessage,
 					};
 				},
+				todos: () => this.session.getTodoPhases(),
 				commands: () => this.#companionCommandNames(),
 				controls: createCompanionControls(this, {
 					bridgeToken: token,
+					imageInput: true,
 					terminalOnly: () =>
 						this.editorAreaDialogOpen() ||
 						this.shell.overlays.open() ||

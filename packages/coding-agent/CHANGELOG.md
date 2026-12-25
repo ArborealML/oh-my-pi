@@ -5,6 +5,7 @@
 ### Added
 
 - Connect interactive terminals to a local OMP Companion hub for remote prompts, slash commands and supported decisions. Set `OMP_BRIDGE_TOKEN` or put `OMP_BRIDGE_TOKEN=<token>` in the active profile’s private `companion/bridge.env` file for the default port.
+- OMP Companion shows the active todo list, distinguishes steering from queued follow-ups, and displays tool targets and results. You can send and receive images in live sessions.
 
 ## [19.8.2] - 2026-12-18
 

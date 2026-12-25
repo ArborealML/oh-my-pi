@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import { logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { CollabGuestLink } from "../collab/guest";
 import { IrcBus } from "../irc/bus";
@@ -23,7 +23,9 @@ import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 
 export interface ControlState {
 	running: boolean;
+	images?: true;
 	queue: string[];
+	steering?: number;
 	recall?: number;
 	agents: AgentControl[];
 	inspection?: { id: string; text: string };
@@ -53,6 +55,7 @@ export interface CompanionControls {
 interface ControlOptions {
 	terminalOnly?: () => boolean;
 	bridgeToken?: string;
+	imageInput?: boolean;
 }
 
 interface ScopeKey {
@@ -84,6 +87,8 @@ interface Target {
 	phase: "live" | "parked" | "aborted";
 }
 
+// Reserve space for the 6 MiB image budget and worst-case JSON escaping in the 16 MiB state frame.
+const MAX_AGENTS = 512;
 const INSPECTION_BYTES = 48 * 1024;
 const INSPECTION_ROW_BYTES = 6 * 1024;
 const REMOTE_READ_BYTES = 512 * 1024;
@@ -169,10 +174,15 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					status: ref.status,
 					...capabilities(ref, canWrite && !stopping.has(ref)),
 				});
+				if (agents.length >= MAX_AGENTS) break;
 			}
 			if (current.inspection && !current.targets.has(current.inspection.id)) current.inspection = undefined;
 			return {
 				running: running(current),
+				images:
+					options.imageInput && !current.guest && current.session.model?.input.includes("image")
+						? true
+						: undefined,
 				...(current.guest ? { queue: [] } : queueDisplay(current, mode)),
 				agents,
 				inspection: current.inspection,
@@ -441,7 +451,7 @@ function queuedAudio(message: AgentMessage): boolean {
 	);
 }
 
-function queueDisplay(scope: Scope, mode: InteractiveMode): Pick<ControlState, "queue" | "recall"> {
+function queueDisplay(scope: Scope, mode: InteractiveMode): Pick<ControlState, "queue" | "steering" | "recall"> {
 	const queued = scope.session.getQueuedMessages();
 	const result: string[] = [];
 	const add = (text: string) => {
@@ -467,7 +477,11 @@ function queueDisplay(scope: Scope, mode: InteractiveMode): Pick<ControlState, "
 	else if (mode.compactionQueuedMessages.length)
 		recall = mode.compactionQueuedMessages.at(-1)!.mode === "steer" ? followStart - 1 : result.length - 1;
 	else if (mode.yieldCompaction) recall = followStart + queued.followUp.length;
-	return { queue: result, recall: !mode.focusedAgentId && recall !== undefined && recall < 128 ? recall : undefined };
+	return {
+		queue: result,
+		steering: followStart,
+		recall: !mode.focusedAgentId && recall !== undefined && recall < 128 ? recall : undefined,
+	};
 }
 
 async function readInspection(scope: Scope, ref: AgentRef, verify: () => void): Promise<AgentMessage[]> {
@@ -521,6 +535,7 @@ function renderInspection(scope: Scope, ref: AgentRef, messages: readonly AgentM
 				row = "Agent";
 				break;
 			case "toolResult":
+				if (isSyntheticToolResultMessage(message)) continue;
 				row = "Tool result";
 				break;
 			case "custom":

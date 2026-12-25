@@ -1,14 +1,22 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { isRecord, sanitizeText, stringProperty } from "@oh-my-pi/pi-utils";
+import { base64ImageDataFailureReason, parseImageMetadata, SUPPORTED_IMAGE_MIME_TYPES } from "@oh-my-pi/pi-utils/mime";
+import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../session/agent-session-events";
+import type { TodoPhase, TodoStatus } from "../tools/details/todo";
 import { truncateHeadBytes } from "../tools/streaming-output";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import type { CompanionControls, ControlAction, ControlState } from "./companion-controls";
 
 const FRAME_BYTES = 16 * 1024 * 1024;
 const SNAPSHOT_TEXT_BYTES = 512 * 1024;
+const IMAGE_BYTES = 6 * 1024 * 1024;
+const SUBMIT_IMAGES = 4;
 const MESSAGE_BYTES = 8 * 1024;
 const STREAM_BYTES = 32 * 1024;
+const TODO_BYTES = 64 * 1024;
+const MAX_TODO_ROWS = 256;
 const MAX_MESSAGES = 200;
 const MAX_COMMANDS = 2_048;
 export const MAX_COMPANION_DECISION_OPTIONS = 128;
@@ -16,11 +24,28 @@ const FLUSH_MS = 80;
 const POLL_MS = 250;
 const COMMAND_POLL_MS = 1_000;
 const ELLIPSIS = "…";
+const TRANSCRIPT_OMITTED = "Earlier live transcript omitted.";
 const TERMINAL_DIALOG_NOTICE = "Finish the open dialog in the terminal.";
+
+interface ToolMetadata {
+	id: string;
+	name: string;
+	failed?: boolean;
+	target?: string;
+	intent?: string;
+}
 
 interface Message {
 	role: string;
 	text: string;
+	tool?: ToolMetadata;
+}
+
+type TranscriptRow = Message | { image: unknown };
+
+interface Todo {
+	name: string;
+	tasks: { content: string; status: TodoStatus }[];
 }
 
 interface Decision {
@@ -48,13 +73,14 @@ interface CompanionHost {
 	controls?: CompanionControls;
 	complete?(text: string, signal: AbortSignal): Promise<string[]>;
 	view(): SessionView;
+	todos?(): readonly TodoPhase[];
 	commands(): Iterable<string>;
-	submit(text: string, sessionId: string): Promise<void>;
+	submit(text: string, sessionId: string, images?: ImageContent[]): Promise<void>;
 	mask(text: string): string;
 }
 
 type Action = { id: string; request: string } & (
-	| { type: "submit"; text: string; revision: string }
+	| { type: "submit"; text: string; revision: string; images?: unknown }
 	| { type: "answer"; decision: string; choice: number | null; text?: string }
 	| { type: "control"; revision: string; action: ControlAction | { op: "notify"; policy: CompanionAlertPolicy } }
 	| { type: "complete"; revision: string; text: string }
@@ -88,6 +114,7 @@ interface SentView {
 	project: string;
 	busy: boolean;
 	messages: Message[];
+	todos?: Todo[];
 	commands: string[];
 	decision?: Decision;
 	notice?: string;
@@ -201,6 +228,8 @@ export class CompanionBridge {
 			case "agent_start":
 			case "manual_compaction_start":
 			case "auto_compaction_start":
+			case "queue_update":
+			case "todo_auto_clear":
 				break;
 			default:
 				return;
@@ -324,13 +353,19 @@ export class CompanionBridge {
 
 	#send(socket: WebSocket | undefined, frame: object): void {
 		if (!socket || this.#socket !== socket || socket.readyState !== WebSocket.OPEN) return;
-		// A stalled local connection must not grow an unbounded queue of snapshots.
-		if (socket.bufferedAmount > FRAME_BYTES) {
-			socket.close(1008, "Companion link is not reading frames");
-			return;
-		}
 		try {
-			socket.send(JSON.stringify(frame));
+			const payload = JSON.stringify(frame);
+			const bytes = Buffer.byteLength(payload);
+			if (bytes > FRAME_BYTES) {
+				socket.close(1009, "Companion frame exceeds the 16 MiB limit");
+				return;
+			}
+			// Count the next frame as well as the queued frames on a stalled connection.
+			if (socket.bufferedAmount + bytes > FRAME_BYTES) {
+				socket.close(1008, "Companion link is not reading frames");
+				return;
+			}
+			socket.send(payload);
 		} catch {
 			socket.close();
 		}
@@ -351,7 +386,9 @@ export class CompanionBridge {
 			// must not invalidate every click, but a different generation must.
 			if (
 				next?.running !== this.#controls?.running ||
+				next?.images !== this.#controls?.images ||
 				next?.recall !== this.#controls?.recall ||
+				next?.steering !== this.#controls?.steering ||
 				!Bun.deepEquals(next?.queue, this.#controls?.queue) ||
 				!Bun.deepEquals(next?.agents, this.#controls?.agents) ||
 				!Bun.deepEquals(policy, this.#policy)
@@ -422,6 +459,8 @@ export class CompanionBridge {
 	async #receive(socket: WebSocket, action: Action): Promise<void> {
 		let error: string | undefined;
 		const view = this.host.view();
+		if (action.type === "submit" && action.id === view.id && !view.transitioning && action.images !== undefined)
+			this.#observeControls(view);
 		if (action.id !== view.id) error = "The terminal switched to another session.";
 		else if (view.transitioning) error = "The terminal is switching sessions.";
 		else if (action.type === "control" || action.type === "complete") {
@@ -472,20 +511,28 @@ export class CompanionBridge {
 		} else if (action.revision !== this.#revision(view)) {
 			error = "The session changed. Review it before sending again.";
 			this.changed();
-		} else if (!action.text.trim()) {
-			error = "Enter a prompt or a slash command.";
 		} else {
-			this.#submitting = true;
-			this.#generation++;
-			this.#notice = undefined;
-			this.changed();
 			try {
-				await this.host.submit(action.text, action.id);
+				const images = parseSubmitImages(action.images);
+				if (images && !this.#controls?.images)
+					throw new Error("The current session cannot accept image attachments.");
+				if (!action.text.trim() && !images) {
+					throw new Error(
+						this.#controls?.images ? "Enter a prompt or attach an image." : "Enter a prompt or a slash command.",
+					);
+				}
+				this.#submitting = true;
+				this.#generation++;
+				this.#notice = undefined;
+				this.changed();
+				try {
+					await this.host.submit(action.text, action.id, images);
+				} finally {
+					this.#submitting = false;
+					this.#flush();
+				}
 			} catch (cause) {
 				error = this.#text(cause instanceof Error ? cause.message : String(cause));
-			} finally {
-				this.#submitting = false;
-				this.#flush();
 			}
 		}
 		this.#send(socket, { type: "result", request: action.request, id: action.id, error });
@@ -529,6 +576,10 @@ export class CompanionBridge {
 			this.#transcriptDirty = false;
 			messages = this.#snapshotMessages(view.messages);
 		}
+		// Todo edits need not alter the transcript or invalidate pending controls.
+		const phases = this.host.todos?.();
+		const todoSnapshot = phases && this.#snapshotTodos(phases);
+		const todos = Bun.deepEquals(todoSnapshot, previous?.todos) ? previous?.todos : todoSnapshot;
 		let stream = previous?.stream ?? "";
 		if (switched || this.#streamDirty || this.#partial !== view.partial) {
 			this.#streamDirty = false;
@@ -553,6 +604,7 @@ export class CompanionBridge {
 			project: this.#text(view.project),
 			busy: this.#starting || view.busy || this.#submitting || terminalOnly || !!decision,
 			messages,
+			todos,
 			commands,
 			decision,
 			notice,
@@ -568,6 +620,7 @@ export class CompanionBridge {
 			previous.project !== next.project ||
 			previous.busy !== next.busy ||
 			previous.messages !== messages ||
+			previous.todos !== todos ||
 			previous.commands !== commands ||
 			previous.decision !== decision ||
 			previous.notice !== notice
@@ -581,6 +634,7 @@ export class CompanionBridge {
 					policy: next.policy,
 					session: { id, title, project, busy, live: true },
 					messages,
+					todos,
 					commands,
 					decision,
 					notice,
@@ -592,57 +646,130 @@ export class CompanionBridge {
 		}
 	}
 
+	#snapshotTodos(phases: readonly TodoPhase[]): Todo[] {
+		const todos: Todo[] = [];
+		let rows = MAX_TODO_ROWS;
+		let bytes = TODO_BYTES;
+		for (const phase of phases) {
+			if (rows-- <= 0 || bytes <= 0) break;
+			if (!isRecord(phase) || typeof phase.name !== "string" || !Array.isArray(phase.tasks)) continue;
+			const name = this.#text(phase.name, Math.min(bytes, 256));
+			bytes -= Buffer.byteLength(name);
+			const tasks: Todo["tasks"] = [];
+			todos.push({ name, tasks });
+			for (const task of phase.tasks) {
+				if (rows-- <= 0 || bytes <= 0) break;
+				if (!isRecord(task) || typeof task.content !== "string") continue;
+				const { status } = task;
+				if (status !== "pending" && status !== "in_progress" && status !== "completed" && status !== "abandoned")
+					continue;
+				const content = this.#text(task.content, Math.min(bytes, 1024));
+				bytes -= Buffer.byteLength(content);
+				tasks.push({ content, status });
+			}
+		}
+		return todos;
+	}
+
 	#snapshotMessages(source: readonly AgentMessage[]): Message[] {
 		const result: Message[] = [];
 		const first = Math.max(0, source.length - MAX_MESSAGES);
-		let remaining = SNAPSHOT_TEXT_BYTES;
+		let remaining = SNAPSHOT_TEXT_BYTES - TRANSCRIPT_OMITTED.length;
+		let imageBytes = IMAGE_BYTES;
 		let index = source.length - 1;
 		messages: for (; index >= first; index--) {
 			const message = source[index]!;
 			for (const row of this.#project(message)) {
-				if (!row.text) continue;
-				remaining -= Buffer.byteLength(row.text);
+				if ("image" in row) {
+					const image = boundedImage(row.image, imageBytes);
+					if (!image) continue;
+					if (result.length >= MAX_MESSAGES) break messages;
+					imageBytes -= image.data.length;
+					result.push({ role: "image", text: `data:${image.mimeType};base64,${image.data}` });
+					continue;
+				}
+				if (!row.text && !row.tool) continue;
+				remaining -= Buffer.byteLength(row.text) + (row.tool ? toolTextBytes(row.tool) : 0);
 				if (remaining < 0 || result.length >= MAX_MESSAGES) break messages;
 				result.push(row);
 			}
 		}
-		if (index >= 0) result.push({ role: "custom", text: "Earlier live transcript omitted." });
+		if (index >= 0) result.push({ role: "custom", text: TRANSCRIPT_OMITTED });
 		result.reverse();
 		return result;
 	}
 
-	*#project(message: AgentMessage): IterableIterator<Message> {
+	// The snapshot collects newest rows first, then reverses them for display.
+	*#project(message: AgentMessage): IterableIterator<TranscriptRow> {
 		switch (message.role) {
-			case "assistant": {
-				const names: string[] = [];
-				for (const part of message.content) {
+			case "assistant":
+				for (let index = message.content.length - 1; index >= 0; index--) {
+					const part = message.content[index]!;
 					if (part.type !== "toolCall") continue;
-					names.push(this.#text(part.name, 128));
-					if (names.length >= 32) {
-						names.push(ELLIPSIS);
-						break;
-					}
+					const tool = this.#toolIdentity(part.id, part.name);
+					const args = isRecord(part.arguments) ? part.arguments : undefined;
+					// Only display subjects and intent, never the argument object or arbitrary payload fields.
+					const target =
+						args &&
+						(stringProperty(args, "command") ||
+							stringProperty(args, "path") ||
+							stringProperty(args, "query") ||
+							stringProperty(args, "pattern") ||
+							stringProperty(args, "url"));
+					const intent = stringProperty(part, "intent") || (args && stringProperty(args, INTENT_FIELD));
+					if (target) tool.target = this.#text(target, 1024);
+					if (intent) tool.intent = this.#text(intent, 256);
+					yield { role: "toolCall", text: tool.name, tool };
 				}
-				if (names.length) yield { role: "toolCall", text: names.join(", ") };
+				yield* this.#images(message.content);
 				yield { role: message.role, text: this.#content(message.content) };
 				break;
-			}
 			case "user":
-				if (!message.synthetic && message.attribution !== "agent")
+				if (!message.synthetic && message.attribution !== "agent") {
+					yield* this.#images(message.content);
 					yield { role: message.role, text: this.#content(message.content) };
+				}
 				break;
-			case "toolResult":
-				yield { role: message.role, text: this.#content(message.content) || this.#text(message.toolName, 128) };
+			case "toolResult": {
+				if (isSyntheticToolResultMessage(message)) break;
+				const tool = this.#toolIdentity(message.toolCallId, message.toolName);
+				if (message.isError) tool.failed = true;
+				yield* this.#images(message.content);
+				yield { role: message.role, text: this.#content(message.content, MESSAGE_BYTES - toolTextBytes(tool)), tool };
 				break;
+			}
 			case "custom":
 			case "hookMessage":
-				if (message.display) yield { role: "custom", text: this.#content(message.content) };
+				if (message.display) {
+					yield* this.#images(message.content);
+					yield { role: "custom", text: this.#content(message.content) };
+				}
 				break;
 			case "bashExecution":
-			case "pythonExecution":
-				yield { role: "toolResult", text: this.#text(message.output) };
+			case "pythonExecution": {
+				const name = message.role === "bashExecution" ? "bash" : "python";
+				const failed = message.cancelled || (message.exitCode !== undefined && message.exitCode !== 0);
+				yield {
+					role: "toolResult",
+					text: this.#text(message.output, MESSAGE_BYTES - name.length),
+					tool: { id: "", name, failed: failed || undefined },
+				};
 				break;
+			}
 		}
+	}
+
+	*#images(content: string | readonly { type: string }[]): IterableIterator<TranscriptRow> {
+		if (typeof content === "string") return;
+		for (let index = content.length - 1; index >= 0; index--) {
+			const part = content[index]!;
+			if (part.type === "image") yield { image: part };
+		}
+	}
+
+	#toolIdentity(id: string, name: string): ToolMetadata {
+		// Do not collapse different IDs to the same truncated/redacted ID: an unsafe ID is unpaired.
+		return { id: this.#decisionText(id, 256) === id ? id : "", name: this.#text(name, 128) };
 	}
 
 	#content(content: string | readonly { type: string; text?: string }[], bytes = MESSAGE_BYTES): string {
@@ -680,6 +807,47 @@ export class CompanionBridge {
 		if (bytes < 3) return "";
 		return `${truncateHeadBytes(text, bytes - 3).text}${ELLIPSIS}`;
 	}
+}
+
+function toolTextBytes(tool: ToolMetadata): number {
+	return (
+		Buffer.byteLength(tool.id) +
+		Buffer.byteLength(tool.name) +
+		Buffer.byteLength(tool.target ?? "") +
+		Buffer.byteLength(tool.intent ?? "")
+	);
+}
+
+/** Only inline raster bytes cross the wire; never copy paths, URLs or provider file references. */
+function boundedImage(value: unknown, remaining: number): ImageContent | undefined {
+	if (!isRecord(value)) return undefined;
+	const { mimeType, data } = value;
+	if (typeof mimeType !== "string" || !SUPPORTED_IMAGE_MIME_TYPES.has(mimeType) || typeof data !== "string")
+		return undefined;
+	const padding = (4 - (data.length % 4)) % 4;
+	if (data.length + padding > remaining || base64ImageDataFailureReason(data)) return undefined;
+	// Only the leading bytes are needed to distinguish PNG, JPEG, GIF and WebP.
+	if (parseImageMetadata(Buffer.from(data.slice(0, 16), "base64"))?.mimeType !== mimeType) return undefined;
+	return { type: "image", mimeType, data: padding ? data + "=".repeat(padding) : data };
+}
+
+function parseSubmitImages(value: unknown): ImageContent[] | undefined {
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value) || value.length > SUBMIT_IMAGES)
+		throw new Error("Attach up to four PNG, JPEG, WebP, or GIF images.");
+	if (value.length === 0) return undefined;
+	const images: ImageContent[] = [];
+	let remaining = IMAGE_BYTES;
+	for (const item of value) {
+		const data = isRecord(item) ? item.data : undefined;
+		if (typeof data === "string" && Math.ceil(data.length / 4) * 4 > remaining)
+			throw new Error("Attachments exceed the 6 MiB encoded image limit.");
+		const image = boundedImage(item, remaining);
+		if (!image) throw new Error("Each attachment must contain valid PNG, JPEG, WebP, or GIF image data.");
+		images.push(image);
+		remaining -= image.data.length;
+	}
+	return images;
 }
 
 function parseAction(data: unknown): Action | undefined {
@@ -731,8 +899,10 @@ function parseAction(data: unknown): Action | undefined {
 					};
 		}
 	}
-	if ((type === "submit" || type === "complete") && typeof text === "string" && typeof revision === "string")
-		return { type, id, request, text, revision };
+	if (typeof text === "string" && typeof revision === "string") {
+		if (type === "submit") return { type, id, request, text, revision, images: value.images };
+		if (type === "complete") return { type, id, request, text, revision };
+	}
 	if (
 		type === "answer" &&
 		typeof decision === "string" &&

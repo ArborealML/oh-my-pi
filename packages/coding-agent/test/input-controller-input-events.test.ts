@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -10,8 +12,10 @@ import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/c
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgContinueShortcuts, cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, type PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -23,6 +27,11 @@ const originalImage: ImageContent = { type: "image", mimeType: "image/png", data
 const newerImage: ImageContent = { type: "image", mimeType: "image/jpeg", data: "bmV3ZXI=" };
 const transformedImage: ImageContent = { type: "image", mimeType: "image/jpeg", data: "cmVwbGFjZW1lbnQ=" };
 const ORIGINAL = { images: [originalImage], links: ["local://original.png"] };
+const uploadedImage: ImageContent = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+};
 
 /** An extension whose `input` hook holds at `g`, then returns `result`. */
 const holdInput =
@@ -63,6 +72,7 @@ async function createHarness(factory: ExtensionFactory) {
 		session: {
 			extensionRunner: runner,
 			isStreaming: true,
+			model: { input: ["text", "image"] as ("text" | "image")[] },
 			prompt,
 			buildUserSkillPrompt: buildSkillPromptMessage,
 			promptCustomMessage: vi.fn(async (_message: unknown, _options?: unknown) => {}),
@@ -154,6 +164,63 @@ describe("interactive native input ingress", () => {
 		expect(h.prompt).toHaveBeenCalledTimes(1);
 		await expect(h.companionSubmit("stale prompt", "prior-session")).rejects.toThrow("switched");
 		expect(seen.map(event => event.text)).toEqual(["remote prompt", "/unregistered-remote-command"]);
+	});
+
+	it("delivers an image-only companion prompt to the model without touching the terminal image draft", async () => {
+		using dir = TempDir.createSync("omp-companion-image-");
+		const authStorage = await AuthStorage.create(":memory:");
+		using _auth = { [Symbol.dispose]: () => authStorage.close() };
+		const h = await createHarness(() => {});
+		const model = createMockModel({ responses: [{ content: ["One pixel"] }] });
+		model.input.push("image");
+		authStorage.keys.setRuntime(model.provider, "test-key");
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				getApiKey: () => "test-key",
+				streamFn: model.stream,
+				convertToLlm,
+			}),
+			sessionManager: h.ctx.sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false, "images.noAutoResize": true }),
+			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+		});
+		await using _session = { [Symbol.asyncDispose]: () => session.dispose() };
+		h.ctx.session = session;
+		h.ctx.onInputCallback = vi.fn();
+		h.draftWithImage();
+
+		await h.companionSubmit("", h.ctx.sessionManager.getSessionId(), [uploadedImage]);
+
+		const user = model.calls[0]?.context.messages.find(message => message.role === "user");
+		const images = Array.isArray(user?.content) ? user.content.filter(part => part.type === "image") : [];
+		expect(images).toEqual([uploadedImage]);
+		expect(h.editor.expandedText()).toBe('original <IMG id="1" path="local://original.png"/>');
+		expect(h.draft()).toEqual(ORIGINAL);
+	});
+
+	it("returns image decoding and dispatch failures to Companion without replacing the terminal draft", async () => {
+		const h = await createHarness(() => {});
+		h.session.isStreaming = false;
+		h.ctx.onInputCallback = vi.fn();
+		h.draftWithImage();
+		const id = h.ctx.sessionManager.getSessionId();
+		const truncated = { ...uploadedImage, data: uploadedImage.data.slice(0, 32) };
+		await expect(h.companionSubmit("inspect", id, [truncated])).rejects.toThrow(/cannot be decoded/);
+		expect(h.prompt).not.toHaveBeenCalled();
+		h.prompt.mockRejectedValueOnce(new Error("prompt was refused"));
+		await expect(h.companionSubmit("inspect", id, [uploadedImage])).rejects.toThrow("prompt was refused");
+		expect(h.draft()).toEqual(ORIGINAL);
+	});
+
+	it("refuses uploaded images on local commands and text-only models before dispatch", async () => {
+		const h = await createHarness(() => {});
+		h.session.isStreaming = false;
+		const id = h.ctx.sessionManager.getSessionId();
+		await expect(h.companionSubmit("/clear", id, [uploadedImage])).rejects.toThrow(/prompt, not a command/);
+		h.session.model.input = ["text"];
+		await expect(h.companionSubmit("inspect", id, [uploadedImage])).rejects.toThrow(/model does not accept images/);
+		expect(h.prompt).not.toHaveBeenCalled();
 	});
 
 	it("keeps companion input out of the terminal's aside draft when a run starts during an input hook", async () => {

@@ -27,7 +27,7 @@ function userMessage(text: string): AgentMessage {
 	return { role: "user", content: text, timestamp: 1 };
 }
 
-function fixture(options: { guest?: CollabGuestLink; bridgeToken?: string } = {}) {
+function fixture(options: { guest?: CollabGuestLink; bridgeToken?: string; imageInput?: boolean } = {}) {
 	const manager = {
 		getSessionId: () => "current-root",
 		getSessionFile: () => undefined,
@@ -36,6 +36,7 @@ function fixture(options: { guest?: CollabGuestLink; bridgeToken?: string } = {}
 	const mode = {
 		sessionManager: manager,
 		session: {
+			model: { input: ["text", "image"] as ("text" | "image")[] },
 			transcriptEpoch: 0,
 			isRunActive: false,
 			isStreaming: false,
@@ -48,6 +49,7 @@ function fixture(options: { guest?: CollabGuestLink; bridgeToken?: string } = {}
 	const controls = createCompanionControls(mode as unknown as InteractiveMode, {
 		terminalOnly: () => false,
 		bridgeToken: options.bridgeToken,
+		imageInput: options.imageInput,
 	});
 	controlsToDispose.push(controls);
 	return { controls, manager, mode };
@@ -63,6 +65,15 @@ function register(id: string, session: AgentSessionHandle | null, status: "runni
 		history: { rootSessionId: "current-root" },
 	});
 }
+
+it("advertises uploads only for an enabled bridge on a local vision session", () => {
+	const { controls, mode } = fixture({ imageInput: true });
+	expect(controls.snapshot().images).toBe(true);
+	mode.session.model.input = ["text"];
+	expect(controls.snapshot().images).toBeUndefined();
+	expect(fixture().controls.snapshot().images).toBeUndefined();
+	expect(fixture({ imageInput: true, guest: {} as CollabGuestLink }).controls.snapshot().images).toBeUndefined();
+});
 
 it.each(["steer", "followUp"] as const)("refuses stale %s after preparing the text", async op => {
 	using dir = TempDir.createSync("omp-companion-queue-");
@@ -188,6 +199,29 @@ it("inspects the Collab transcript but refuses mutations through its name-only m
 	await expect(controls.execute({ op: "stop", target })).rejects.toThrow("Collab host terminal");
 	await controls.execute({ op: "inspect", target });
 	expect(controls.snapshot().inspection?.text).toBe("You: Visible on the host");
+});
+
+it("separates live and compaction steering from subsequent queued follow-ups", () => {
+	const { controls, mode } = fixture();
+	Object.assign(mode.session, {
+		getQueuedMessages: () => ({
+			steering: ["Already delivered", "Steer next"],
+			followUp: ["After the run"],
+			liveSteered: 1,
+		}),
+	});
+	Object.assign(mode, {
+		compactionQueuedMessages: [
+			{ mode: "followUp", text: "Follow after compaction" },
+			{ mode: "steer", text: "Steer after compaction" },
+		],
+		yieldCompaction: { text: "Resume after compaction" },
+	});
+	const { queue, steering, recall } = controls.snapshot();
+	expect(steering).toBe(3);
+	expect(queue.slice(0, steering)).toEqual(["Already delivered", "Steer next", "Steer after compaction"]);
+	expect(queue.slice(steering)).toEqual(["After the run", "Resume after compaction", "Follow after compaction"]);
+	expect(queue[recall!]).toBe("Steer next");
 });
 
 it("advertises the follow-up that recall will actually restore", async () => {

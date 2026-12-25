@@ -135,7 +135,7 @@ function jpegStreamIsComplete(bytes: Uint8Array): boolean {
  * a structural walk rejects payloads providers accept. Decoding is the ground
  * truth on both sides. Callers on hot paths must cache the verdict.
  */
-export async function imageDecodeFailureReason(image: ImageContent): Promise<string | null> {
+export async function imageDecodeFailureReason(image: ImageContent, maxPixels?: number): Promise<string | null> {
 	const decoded = decodeBase64ImageData(image.data);
 	if (decoded.reason !== undefined) return decoded.reason;
 	const { bytes } = decoded;
@@ -150,7 +150,10 @@ export async function imageDecodeFailureReason(image: ImageContent): Promise<str
 		// Decode in full (that is what catches a hole in the compressed stream),
 		// then terminate into a 1x1 raster's bytes instead of re-encoding at the
 		// source dimensions and base64-ing a result nobody reads.
-		await new Bun.Image(bytes).resize(DECODE_PROBE_EDGE_PX, DECODE_PROBE_EDGE_PX).png().bytes();
+		await new Bun.Image(bytes, maxPixels === undefined ? undefined : { maxPixels })
+			.resize(DECODE_PROBE_EDGE_PX, DECODE_PROBE_EDGE_PX)
+			.png()
+			.bytes();
 		return null;
 	} catch (error) {
 		return error instanceof Error ? error.message : String(error);

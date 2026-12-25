@@ -3,12 +3,14 @@ import { readdirSync, readFileSync } from "node:fs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { CompanionAlerts } from "../src/modes/companion-alerts";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { UiNode } from "@oh-my-pi/pi-tui";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
+import type { CompanionControls } from "../src/modes/companion-controls";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
+import type { TodoPhase } from "../src/tools/details/todo";
 import { initTheme } from "../src/ui/theme/service";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
@@ -21,7 +23,13 @@ interface StateFrame {
 		decision?: { id: string; options: string[]; wait?: string };
 		notice?: string;
 		stream: string;
-		messages: { role: string; text: string }[];
+		messages: {
+			role: string;
+			text: string;
+			tool?: { id: string; name: string; failed?: boolean; target?: string; intent?: string };
+		}[];
+		todos?: TodoPhase[];
+		controls?: { queue: string[]; steering?: number; images?: true };
 	};
 }
 
@@ -30,7 +38,16 @@ type Frame =
 	| { type: "result"; id: string; request: string; error?: string }
 	| { type: "stream"; id: string; stream: string };
 
-function link(submit: (text: string) => Promise<void>) {
+const pixel: ImageContent = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+};
+
+function link(
+	submit: (text: string, id: string, images?: ImageContent[]) => Promise<void>,
+	options: { todos?: () => TodoPhase[]; controls?: CompanionControls; mask?: (text: string) => string } = {},
+) {
 	const token = "TestCompanionBearerToken0123456789012345";
 	let peer: Bun.ServerWebSocket<undefined> | undefined;
 	let frames: Frame[] = [];
@@ -87,6 +104,7 @@ function link(submit: (text: string) => Promise<void>) {
 			commands: () => commands,
 			submit,
 			mask: text => text,
+			...options,
 		},
 	);
 	bridge.start();
@@ -101,6 +119,7 @@ function link(submit: (text: string) => Promise<void>) {
 	};
 	return {
 		bridge,
+		token,
 		commands,
 		session,
 		next,
@@ -310,6 +329,129 @@ it("rejects simultaneous submits and correlates old-session results without repl
 	}
 });
 
+it("rejects malformed or over-limit attachments as a whole and accepts an image-only retry", async () => {
+	const submitted: { text: string; images?: ImageContent[] }[] = [];
+	const connection = link(
+		async (text, _id, images) => {
+			submitted.push({ text, images });
+		},
+		{
+			controls: {
+				snapshot: () => ({ running: false, queue: [], agents: [], images: true }),
+				execute: async () => {},
+				dispose: () => {},
+			},
+		},
+	);
+	try {
+		const { state } = await connection.next("state");
+		const send = (request: string, images: unknown) => {
+			connection.send({ type: "submit", id: "first", request, revision: state.revision, text: "", images });
+			return connection.next("result", frame => frame.request === request);
+		};
+		expect((await send("path", [pixel, { mimeType: pixel.mimeType, path: "/private/host.png" }])).error).toMatch(
+			/image data/i,
+		);
+		expect((await send("wrong-mime", [{ ...pixel, mimeType: "image/gif" }])).error).toMatch(/image data/i);
+		expect((await send("invalid-base64", [{ ...pixel, data: `${pixel.data}#` }])).error).toMatch(/image data/i);
+		expect((await send("too-many", Array(5).fill(pixel))).error).toMatch(/up to four/i);
+		const half = { ...pixel, data: pixel.data.padEnd(3 * 1024 * 1024, "A") };
+		expect((await send("too-large", [half, half, pixel])).error).toMatch(/6 MiB/i);
+		expect(submitted).toHaveLength(0);
+		expect(
+			(await send("valid", [{ ...pixel, url: "https://private/image", path: "/private/host.png" }])).error,
+		).toBeUndefined();
+		expect(submitted).toEqual([{ text: "", images: [pixel] }]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("does not accept image input without an advertised image capability", async () => {
+	const connection = link(async () => {
+		throw new Error("An unsupported upload reached the host");
+	});
+	try {
+		const { state } = await connection.next("state");
+		expect(state.controls?.images).toBeUndefined();
+		connection.send({
+			type: "submit",
+			id: "first",
+			request: "upload",
+			revision: state.revision,
+			text: "Inspect",
+			images: [pixel],
+		});
+		expect((await connection.next("result")).error).toMatch(/cannot accept image/i);
+	} finally {
+		connection.close();
+	}
+});
+
+it("projects image bytes in their own rows without leaking tool metadata or private images", async () => {
+	const connection = link(async () => {});
+	try {
+		const gif: ImageContent = {
+			type: "image",
+			mimeType: "image/gif",
+			data: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+			url: "https://private/tool-output",
+		};
+		connection.session.messages.push(
+			{ role: "user", content: [{ type: "text", text: "Look" }, pixel], timestamp: 1 },
+			{ role: "user", content: [pixel], synthetic: true, timestamp: 2 },
+			{ role: "user", content: [pixel], attribution: "agent", timestamp: 3 },
+			{ role: "custom", customType: "hidden", content: [pixel], display: false, timestamp: 4 },
+			{
+				role: "toolResult",
+				toolCallId: "read-id",
+				toolName: "read",
+				content: [{ type: "text", text: "Here are two images" }, gif, pixel],
+				details: { path: "/private/host.png" },
+				isError: false,
+				timestamp: 5,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "private-id",
+				toolName: "read",
+				content: [pixel],
+				details: { __synthetic: true },
+				isError: true,
+				timestamp: 6,
+			},
+		);
+		expect((await connection.next("state")).state.messages).toEqual([
+			{ role: "user", text: "Look" },
+			{ role: "image", text: `data:image/png;base64,${pixel.data}` },
+			{ role: "toolResult", text: "Here are two images", tool: { id: "read-id", name: "read" } },
+			{ role: "image", text: `data:image/gif;base64,${gif.data}` },
+			{ role: "image", text: `data:image/png;base64,${pixel.data}` },
+		]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("uses a separate six MiB snapshot budget for newest complete images without dropping older text", async () => {
+	const connection = link(async () => {});
+	try {
+		const newer = { ...pixel, data: pixel.data.padEnd(6 * 1024 * 1024, "B") };
+		connection.session.messages.push(
+			{ role: "user", content: [{ type: "text", text: "Old caption" }, pixel], timestamp: 1 },
+			{ role: "user", content: [{ type: "text", text: "New caption" }, newer], timestamp: 2 },
+		);
+		const { state } = await connection.next("state");
+		expect(state.messages).toEqual([
+			{ role: "user", text: "Old caption" },
+			{ role: "user", text: "New caption" },
+			{ role: "image", text: `data:image/png;base64,${newer.data}` },
+		]);
+	} finally {
+		connection.close();
+	}
+});
+
 it("bounds the public transcript, omits hidden messages, and marks terminal-only input as busy", async () => {
 	const connection = link(async () => {});
 	try {
@@ -337,6 +479,182 @@ it("bounds the public transcript, omits hidden messages, and marks terminal-only
 		expect(Buffer.byteLength(JSON.stringify(state.messages))).toBeLessThan(540_000);
 		finish();
 		await connection.next("state", frame => !frame.state.session.busy);
+	} finally {
+		connection.close();
+	}
+});
+
+it("publishes masked todo phases and clears them without a transcript change", async () => {
+	let phases: TodoPhase[] = [];
+	const connection = link(async () => {}, {
+		todos: () => phases,
+		mask: text => text.replaceAll("secret-name", "[private]"),
+	});
+	try {
+		const { state: initial } = await connection.next("state");
+		const phase = {
+			name: "Deliver secret-name",
+			tasks: [
+				{ content: "Draft", status: "completed", notes: ["private note"] },
+				{ content: `Review ${connection.token}`, status: "in_progress", details: "private details" },
+				{ content: "Publish", status: "pending" },
+				{ content: "Old path", status: "abandoned" },
+			] satisfies TodoPhase["tasks"],
+			extra: "private phase data",
+		};
+		phases = [phase];
+		// No message, revision change, or event announces this update.
+		const { state: updated } = await connection.next("state");
+		expect(updated.revision).toBe(initial.revision);
+		expect(updated.messages).toEqual(initial.messages);
+		expect(updated.todos).toEqual([
+			{
+				name: "Deliver [private]",
+				tasks: [
+					{ content: "Draft", status: "completed" },
+					{ content: "Review [redacted]", status: "in_progress" },
+					{ content: "Publish", status: "pending" },
+					{ content: "Old path", status: "abandoned" },
+				],
+			},
+		]);
+		phases = [];
+		const { state: cleared } = await connection.next("state");
+		expect(cleared.revision).toBe(initial.revision);
+		expect(cleared.todos).toEqual([]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("invalidates stale controls when text moves between the two queues", async () => {
+	let steering = 1;
+	const connection = link(async () => {}, {
+		controls: {
+			snapshot: () => ({ running: true, queue: ["Same text"], steering, agents: [] }),
+			execute: async () => {
+				throw new Error("Stale queue controls reached execution");
+			},
+			dispose: () => {},
+		},
+	});
+	try {
+		const { state: initial } = await connection.next("state");
+		steering = 0;
+		connection.bridge.changed();
+		const { state: moved } = await connection.next("state");
+		expect(moved.controls?.queue).toEqual(initial.controls?.queue);
+		expect(moved.controls?.steering).toBe(0);
+		connection.send({
+			type: "control",
+			id: "first",
+			request: "recall-old-queue",
+			revision: initial.revision,
+			action: { op: "recall" },
+		});
+		expect((await connection.next("result")).error).toMatch(/session changed/i);
+	} finally {
+		connection.close();
+	}
+});
+
+it("pairs parallel calls in transcript order without serializing their payloads or synthetic results", async () => {
+	const connection = link(async () => {}, { mask: text => text.replaceAll("private-path", "[private]") });
+	try {
+		const toolResult = (toolCallId: string, toolName: string, text: string, isError: boolean): AgentMessage => ({
+			role: "toolResult",
+			toolCallId,
+			toolName,
+			content: [{ type: "text", text }],
+			details: { content: "private result metadata" },
+			isError,
+			timestamp: 2,
+		});
+		connection.session.messages.push(
+			assistantMessage([
+				{ type: "text", text: "Checking both" },
+				{ type: "thinking", thinking: "private reasoning" },
+				{
+					type: "toolCall",
+					id: "read-id",
+					name: "read",
+					intent: `Inspect file ${connection.token}`,
+					arguments: { path: "/private-path/a", i: "ignored intent", content: "private file payload" },
+				},
+				{
+					type: "toolCall",
+					id: "bash-id",
+					name: "bash",
+					arguments: { command: "pwd", i: "Show working directory", env: { PASSWORD: "private env payload" } },
+				},
+				{
+					type: "toolCall",
+					id: connection.token,
+					name: "search",
+					arguments: { query: "界".repeat(2_000) },
+				},
+			]),
+			toolResult("bash-id", "bash", `Failed: ${connection.token}`, true),
+			toolResult("read-id", "read", "/repo/a", false),
+			toolResult(connection.token, "search", "", false),
+			{
+				role: "toolResult",
+				toolCallId: "skipped",
+				toolName: "read",
+				content: [{ type: "text", text: "private synthetic result" }],
+				details: { __synthetic: true },
+				isError: true,
+				timestamp: 3,
+			},
+		);
+		const { state } = await connection.next("state");
+		const search = state.messages[3]?.tool?.target ?? "";
+		expect(search).toMatch(/^界+…$/u);
+		expect(Buffer.byteLength(search)).toBeLessThanOrEqual(1024);
+		expect(state.messages).toEqual([
+			{ role: "assistant", text: "Checking both" },
+			{
+				role: "toolCall",
+				text: "read",
+				tool: { id: "read-id", name: "read", target: "/[private]/a", intent: "Inspect file [redacted]" },
+			},
+			{
+				role: "toolCall",
+				text: "bash",
+				tool: { id: "bash-id", name: "bash", target: "pwd", intent: "Show working directory" },
+			},
+			{ role: "toolCall", text: "search", tool: { id: "", name: "search", target: search } },
+			{ role: "toolResult", text: "Failed: [redacted]", tool: { id: "bash-id", name: "bash", failed: true } },
+			{ role: "toolResult", text: "/repo/a", tool: { id: "read-id", name: "read" } },
+			{ role: "toolResult", text: "", tool: { id: "", name: "search" } },
+		]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("counts tool metadata against the live transcript budget", async () => {
+	const connection = link(async () => {});
+	try {
+		const name = "n".repeat(128);
+		for (let i = 0; i < 66; i++) {
+			connection.session.messages.push({
+				role: "toolResult",
+				toolCallId: `${i}`.padStart(256, "0"),
+				toolName: name,
+				content: [{ type: "text", text: "x".repeat(8 * 1024 - 384) }],
+				isError: false,
+				timestamp: i,
+			});
+		}
+		const { state } = await connection.next("state");
+		expect(state.messages[0]?.text).toMatch(/omitted/i);
+		expect(state.messages.at(-1)?.tool?.id).toBe("65".padStart(256, "0"));
+		const bytes = state.messages.reduce(
+			(sum, row) => sum + Buffer.byteLength(row.text + (row.tool?.id ?? "") + (row.tool?.name ?? "")),
+			0,
+		);
+		expect(bytes).toBeLessThanOrEqual(512 * 1024);
 	} finally {
 		connection.close();
 	}
