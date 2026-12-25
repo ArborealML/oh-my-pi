@@ -13,6 +13,7 @@ import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, Usage
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
+import type { AgentChatPage, AgentChatQuery } from "../modes/companion-bridge";
 import type { TodoPhase } from "../tools/details/todo";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -348,6 +349,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly hasInterruptibleInput: boolean;
 	/** Tool execution updates of tools still running, for mid-tool attach. */
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
+	/** Worker-only Companion transcript projection. The agent's redactor stays on its home thread. */
+	companionChat?(query: AgentChatQuery): Promise<AgentChatPage>;
 	/** Await persistence of messages already emitted. */
 	settleInFlightMessagePersistence(): Promise<void>;
 	/** Session context for transcript rendering. */

@@ -28,7 +28,7 @@ import { attachTerminal, createInteractiveModeContext } from "./helpers/interact
 interface StateFrame {
 	type: "state";
 	state: {
-		session: { id: string; busy: boolean };
+		session: { id: string; busy: boolean; managed: boolean };
 		revision: string;
 		commands: string[];
 		turns?: boolean;
@@ -55,6 +55,16 @@ type Frame =
 	| StateFrame
 	| { type: "history"; messages: StateFrame["state"]["messages"]; history: StateFrame["state"]["history"] }
 	| {
+			type: "agentchat";
+			id: string;
+			request: string;
+			target: string;
+			version: string;
+			messages?: StateFrame["state"]["messages"];
+			stream?: string;
+			before?: [number, number];
+	  }
+	| {
 			type: "turns";
 			id: string;
 			request: string;
@@ -62,7 +72,7 @@ type Frame =
 	  }
 	| { type: "forked"; id: string; request: string; session: string }
 	| { type: "result"; id: string; request: string; error?: string }
-	| { type: "completions"; id: string; request: string; items: string[] }
+	| { type: "completions"; id: string; request: string; items: string[]; windows?: number[] }
 	| { type: "stream"; id: string; stream: string };
 
 const pixel: ImageContent = {
@@ -81,6 +91,7 @@ function link(
 		compactedAt?: () => number | undefined;
 		overlay?: () => OverlayProjection | undefined;
 		turns?: CompanionTurns;
+		shutdown?: (receipt: () => boolean) => void;
 	} = {},
 ) {
 	const token = "TestCompanionBearerToken0123456789012345";
@@ -120,12 +131,14 @@ function link(
 		id: "first",
 		project: "/test",
 		title: "First session",
+		managed: false,
 		busy: false,
 		terminalOnly: false,
 		transitioning: false,
 		transcriptEpoch: 0,
 		navigation: 0,
 		contextUsageRevision: 0,
+		contextWindow: undefined as number | undefined,
 		messages: [] as AgentMessage[],
 		partial: null as AgentMessage | null,
 	};
@@ -172,6 +185,175 @@ function link(
 		},
 	};
 }
+
+it("receipts an idle managed shutdown, but rejects stale, busy, and ordinary sessions", async () => {
+	let closing = false;
+	const connection = link(async () => {}, {
+		controls: {
+			snapshot: () => ({ running: false, queue: [], agents: [] }),
+			async execute() {
+				throw new Error("Shutdown must not dispatch an agent action");
+			},
+			dispose() {},
+		},
+		shutdown(receipt) {
+			if (!receipt()) throw new Error("The receipt was not sent");
+			closing = true;
+			connection.bridge.close();
+		},
+	});
+	try {
+		const ordinary = (await connection.next("state")).state;
+		expect(ordinary.session.managed).toBe(false);
+		const shutdown = (request: string, revision: string) => {
+			connection.send({ type: "control", action: { op: "shutdown" }, id: "first", request, revision });
+			return connection.next("result", frame => frame.request === request);
+		};
+		expect((await shutdown("ordinary", ordinary.revision)).error).toMatch(/not started by Companion/i);
+
+		connection.session.managed = true;
+		connection.session.navigation++;
+		connection.bridge.changed();
+		const managed = (await connection.next("state", frame => frame.state.session.managed)).state;
+		expect((await shutdown("stale", ordinary.revision)).error).toMatch(/session changed/i);
+
+		// The published state is idle. The terminal starts working before it receives the click.
+		connection.session.busy = true;
+		expect((await shutdown("busy", managed.revision)).error).toMatch(/busy/i);
+		expect(closing).toBe(false);
+
+		connection.session.busy = false;
+		expect(await shutdown("close", managed.revision)).toEqual({ type: "result", id: "first", request: "close" });
+		expect(closing).toBe(true);
+	} finally {
+		connection.close();
+	}
+});
+
+it("pages an agent chat without resending its transcript on stream updates", async () => {
+	const target = "current-target";
+	const toolId = "agent-tool";
+	let messages: readonly AgentMessage[] = Array.from({ length: 205 }, (_, index): AgentMessage => ({
+		role: "user",
+		content: `Prompt ${index}`,
+		timestamp: index,
+	}));
+	const partialText = { type: "text" as const, text: "**Still working**" };
+	let partial: AgentMessage | null = assistantMessage([partialText]);
+	let projections = 0;
+	const connection = link(
+		async () => {
+			throw new Error("Unexpected main prompt");
+		},
+		{
+			controls: {
+				snapshot: () => ({
+					running: false,
+					queue: [],
+					agents: [
+						{
+							id: target,
+							chat: "logical-chat",
+							label: "Child",
+							status: "running",
+							canMessage: true,
+							canStop: true,
+							canRevive: false,
+						},
+					],
+				}),
+				async agentChat() {
+					return {
+						messages,
+						partial,
+						mask(text) {
+							projections++;
+							return text.replaceAll("MASKED_TEST_VALUE", "[hidden]");
+						},
+					};
+				},
+				async execute() {
+					throw new Error("Unexpected control action");
+				},
+				dispose() {},
+			},
+		},
+	);
+	messages = [
+		...messages,
+		assistantMessage([
+			{ type: "text", text: `**Visible Markdown** MASKED_TEST_VALUE ${connection.token}` },
+			{ type: "thinking", thinking: "private reasoning", thinkingSignature: "private signature" },
+			{ type: "toolCall", id: toolId, name: "read", arguments: { path: "private arguments" } },
+		]),
+		{
+			role: "toolResult",
+			toolCallId: toolId,
+			toolName: "read",
+			content: [{ type: "text", text: "Result MASKED_TEST_VALUE" }],
+			isError: true,
+			timestamp: 207,
+		},
+	];
+	try {
+		await connection.next("state");
+		const send = (request: string, version: string, before?: [number, number]) =>
+			connection.send({ type: "agentchat", id: "first", request, target, version, before });
+		send("latest", "");
+		const latest = await connection.next("agentchat");
+		expect(latest).toMatchObject({ id: "first", request: "latest", target, stream: "**Still working**" });
+		expect(latest.messages?.slice(-3)).toEqual([
+			{ role: "assistant", text: "**Visible Markdown** [hidden] [redacted]" },
+			{ role: "toolCall", text: "read", tool: { id: toolId, name: "read" } },
+			{ role: "toolResult", text: "Result [hidden]", tool: { id: toolId, name: "read", failed: true } },
+		]);
+		expect(JSON.stringify(latest)).not.toMatch(/private reasoning|private signature|private arguments/);
+		expect(latest.before).toBeDefined();
+
+		const count = projections;
+		send("unchanged", latest.version);
+		expect(await connection.next("agentchat")).toEqual({
+			type: "agentchat",
+			id: "first",
+			request: "unchanged",
+			target,
+			version: latest.version,
+		});
+		expect(projections).toBe(count);
+
+		// The provider may mutate the same partial text block in place.
+		partialText.text = `Finished streaming MASKED_TEST_VALUE ${connection.token.slice(0, 18)}`;
+		send("stream", latest.version);
+		const stream = await connection.next("agentchat");
+		expect(stream.stream).toBe("Finished streaming [hidden] ");
+		expect(stream.messages).toBeUndefined();
+		expect(stream.before).toBeUndefined();
+		expect(stream.version).not.toBe(latest.version);
+
+		send("older", stream.version, latest.before);
+		const older = await connection.next("agentchat");
+		expect(older.version).toBe(stream.version);
+		expect(older.stream).toBeUndefined();
+		expect(older.before).toBeUndefined();
+		expect([...older.messages!, ...latest.messages!].filter(row => row.role === "user").map(row => row.text)).toEqual(
+			Array.from({ length: 205 }, (_, index) => `Prompt ${index}`),
+		);
+
+		partial = null;
+		messages = [...messages, assistantMessage([{ type: "text", text: "Final answer" }])];
+		send("stale", stream.version, latest.before);
+		expect((await connection.next("result")).error).toMatch(/transcript changed/i);
+		send("final", stream.version);
+		const final = await connection.next("agentchat");
+		expect(final.stream).toBe("");
+		expect(final.messages?.at(-1)?.text).toBe("Final answer");
+
+		connection.send({ type: "agentchat", id: "first", request: "malformed", target, version: "", before: [1, -1] });
+		expect((await connection.next("result")).error).toMatch(/invalid/i);
+	} finally {
+		connection.close();
+	}
+});
 
 it("publishes an idle turn page on request and publishes the new live state before acknowledging a fork", async () => {
 	const target = "fixture-entry";
@@ -247,14 +429,14 @@ it("returns only safe, bounded model identifiers on demand", async () => {
 		{
 			controls: {
 				snapshot: () => ({ running: false, model: secretId, queue: [], agents: [] }),
-				*models() {
+				*models(): IterableIterator<[string, number]> {
 					modelRequests++;
-					yield secretId;
-					yield "test/private-model";
-					yield "test/model?key=fixture";
-					yield `test/${"界".repeat(170)}`;
-					yield* expected;
-					yield "test/beyond-limit";
+					yield [secretId, 1];
+					yield ["test/private-model", 2];
+					yield ["test/model?key=fixture", 3];
+					yield [`test/${"界".repeat(170)}`, 4];
+					for (const [index, id] of expected.entries()) yield [id, 32000 + index];
+					yield ["test/beyond-limit", 5];
 				},
 				execute: async () => {
 					throw new Error("Model listing must not execute a control action.");
@@ -271,7 +453,13 @@ it("returns only safe, bounded model identifiers on demand", async () => {
 		expect(modelRequests).toBe(0);
 		connection.send({ type: "models", id: "first", revision: state.revision, request: "catalog" });
 		const roster = await connection.next("completions");
-		expect(roster).toEqual({ type: "completions", id: "first", request: "catalog", items: expected });
+		expect(roster).toEqual({
+			type: "completions",
+			id: "first",
+			request: "catalog",
+			items: expected,
+			windows: expected.map((_, index) => 32000 + index),
+		});
 	} finally {
 		connection.close();
 	}
@@ -284,9 +472,14 @@ it("keeps model controls bound to the current idle session and revision", async 
 			throw new Error("Model selection must not submit input.");
 		},
 		{
+			context: () => ({ tokens: 12345, window: model === "test/demo" ? 272000 : 922000 }),
 			controls: {
 				snapshot: () => ({ running: false, model, queue: [], agents: [] }),
-				models: () => ["test/demo", "test/next"],
+				models: () =>
+					[
+						["test/demo", 272000],
+						["test/next", 922000],
+					] as const,
 				execute: async (action, verify) => {
 					verify?.();
 					if (action.op === "model" && action.target) model = action.target;
@@ -315,11 +508,13 @@ it("keeps model controls bound to the current idle session and revision", async 
 		model = "test/next";
 		const { state: updated } = await connection.next("state", frame => frame.state.controls?.model === "test/next");
 		expect(updated.revision).not.toBe(initial.revision);
+		expect(updated.context).toEqual({ tokens: 12345, window: 922000 });
 		connection.send({ type: "models", id: "first", revision: initial.revision, request: "stale-list" });
 		expect((await connection.next("result", frame => frame.request === "stale-list")).error).toMatch(/changed/i);
 		expect((await select("stale", initial.revision, "test/demo")).error).toMatch(/changed/i);
 		expect((await select("current", updated.revision, "test/demo")).error).toBeUndefined();
 		const { state: selected } = await connection.next("state", frame => frame.state.controls?.model === "test/demo");
+		expect(selected.context?.window).toBe(272000);
 		expect(selected.messages).toEqual([]);
 	} finally {
 		connection.close();
@@ -1313,7 +1508,7 @@ it("publishes context and compaction time independently without invalidating con
 		expect(compacted.revision).toBe(initial.revision);
 
 		context = { tokens: 0, window: 2048 };
-		connection.session.contextUsageRevision++;
+		connection.session.contextWindow = 2048;
 		connection.bridge.changed();
 		const { state: refreshed } = await connection.next("state");
 		expect(refreshed.context).toEqual({ tokens: 0, window: 2048 });
@@ -1336,6 +1531,7 @@ it("publishes context and compaction time independently without invalidating con
 		expect(reads).toBe(readsBeforeDeltas);
 
 		context = undefined;
+		connection.session.contextWindow = undefined;
 		connection.session.contextUsageRevision++;
 		connection.bridge.changed();
 		const { state: unavailable } = await connection.next("state");

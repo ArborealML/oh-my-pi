@@ -18,6 +18,7 @@ import { Settings } from "../../src/config/settings";
 import { ExtensionRuntime } from "../../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { AgentRegistry } from "../../src/registry/agent-registry";
+import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import { AgentSession } from "../../src/session/agent-session";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
@@ -42,7 +43,12 @@ export interface FocusSessionReport {
 /** Operations the test drives on the worker. */
 export interface FocusProbe {
 	/** Build, register, and return the key of a session homed here, over main's `registry`. */
-	open(id: string, registry: ModelRegistry, settings: Record<string, unknown>): Promise<string>;
+	open(
+		id: string,
+		registry: ModelRegistry,
+		settings: Record<string, unknown>,
+		companionSecret?: string,
+	): Promise<string>;
 	/** Prompt the session on its home thread; resolves when the run settles. */
 	prompt(id: string, text: string): Promise<void>;
 	/** Release the reply's remaining deltas. */
@@ -83,7 +89,12 @@ function zeroUsage(): AssistantMessage["usage"] {
 }
 
 /** `[hold]` streams "Hel", waits for the gate, then emits two deltas together; others answer "ok". */
-function heldStream(model: Model<Api>, context: Context, _options?: SimpleStreamOptions): AssistantMessageEventStream {
+function heldStream(
+	model: Model<Api>,
+	context: Context,
+	_options?: SimpleStreamOptions,
+	companionSecret?: string,
+): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	const lastUser = context.messages.findLast(message => message.role === "user");
 	const hold = textOf(lastUser?.content).includes("[hold]");
@@ -103,16 +114,18 @@ function heldStream(model: Model<Api>, context: Context, _options?: SimpleStream
 		partial.content.push(text);
 		stream.push({ type: "text_start", contentIndex: 0, partial });
 		if (hold) {
-			text.text = "Hel";
-			stream.push({ type: "text_delta", contentIndex: 0, delta: "Hel", partial });
+			const prefix = companionSecret ? `Working ${companionSecret.slice(0, 18)}` : "Hel";
+			const middle = companionSecret ? `${companionSecret.slice(18)} Hell` : "l";
+			text.text = prefix;
+			stream.push({ type: "text_delta", contentIndex: 0, delta: prefix, partial });
 			await gate.promise;
 			stream.push({
 				type: "text_delta",
 				contentIndex: 0,
-				delta: "l",
-				partial: { ...partial, content: [{ type: "text", text: "Hell" }] },
+				delta: middle,
+				partial: { ...partial, content: [{ type: "text", text: prefix + middle }] },
 			});
-			text.text = "Hello";
+			text.text = `${prefix}${middle}o`;
 			stream.push({ type: "text_delta", contentIndex: 0, delta: "o", partial });
 		} else {
 			text.text = "ok";
@@ -142,14 +155,16 @@ function textOf(content: unknown): string {
 }
 
 const probe: FocusProbe = {
-	open: async (id, registry, overrides) => {
+	open: async (id, registry, overrides, companionSecret) => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("bundled model missing");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Focus fixture"], tools: [] },
 			convertToLlm,
-			streamFn: heldStream,
+			streamFn: companionSecret
+				? (model, context, options) => heldStream(model, context, options, companionSecret)
+				: heldStream,
 		});
 		const sessionManager = SessionManager.inMemory();
 		const session = new AgentSession({
@@ -157,6 +172,9 @@ const probe: FocusProbe = {
 			sessionManager,
 			settings: Settings.isolated(overrides),
 			modelRegistry: registry,
+			obfuscator: companionSecret
+				? new SecretObfuscator([{ type: "plain", content: companionSecret }], "C".repeat(43))
+				: undefined,
 			extensionRunner: new ExtensionRunner([], new ExtensionRuntime(), process.cwd(), sessionManager, registry),
 			agentId: id,
 		});

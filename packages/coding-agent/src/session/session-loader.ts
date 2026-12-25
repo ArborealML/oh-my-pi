@@ -825,7 +825,7 @@ export async function loadSessionTranscriptReadOnly(
 }
 
 /** A session file's entries, migrated to the current version, legacy snapcompact frames repaired. */
-async function loadSessionEntriesReadOnly(filePath: string, storage?: SessionStorage): Promise<SessionEntry[]> {
+export async function loadSessionEntriesReadOnly(filePath: string, storage?: SessionStorage): Promise<SessionEntry[]> {
 	const entries = await loadEntriesFromFile(filePath, storage);
 	if (entries.length === 0) return [];
 	migrateToCurrentVersion(entries);

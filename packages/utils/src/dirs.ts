@@ -722,11 +722,13 @@ export function __saveDirsForTests(): () => void {
 	const savedProfile = activeProfile;
 	const savedDirs = dirs;
 	const savedPreProfileAgentDirEnv = preProfileAgentDirEnv;
+	const savedSessionsScope = sessionsScope;
 	const savedEnv = AGENT_DIR_ENV_KEYS.map(key => [key, process.env[key]] as const);
 	return () => {
 		activeProfile = savedProfile;
 		dirs = savedDirs;
 		preProfileAgentDirEnv = savedPreProfileAgentDirEnv;
+		sessionsScope = savedSessionsScope;
 		for (const [key, value] of savedEnv) {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
@@ -1192,6 +1194,7 @@ export function getForeignConfigReviewedPath(agentDir?: string): string {
 
 /** Get the path to history.db (SQLite database for session history). */
 export function getHistoryDbPath(agentDir?: string): string {
+	if (sessionsScope?.agentDir === (agentDir ?? dirs.agentDir)) return sessionsScope.history;
 	return dirs.agentSubdir(agentDir, "history.db", "data");
 }
 
@@ -1257,9 +1260,28 @@ export function getPredictStateDir(agentDir: string | undefined, method: string)
 	return stateDir;
 }
 
+let sessionsScope: { agentDir: string; root: string; history: string } | undefined;
+
+/** The private store does not change which configuration or extensions the profile loads. */
+export function getCompanionSessionsDir(agentDir = dirs.agentDir): string {
+	return path.join(agentDir, "companion", "sessions");
+}
+
+/** Bind this process to the private store after the managed launcher validates it. */
+export function setCompanionSessionsScope(): void {
+	const root = getCompanionSessionsDir();
+	sessionsScope = { agentDir: dirs.agentDir, root, history: path.join(path.dirname(root), "history.db") };
+}
+
+/** Get the profile's ordinary sessions directory, without any process-local store scope. */
+export function getProfileSessionsDir(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, "sessions", "data");
+}
+
 /** Get the sessions directory (~/.omp/agent/sessions). */
 export function getSessionsDir(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, "sessions", "data");
+	if (sessionsScope?.agentDir === (agentDir ?? dirs.agentDir)) return sessionsScope.root;
+	return getProfileSessionsDir(agentDir);
 }
 
 /** Get the content-addressed blob store directory (~/.omp/agent/blobs). */

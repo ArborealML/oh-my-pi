@@ -268,6 +268,31 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(transcript).toContain("steer from the composer");
 	});
 
+	it("redacts the child's own secret in Companion partial and final replies without watching the terminal view", async () => {
+		const probe = await startWorker();
+		const secret = "agent-private-companion-fixture-value";
+		await probe.open("W1", await mainRegistry(), {}, secret);
+		const remote = mirrorOf("W1");
+		const running = probe.prompt("W1", "[hold] worker companion transcript");
+		let version = "";
+		try {
+			await waitFor(async () => {
+				const page = await remote.companionChat({ version });
+				version = page.version;
+				if (!page.stream?.includes("Working")) return false;
+				expect(page.stream).not.toContain(secret.slice(0, 18));
+				return true;
+			});
+		} finally {
+			await probe.release();
+			await running;
+		}
+		const complete = await remote.companionChat({ version });
+		expect(complete.stream).toBe("");
+		expect(complete.messages?.at(-1)?.text).toContain("Hello");
+		expect(JSON.stringify(complete)).not.toContain(secret);
+	});
+
 	it("refocuses with the entries the worker appended while unwatched, without re-sending the earlier ones", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), {});

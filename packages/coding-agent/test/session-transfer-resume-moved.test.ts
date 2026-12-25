@@ -13,7 +13,7 @@ import {
 	markSessionMoved,
 	SESSION_TRANSFER_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { getCompanionSessionsDir, getSessionsDir, setCompanionSessionsScope } from "@oh-my-pi/pi-utils/dirs";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
@@ -51,6 +51,70 @@ describe("resuming a session that moved away", () => {
 		expect(lastSessionTransfer(await loadEntriesFromFile(file))?.kind).toBe("departed");
 
 		expect((await resume(forkFile)).getSessionFile()).toBe(forkFile);
+	});
+
+	it("copies an open legacy session to the private store without changing or claiming its journal", async () => {
+		const legacyRoot = getSessionsDir();
+		const legacyStorage = new FileSessionStorage(legacyRoot);
+		const legacy = SessionManager.create(dirs.cwd, undefined, legacyStorage);
+		legacy.appendMessage({ role: "user", content: "legacy conversation", timestamp: 1 });
+		legacy.appendMessage(makeAssistantMessage());
+		await legacy.ensureOnDisk();
+
+		const root = getCompanionSessionsDir();
+		const owners = path.join(root, ".companion-owners");
+		fs.mkdirSync(owners, { recursive: true, mode: 0o700 });
+		setCompanionSessionsScope();
+		const storage = new FileSessionStorage(root);
+		const file = legacy.getSessionFile()!;
+		const before = await Bun.file(file).bytes();
+		const identity = (dir: string) => {
+			const stat = fs.statSync(dir, { bigint: true });
+			return `${stat.dev}:${stat.ino}`;
+		};
+		const stat = fs.statSync(file, { bigint: true });
+		const ctx = {
+			omp: fs.realpathSync(process.execPath),
+			profile: dirs.dir,
+			profileName: undefined,
+			cwd: dirs.cwd,
+			root,
+			owners,
+			bucket: path.join(root, path.basename(path.dirname(file))),
+			context: [dirs.dir, dirs.cwd, root, owners].map(identity).join(":"),
+			forkSource: { root: legacyRoot, identity: identity(legacyRoot) },
+			source: { cwd: dirs.cwd, root: legacyRoot, bucket: path.dirname(file) },
+		};
+		const request = {
+			op: "fork" as const,
+			id: legacy.getSessionId(),
+			revision: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+		};
+		try {
+			const { manager } = await prepareCompanionLaunch(ctx, request, storage);
+			try {
+				const fork = manager.getSessionFile()!;
+				expect(path.dirname(fork)).toBe(ctx.bucket);
+				expect(manager.getHeader()?.parentSession).toBe(request.id);
+				expect(manager.getEntries()).toContainEqual(
+					expect.objectContaining({ message: expect.objectContaining({ content: "legacy conversation" }) }),
+				);
+				expect(await Bun.file(file).bytes()).toEqual(before);
+				expect(fs.existsSync(path.join(legacyRoot, ".companion-owners"))).toBe(false);
+
+				const alias = path.join(dirs.dir, "private-alias.jsonl");
+				fs.symlinkSync(fork, alias);
+				expect(() => legacyStorage.claimSession(manager.getSessionId(), alias)).toThrow(
+					/different Companion store/i,
+				);
+			} finally {
+				await manager.close();
+			}
+			fs.appendFileSync(file, "\n");
+			await expect(prepareCompanionLaunch(ctx, request, storage)).rejects.toThrow(/saved session changed/i);
+		} finally {
+			await legacy.close();
+		}
 	});
 
 	it("refuses a moved-away managed resume but lets an explicit fork keep working", async () => {

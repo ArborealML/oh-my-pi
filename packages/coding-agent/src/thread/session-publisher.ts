@@ -58,6 +58,8 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../capability/rule";
 import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
+import { type AgentChatPage, type AgentChatQuery, CompanionAgentChat } from "../modes/companion-bridge";
+import { LiveAgentChatMessages, outputMask, outputMaskKey } from "../modes/companion-controls";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { AgentViewToolSchema, ToolExecutionUpdateEvent } from "../session/agent-session-handle";
@@ -218,6 +220,7 @@ export class SessionPublisher {
 	/** Streaming assistant message main last received in an event (this watch); updates patch it. */
 	#streamBase: AgentMessage | undefined;
 	readonly #toolBases = new Map<string, ToolExecutionUpdateEvent>();
+	#companionChat?: { page: CompanionAgentChat; messages: LiveAgentChatMessages };
 	#streamEvents: SessionEventFrame[] | undefined;
 	#streamImmediate: NodeJS.Immediate | undefined;
 	readonly #gate: QueuedMessageGate;
@@ -269,6 +272,23 @@ export class SessionPublisher {
 		this.#unsubscribeSpeculationState = session.subscribeSpeculationState(() => this.schedule());
 		this.#unsubscribeRequests = session.requests.subscribe(trace => this.#onRequestBegin(trace));
 		session.addDisposer(() => this.close());
+	}
+
+	companionChat(query: AgentChatQuery): AgentChatPage {
+		const chat = (this.#companionChat ??= { page: new CompanionAgentChat(), messages: new LiveAgentChatMessages() });
+		const { session } = this;
+		const agent = session.obfuscator;
+		return chat.page.read(
+			query,
+			{
+				messages: chat.messages.read(session),
+				partial: session.agent.state.streamMessage,
+				agentMaskKey: outputMaskKey(agent),
+				mask: (text, streaming) => outputMask(agent, text, streaming),
+			},
+			process.env.OMP_BRIDGE_TOKEN,
+			true,
+		);
 	}
 
 	/** Post any state change now instead of at the end of the microtask. */
@@ -758,6 +778,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	reloadContext: (publisher, keepCache) => settle(publisher, publisher.session.reloadContext(keepCache)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),
+	companionChat: (publisher, query) => publisher.companionChat(query),
 	settleInFlightMessagePersistence: async publisher =>
 		settle(publisher, publisher.session.settleInFlightMessagePersistence()),
 	setThinkingLevel: (publisher, level, persist) => {

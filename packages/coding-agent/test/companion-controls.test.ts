@@ -10,9 +10,11 @@ import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveMode } from "../src/modes/interactive-mode";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "../src/modes/types";
 import { AgentRegistry } from "../src/registry/agent-registry";
+import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { AgentSession } from "../src/session/agent-session";
 import type { AgentSessionHandle } from "../src/session/agent-session-handle";
 import { AuthStorage } from "../src/session/auth-storage";
+import { CURRENT_SESSION_VERSION } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
 import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
@@ -104,8 +106,8 @@ it("selects only an exact, unambiguous session model without changing the defaul
 	using dir = TempDir.createSync("omp-companion-model-");
 	const authStorage = await AuthStorage.create(":memory:");
 	using _auth = { [Symbol.dispose]: () => authStorage.close() };
-	const first = testModel({ id: "demo" });
-	const second = testModel({ id: "publisher/demo" });
+	const first = { ...testModel({ id: "demo" }), contextWindow: 272000 };
+	const second = { ...testModel({ id: "publisher/demo" }), contextWindow: 922000 };
 	const ambiguous = testModel({ id: "ambiguous" });
 	const ambiguousVariant = { ...ambiguous, baseUrl: "https://variant.invalid/v1" };
 	const settings = Settings.isolated();
@@ -125,7 +127,10 @@ it("selects only an exact, unambiguous session model without changing the defaul
 	const controls = createCompanionControls(mode as unknown as InteractiveMode, { terminalOnly: () => false });
 	controlsToDispose.push(controls);
 
-	expect([...controls.models!()]).toEqual(["test/demo", "test/publisher/demo"]);
+	expect([...controls.models!()]).toEqual([
+		["test/demo", 272000],
+		["test/publisher/demo", 922000],
+	]);
 	for (const target of ["test/ambiguous", "publisher/demo"]) {
 		await expect(controls.execute({ op: "model", target })).rejects.toThrow("not available");
 	}
@@ -190,6 +195,39 @@ it("does not let a stale Stop target a same-name revived agent", async () => {
 	expect(controls.snapshot().agents[0]!.id).not.toBe(target);
 });
 
+it("keeps an open chat through kill and revival but rejects retired target IDs and same-name replacements", async () => {
+	const { controls, manager } = fixture();
+	const registry = AgentRegistry.global();
+	const original = registry.register({
+		id: "reader",
+		displayName: "Reader",
+		kind: "sub",
+		status: "parked",
+		session: null,
+		sessionFile: "/registered-reader.jsonl",
+		history: { rootSessionId: "current-root" },
+	});
+	const first = controls.snapshot().agents[0]!;
+	expect(first.chat).toBeDefined();
+	registry.setStatus(original.id, "aborted", original);
+	const killed = controls.snapshot().agents[0]!;
+	expect(killed.id).not.toBe(first.id);
+	expect(killed.chat).toBe(first.chat);
+	registry.reopen(original.id, original);
+	const revived = controls.snapshot().agents[0]!;
+	expect(revived.id).not.toBe(killed.id);
+	expect(revived.chat).toBe(first.chat);
+	await expect(controls.agentChat!(killed.id, () => {})).rejects.toThrow("agent changed");
+	await expect(controls.agentChat!(first.chat!, () => {})).rejects.toThrow("agent changed");
+	manager.branchNavigationRevision++;
+	expect(controls.snapshot().agents[0]!.chat).toBe(first.chat);
+
+	register(original.id, null, "parked");
+	const replacement = controls.snapshot().agents[0]!;
+	expect(replacement.chat).not.toBe(first.chat);
+	await expect(controls.agentChat!(revived.id, () => {})).rejects.toThrow("agent changed");
+});
+
 it("retires a parked target even when it wakes and parks between snapshots", async () => {
 	const { controls } = fixture();
 	const ref = register("reader", null, "parked");
@@ -251,6 +289,77 @@ it("inspects visible agent messages, masking the link token and excluding other 
 	expect(controls.snapshot().inspection).toBeUndefined();
 });
 
+it("uses both the subagent and parent redactors for chat", async () => {
+	const { controls, mode } = fixture();
+	const agentSecret = "agent-specific-value";
+	const parentSecret = "parent-specific-value";
+	const key = "C".repeat(43);
+	const agentMask = new SecretObfuscator([{ type: "plain", content: agentSecret }], key);
+	const parentMask = new SecretObfuscator([{ type: "plain", content: parentSecret }], key);
+	Object.assign(mode.session, { obfuscator: parentMask });
+	register("reader", {
+		obfuscator: agentMask,
+		messages: [userMessage(`Visible ${agentSecret} ${parentSecret}`)],
+	} as unknown as AgentSessionHandle);
+	const target = controls.snapshot().agents[0]!.id;
+	const source = await controls.agentChat!(target, () => {});
+	if (!("messages" in source) || source.messages[0]?.role !== "user") throw new Error("Expected a live child prompt");
+	const text = source.mask(String(source.messages[0].content));
+	expect(text).toStartWith("Visible ");
+	expect(text).not.toContain(agentSecret);
+	expect(text).not.toContain(parentSecret);
+});
+
+it("refreshes a parked chat when its registered transcript grows without reviving the subagent", async () => {
+	using dir = TempDir.createSync("omp-companion-agent-history-");
+	const { controls } = fixture();
+	const file = dir.join("reader.jsonl");
+	const ref = AgentRegistry.global().register({
+		id: "reader",
+		displayName: "Reader",
+		kind: "sub",
+		session: null,
+		status: "parked",
+		sessionFile: file,
+		history: { rootSessionId: "current-root" },
+	});
+	const header = {
+		type: "session",
+		version: CURRENT_SESSION_VERSION,
+		id: "reader-session",
+		timestamp: "2026-12-22T00:00:00Z",
+		cwd: dir.join("."),
+	};
+	const initial = {
+		type: "message",
+		id: "first",
+		parentId: null,
+		timestamp: "2026-12-22T00:00:00Z",
+		message: userMessage("First prompt"),
+	};
+	const first = `${JSON.stringify(header)}\n${JSON.stringify(initial)}\n`;
+	await Bun.write(file, first);
+	const target = controls.snapshot().agents[0]!.id;
+	const read = async () => {
+		const source = await controls.agentChat!(target, () => {});
+		if (!("messages" in source)) throw new Error("Expected a parked transcript");
+		return source.messages;
+	};
+	expect(await read()).toMatchObject([initial.message]);
+
+	const later = {
+		type: "message",
+		id: "second",
+		parentId: "first",
+		timestamp: "2026-12-22T00:00:01Z",
+		message: { ...userMessage("Second prompt"), timestamp: 2 },
+	};
+	await Bun.write(file, `${first}${JSON.stringify(later)}\n`);
+	expect(await read()).toMatchObject([initial.message, later.message]);
+	expect(ref.session).toBeNull();
+	expect(controls.snapshot().agents[0]!.id).toBe(target);
+});
+
 it("inspects the Collab transcript but refuses mutations through its name-only mirror", async () => {
 	const registry = new AgentRegistry();
 	registry.register({ id: "host-agent", displayName: "Host agent", kind: "sub", session: null });
@@ -273,7 +382,9 @@ it("inspects the Collab transcript but refuses mutations through its name-only m
 			},
 		} as unknown as CollabGuestLink,
 	});
-	const target = controls.snapshot().agents[0]!.id;
+	const agent = controls.snapshot().agents[0]!;
+	expect(agent.chat).toBeUndefined();
+	const target = agent.id;
 	await expect(controls.execute({ op: "stop", target })).rejects.toThrow("Collab host terminal");
 	await controls.execute({ op: "inspect", target });
 	expect(controls.snapshot().inspection?.text).toBe("You: Visible on the host");

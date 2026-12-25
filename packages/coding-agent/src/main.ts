@@ -692,7 +692,7 @@ async function runInteractiveMode(
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
 	companion?: { token: string; port: string | undefined },
-	companionReady?: (manager: SessionManager) => void,
+	managed?: RunRootCommandDependencies["companionLaunch"],
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -746,7 +746,7 @@ async function runInteractiveMode(
 			await setupWizard.markSetupWizardComplete(settings);
 		}
 		const playStartupSplash = showStartupSplash && setupScenes.length === 0;
-		const offersStartupWorktree = !companionReady && !resuming && joinLink === undefined;
+		const offersStartupWorktree = !managed && !resuming && joinLink === undefined;
 		const foreignConfigTools = await pendingForeignConfigMigration([
 			settings.getGlobalSettings(),
 			settings.getProjectSettings(),
@@ -775,7 +775,8 @@ async function runInteractiveMode(
 				clearInitialTerminalHistory: true,
 				autoStartCollab: joinLink === undefined,
 				companion,
-				companionReady: companionReady && (() => companionReady(session.sessionManager)),
+				companionReady: managed && (() => managed.ready(session.sessionManager)),
+				companionManaged: managed && (() => managed.matches(session.sessionManager)),
 				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
 				// Setup scenes, the startup worktree question and the foreign-config offer wait on
 				// the user before any prompt runs, so they keep the boot `idle`.
@@ -1731,7 +1732,13 @@ export async function buildSessionOptions(
 }
 
 export interface RunRootCommandDependencies {
-	companionLaunch?: { manager: SessionManager; resumed: boolean; ready: (manager: SessionManager) => void };
+	companionLaunch?: {
+		manager: SessionManager;
+		resumed: boolean;
+		bridge: { token: string; port: string | undefined };
+		matches: (manager: SessionManager) => boolean;
+		ready: (manager: SessionManager) => void;
+	};
 	createAgentSession?: typeof createAgentSession;
 	discoverAuthStorage?: typeof discoverAuthStorage;
 	selectSession?: SessionPicker;
@@ -1858,7 +1865,7 @@ export async function runRootCommand(
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
 		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
-		const companion = isInteractive ? interactiveCompanion(notifs) : undefined;
+		const companion = isInteractive ? (deps.companionLaunch?.bridge ?? interactiveCompanion(notifs)) : undefined;
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
@@ -2704,7 +2711,7 @@ export async function runRootCommand(
 					modelFallbackMessage,
 					initialAudios,
 					companion,
-					deps.companionLaunch?.ready,
+					deps.companionLaunch,
 				);
 			} finally {
 				startupLease?.dispose();

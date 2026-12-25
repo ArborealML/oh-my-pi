@@ -25,6 +25,7 @@ import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
+import type { AgentChatPage, AgentChatQuery } from "../modes/companion-bridge";
 import type { TodoPhase } from "../tools/details/todo";
 import type { AsyncJobManagerApi } from "../async";
 import type { AgentRegistryApi } from "../registry/agent-registry";
@@ -436,6 +437,8 @@ export type SessionHostProtocol = {
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
+	/** Project the Companion transcript with the agent's own redactor before sending it to main. */
+	companionChat: RpcMethod<[query: AgentChatQuery], AgentChatPage>;
 	settleInFlightMessagePersistence: RpcMethod<[], void>;
 	setThinkingLevel: RpcMethod<[level: ConfiguredThinkingLevel | undefined, persist?: boolean], void>;
 	/**

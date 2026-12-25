@@ -45,6 +45,7 @@ const ELLIPSIS = "…";
 const TRANSCRIPT_OMITTED = "Earlier live transcript omitted.";
 const CHAT_PAGE_BYTES = SNAPSHOT_TEXT_BYTES - TRANSCRIPT_OMITTED.length;
 const TERMINAL_DIALOG_NOTICE = "Finish the open dialog in the terminal.";
+const MAX_AGENT_CHAT_CACHE = 4;
 
 interface ToolMetadata {
 	id: string;
@@ -84,12 +85,14 @@ interface SessionView {
 	id: string;
 	title: string;
 	project: string;
+	managed?: boolean;
 	busy: boolean;
 	terminalOnly: boolean;
 	transitioning: boolean;
 	transcriptEpoch: number;
 	navigation: number;
 	contextUsageRevision?: number;
+	contextWindow?: number;
 	messages: readonly AgentMessage[];
 	partial: AgentMessage | null;
 }
@@ -107,11 +110,13 @@ interface CompanionHost {
 	todos?(): readonly TodoPhase[];
 	commands(): Iterable<string>;
 	submit(text: string, sessionId: string, images?: ImageContent[], files?: readonly CompanionFile[]): Promise<void>;
+	shutdown?(receipt: () => boolean): void;
 	mask(text: string): string;
 }
 
 type Action = { id: string; request: string } & (
 	| { type: "history"; branch: string; before: Cursor }
+	| { type: "agentchat"; target?: string; query?: AgentChatQuery }
 	| { type: "turns"; revision: string; before?: string }
 	| { type: "turnControl"; revision: string; action?: CompanionTurnAction }
 	| { type: "submit"; text: string; revision: string; images?: unknown; files?: unknown }
@@ -123,7 +128,8 @@ type Action = { id: string; request: string } & (
 				| ControlAction
 				| DialogAction
 				| { op: "notify"; policy: CompanionAlertPolicy }
-				| { op: "reply"; target: string; text: string };
+				| { op: "reply"; target: string; text: string }
+				| { op: "shutdown" };
 	  }
 	| { type: "complete"; revision: string; text: string }
 	| { type: "models"; revision: string }
@@ -151,6 +157,31 @@ interface Dialog {
 // Source message count and number of rows already consumed from its tail.
 // One assistant message can span a page boundary between parallel tools.
 type Cursor = [number, number];
+
+export interface AgentChatQuery {
+	version: string;
+	before?: Cursor;
+}
+
+export interface AgentChatPage extends AgentChatQuery {
+	messages?: Message[];
+	stream?: string;
+}
+
+export interface AgentChatTranscript {
+	messages: readonly AgentMessage[];
+	partial: AgentMessage | null;
+	agentMaskKey?: object;
+	parentMaskKey?: object;
+	mask(text: string, streaming?: boolean): string;
+}
+
+export interface RemoteAgentChatTranscript {
+	parentMaskKey?: object;
+	mask(text: string, streaming?: boolean): string;
+	remote(query: AgentChatQuery): Promise<AgentChatPage>;
+}
+
 interface History {
 	before: Cursor;
 	positions: Cursor[];
@@ -173,6 +204,7 @@ interface SentView {
 	id: string;
 	title: string;
 	project: string;
+	managed: boolean;
 	busy: boolean;
 	messages: Message[];
 	todos?: Todo[];
@@ -244,6 +276,8 @@ export class CompanionBridge {
 	#sourceLength = 0;
 	#partial: AgentMessage | null = null;
 	#streamDirty = true;
+	#transcript = new TranscriptProjection(text => this.#masked(text));
+	#agentChats = new Map<string, CompanionAgentChat>();
 
 	constructor(
 		private readonly options: CompanionOptions,
@@ -272,6 +306,7 @@ export class CompanionBridge {
 	close(): void {
 		this.#closed = true;
 		this.host.controls?.dispose();
+		this.#agentChats.clear();
 		clearTimeout(this.#retryTimer);
 		clearTimeout(this.#dialTimer);
 		clearTimeout(this.#flushTimer);
@@ -449,23 +484,25 @@ export class CompanionBridge {
 		this.#retryTimer = setTimeout(() => this.#connect(), ms * (0.8 + Math.random() * 0.2)).unref();
 	}
 
-	#send(socket: WebSocket | undefined, frame: object): void {
-		if (!socket || this.#socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+	#send(socket: WebSocket | undefined, frame: object): boolean {
+		if (!socket || this.#socket !== socket || socket.readyState !== WebSocket.OPEN) return false;
 		try {
 			const payload = JSON.stringify(frame);
 			const bytes = Buffer.byteLength(payload);
 			if (bytes > FRAME_BYTES) {
 				socket.close(1009, "Companion frame exceeds the 16 MiB limit");
-				return;
+				return false;
 			}
 			// Count the next frame as well as the queued frames on a stalled connection.
 			if (socket.bufferedAmount + bytes > FRAME_BYTES) {
 				socket.close(1008, "Companion link is not reading frames");
-				return;
+				return false;
 			}
 			socket.send(payload);
+			return true;
 		} catch {
 			socket.close();
+			return false;
 		}
 	}
 
@@ -593,6 +630,15 @@ export class CompanionBridge {
 		if (view.busy || this.#submitting) throw new Error("The session is busy.");
 	}
 
+	#hasPendingManagedWork(controls: ControlState | undefined): boolean {
+		return (
+			this.#controlling ||
+			!!controls?.running ||
+			!!controls?.queue.length ||
+			!!controls?.agents.some(agent => agent.status === "running")
+		);
+	}
+
 	async #control(
 		socket: WebSocket,
 		command: Extract<Action, { type: "control" | "complete" | "models" }>,
@@ -621,12 +667,14 @@ export class CompanionBridge {
 			if (this.#controlling) throw new Error("Another control action is pending.");
 			if (!controls.models) throw new Error("Model selection is not available for this session.");
 			const items: string[] = [];
-			for (const item of controls.models()) {
+			const windows: number[] = [];
+			for (const [item, window] of controls.models()) {
 				if (!this.#safeModelId(item)) continue;
 				items.push(item);
+				windows.push(Number.isSafeInteger(window) && window > 0 ? window : 0);
 				if (items.length === MAX_MODELS) break;
 			}
-			this.#send(socket, { type: "completions", id: view.id, request: command.request, items });
+			this.#send(socket, { type: "completions", id: view.id, request: command.request, items, windows });
 			return true;
 		}
 		if (command.type === "complete") {
@@ -665,6 +713,20 @@ export class CompanionBridge {
 			return false;
 		}
 		const action = command.action;
+		if (action.op === "shutdown") {
+			const current = verify();
+			if (!current.managed || !this.#last?.managed || !this.host.shutdown)
+				throw new Error("This session was not started by Companion.");
+			this.#verifyModelIdle(current);
+			if (this.#hasPendingManagedWork(this.#controls)) throw new Error("The session is busy.");
+			this.host.shutdown(() => {
+				if (!this.#send(socket, { type: "result", request: command.request, id: view.id })) return false;
+				this.#generation++;
+				this.changed();
+				return true;
+			});
+			return true;
+		}
 		const input = action.op === "steer" || action.op === "followUp";
 		const queueAction = action.op === "cancelQueued" || action.op === "editQueued";
 		if ((input || queueAction || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
@@ -809,7 +871,7 @@ export class CompanionBridge {
 				const source = this.host.history?.() ?? view.messages;
 				if (action.before[0] > source.length) error = "The session history changed.";
 				else {
-					const page = this.#snapshotMessages(source, action.before);
+					const page = this.#transcript.snapshot(source, action.before);
 					this.#send(socket, {
 						type: "history",
 						id: view.id,
@@ -819,6 +881,13 @@ export class CompanionBridge {
 					});
 					return;
 				}
+			}
+		} else if (action.type === "agentchat") {
+			try {
+				await this.#receiveAgentChat(socket, action, view);
+				return;
+			} catch (cause) {
+				error = this.#text(cause instanceof Error ? cause.message : "The agent transcript could not be read.");
 			}
 		} else if (action.type === "turns" || action.type === "turnControl") {
 			try {
@@ -909,6 +978,44 @@ export class CompanionBridge {
 		this.#send(socket, { type: "result", request: action.request, id: action.id, error });
 	}
 
+	async #receiveAgentChat(
+		socket: WebSocket,
+		action: Extract<Action, { type: "agentchat" }>,
+		view: SessionView,
+	): Promise<void> {
+		const controls = this.host.controls;
+		const { target, query } = action;
+		if (!target || !query) throw new Error("That agent transcript request is invalid.");
+		if (this.#starting || !controls?.agentChat) throw new Error("Agent chats are not ready.");
+		const branch = this.#branch(view);
+		const verify = () => {
+			const current = this.host.view();
+			if (
+				this.#socket !== socket ||
+				socket.readyState !== WebSocket.OPEN ||
+				current.transitioning ||
+				view.id !== current.id ||
+				branch !== this.#branch(current)
+			) {
+				throw new Error("The session changed. Open the agent chat again.");
+			}
+		};
+		const source = await controls.agentChat(target, verify);
+		let chat = this.#agentChats.get(target);
+		if (chat) this.#agentChats.delete(target);
+		else chat = new CompanionAgentChat();
+		this.#agentChats.set(target, chat);
+		if (this.#agentChats.size > MAX_AGENT_CHAT_CACHE) {
+			this.#agentChats.delete(this.#agentChats.keys().next().value!);
+		}
+		const page =
+			"remote" in source
+				? await chat.readRemote(query, source, this.options.token)
+				: chat.read(query, source, this.options.token);
+		verify();
+		this.#send(socket, { type: "agentchat", id: view.id, request: action.request, target, ...page });
+	}
+
 	#flush(): void {
 		const socket = this.#socket;
 		if (socket?.readyState !== WebSocket.OPEN) return;
@@ -949,7 +1056,7 @@ export class CompanionBridge {
 			this.#sourceLength = view.messages.length;
 			this.#sourceTail = view.messages.at(-1);
 			this.#transcriptDirty = false;
-			({ messages, history } = this.#snapshotMessages(this.host.history?.() ?? view.messages));
+			({ messages, history } = this.#transcript.snapshot(this.host.history?.() ?? view.messages));
 			// Older clients do not know how to request the preceding window.
 			if (history.before[0]) messages.unshift({ role: "custom", text: TRANSCRIPT_OMITTED });
 		}
@@ -963,6 +1070,8 @@ export class CompanionBridge {
 			transcriptChanged ||
 			previous?.branch !== branch ||
 			previous?.compactedAt !== compactedAt ||
+			previous?.controls?.model !== controls?.model ||
+			(view.contextWindow !== undefined && previous?.context?.window !== view.contextWindow) ||
 			previous?.contextUsageRevision !== view.contextUsageRevision
 		) {
 			this.#contextDirty = false;
@@ -976,7 +1085,7 @@ export class CompanionBridge {
 		if (switched || this.#streamDirty || this.#partial !== view.partial) {
 			this.#streamDirty = false;
 			this.#partial = view.partial;
-			stream = view.partial?.role === "assistant" ? this.#chatText(view.partial.content) : "";
+			stream = view.partial?.role === "assistant" ? this.#transcript.chatText(view.partial.content) : "";
 			if (Buffer.byteLength(stream) > CHAT_PAGE_BYTES) {
 				stream = `Earlier text will be available when the reply finishes.\n\n${truncateTailBytes(stream, CHAT_PAGE_BYTES - 64).text}`;
 			}
@@ -997,7 +1106,15 @@ export class CompanionBridge {
 			id: view.id,
 			title: this.#text(view.title),
 			project: this.#text(view.project),
-			busy: this.#starting || view.busy || this.#submitting || terminalOnly || !!decision || !!dialog,
+			managed: view.managed === true,
+			busy:
+				this.#starting ||
+				view.busy ||
+				this.#submitting ||
+				terminalOnly ||
+				!!decision ||
+				!!dialog ||
+				(view.managed === true && this.#hasPendingManagedWork(controls)),
 			messages,
 			history,
 			todos,
@@ -1020,6 +1137,7 @@ export class CompanionBridge {
 			previous.policy !== next.policy ||
 			previous.title !== next.title ||
 			previous.project !== next.project ||
+			previous.managed !== next.managed ||
 			previous.busy !== next.busy ||
 			previous.messages !== messages ||
 			previous.todos !== todos ||
@@ -1033,7 +1151,7 @@ export class CompanionBridge {
 			previous.context?.window !== context?.window ||
 			previous.compactedAt !== compactedAt
 		) {
-			const { id, title, project, busy } = next;
+			const { id, title, project, busy, managed } = next;
 			this.#send(socket, {
 				type: "state",
 				state: {
@@ -1041,7 +1159,7 @@ export class CompanionBridge {
 					branch: next.branch,
 					controls,
 					policy: next.policy,
-					session: { id, title, project, busy, live: true },
+					session: { id, title, project, busy, managed, live: true },
 					messages,
 					history,
 					imageRoot: this.host.imageRoot?.(),
@@ -1087,7 +1205,157 @@ export class CompanionBridge {
 		return todos;
 	}
 
-	#snapshotMessages(
+	#masked(text: string): string {
+		return this.host.mask(sanitizeText(text).replaceAll(this.options.token, "[redacted]"));
+	}
+
+	#safeModelId(id: string): boolean {
+		return id.length <= MODEL_ID_BYTES && MODEL_ID.test(id) && this.#decisionText(id, MODEL_ID_BYTES) === id;
+	}
+
+	#decisionText(text: string, bytes: number): string | undefined {
+		return visibleIdentity(text, bytes, value => this.#masked(value));
+	}
+
+	#text(raw: string, bytes = MESSAGE_BYTES): string {
+		return boundedText(raw, bytes, value => this.#masked(value));
+	}
+}
+
+/** A latest page and an independently changing assistant stream, bound to one agent generation. */
+export class CompanionAgentChat {
+	#messages?: readonly AgentMessage[];
+	#agentMaskKey?: object;
+	#parentMaskKey?: object;
+	#page?: { messages: Message[]; history: History };
+	#pageVersion = "";
+	#streamVersion = "";
+	#stream = "";
+	#streamParts: string[] = [];
+	#cursors = new Set<string>();
+	#remoteVersionPrefix = "";
+
+	read(query: AgentChatQuery, source: AgentChatTranscript, token?: string, beforeParentMask = false): AgentChatPage {
+		const changedMask = source.agentMaskKey !== this.#agentMaskKey || source.parentMaskKey !== this.#parentMaskKey;
+		const changed = !this.#page || changedMask || source.messages !== this.#messages;
+		const separator = query.version.indexOf(":");
+		const samePage = !changed && separator >= 0 && query.version.slice(0, separator) === this.#pageVersion;
+		const mask = (raw: string, streaming = false) => {
+			const clean = withoutBearerToken(sanitizeText(raw), token, streaming);
+			return sanitizeText(withoutBearerToken(source.mask(clean, streaming), token));
+		};
+		let projection: TranscriptProjection | undefined;
+		if (query.before) {
+			if (changed || !samePage || !this.#cursors.has(query.before.join(":")))
+				throw new Error("The agent transcript changed. Refresh it before loading earlier messages.");
+			const page = new TranscriptProjection(mask, true, beforeParentMask).snapshot(source.messages, query.before);
+			return { version: query.version, messages: page.messages, before: this.#rememberCursor(page.history.before) };
+		}
+		if (changed) {
+			this.#messages = source.messages;
+			this.#agentMaskKey = source.agentMaskKey;
+			this.#parentMaskKey = source.parentMaskKey;
+			this.#pageVersion = crypto.randomUUID();
+			this.#cursors.clear();
+			projection = new TranscriptProjection(mask, true, beforeParentMask);
+			this.#page = projection.snapshot(source.messages);
+		}
+		const content = source.partial?.role === "assistant" ? source.partial.content : undefined;
+		const streamParts = this.#streamParts;
+		let index = 0;
+		let changedStream = changedMask;
+		if (content) {
+			for (const part of content) {
+				if (part.type !== "text" || !part.text) continue;
+				if (streamParts[index] !== part.text) {
+					changedStream = true;
+					streamParts[index] = part.text;
+				}
+				index++;
+			}
+		}
+		if (streamParts.length !== index) {
+			changedStream = true;
+			streamParts.length = index;
+		}
+		if (!this.#streamVersion || changedStream) {
+			let stream = "";
+			if (content) {
+				projection ??= new TranscriptProjection(mask, true, beforeParentMask);
+				stream = projection.chatText(content, text => mask(text, true));
+				if (Buffer.byteLength(stream) > CHAT_PAGE_BYTES) {
+					stream = beforeParentMask
+						? ELLIPSIS
+						: `Earlier text will be available when the reply finishes.\n\n${truncateTailBytes(stream, CHAT_PAGE_BYTES - 64).text}`;
+				}
+			}
+			if (!this.#streamVersion || stream !== this.#stream) {
+				this.#stream = stream;
+				this.#streamVersion = crypto.randomUUID();
+			}
+		}
+		const page = !samePage ? this.#page : undefined;
+		return {
+			version: `${this.#pageVersion}:${this.#streamVersion}`,
+			messages: page?.messages,
+			before: page && this.#rememberCursor(page.history.before),
+			stream:
+				separator >= 0 && query.version.slice(separator + 1) === this.#streamVersion ? undefined : this.#stream,
+		};
+	}
+
+	async readRemote(query: AgentChatQuery, source: RemoteAgentChatTranscript, token: string): Promise<AgentChatPage> {
+		// A parent's redaction policy can change independently of the worker's.
+		if (!this.#remoteVersionPrefix || source.parentMaskKey !== this.#parentMaskKey) {
+			this.#parentMaskKey = source.parentMaskKey;
+			this.#remoteVersionPrefix = `${crypto.randomUUID()}:`;
+		}
+		const prefix = this.#remoteVersionPrefix;
+		const version = query.version.startsWith(prefix) ? query.version.slice(prefix.length) : "";
+		if (query.before && !version)
+			throw new Error("The agent transcript changed. Refresh it before loading earlier messages.");
+		const page = await source.remote({ version, before: query.before });
+		const mask = (raw: string, streaming = false) =>
+			sanitizeText(withoutBearerToken(source.mask(withoutBearerToken(raw, token, streaming), streaming), token));
+		const bound = (raw: string, streaming = false) => {
+			const text = mask(raw, streaming);
+			// The worker already bounded the page. Don't let longer redaction
+			// placeholders push the frame over its size limit.
+			return text === raw ? raw : truncateHeadBytes(text, Buffer.byteLength(raw) + 64).text;
+		};
+		return {
+			version: prefix + page.version,
+			before: page.before,
+			messages: page.messages?.map(({ role, text, tool }) => ({
+				role,
+				text: bound(text),
+				tool: tool && {
+					id: mask(tool.id) === tool.id ? tool.id : "",
+					name: bound(tool.name),
+					failed: tool.failed,
+					intent: tool.intent && bound(tool.intent),
+				},
+			})),
+			stream: page.stream === undefined ? undefined : bound(page.stream, true),
+		};
+	}
+
+	#rememberCursor(cursor: Cursor): Cursor | undefined {
+		if (cursor[0] === 0) return undefined;
+		this.#cursors.add(cursor.join(":"));
+		return cursor;
+	}
+}
+
+class TranscriptProjection {
+	constructor(
+		private readonly mask: (raw: string) => string,
+		private readonly agent = false,
+		// The parent must see whole fields to mask its own secrets across arbitrary cuts.
+		private readonly beforeParentMask = false,
+	) {}
+
+	snapshot(
 		source: readonly AgentMessage[],
 		[end, skip]: Cursor = [source.length, 0],
 	): {
@@ -1107,7 +1375,7 @@ export class CompanionBridge {
 					offset++;
 					continue;
 				}
-				const position: Cursor = [i + 1, offset++];
+				const rowOffset = offset++;
 				let item: Message;
 				if ("image" in row) {
 					const image = boundedImage(row.image, imageBytes);
@@ -1120,11 +1388,11 @@ export class CompanionBridge {
 					item = row;
 				}
 				if (remaining < 0 || messages.length >= MAX_MESSAGES) {
-					before = position;
+					before = [i + 1, rowOffset];
 					break outer;
 				}
 				messages.push(item);
-				positions.push(position);
+				if (!this.agent) positions.push([i + 1, rowOffset]);
 			}
 		}
 		return { messages: messages.reverse(), history: { before, positions: positions.reverse() } };
@@ -1138,7 +1406,7 @@ export class CompanionBridge {
 					const part = message.content[index]!;
 					if (part.type !== "toolCall") continue;
 					const tool = this.#toolIdentity(part.id, part.name);
-					const args = isRecord(part.arguments) ? part.arguments : undefined;
+					const args = !this.agent && isRecord(part.arguments) ? part.arguments : undefined;
 					// Only display subjects and intent, never the argument object or arbitrary payload fields.
 					const target =
 						args &&
@@ -1154,6 +1422,7 @@ export class CompanionBridge {
 				}
 				yield* this.#images(message.content);
 				yield* this.#chatRows(message);
+				if (this.agent) break;
 				// Only providers that explicitly mark a public summary can supply this row.
 				// Neither raw thinking nor the provider's replay metadata leaves the terminal.
 				for (let index = message.content.length - 1; index >= 0; index--) {
@@ -1188,6 +1457,10 @@ export class CompanionBridge {
 					yield { role: "custom", text: this.#content(message.content) };
 				}
 				break;
+			case "compactionSummary":
+			case "branchSummary":
+				if (this.agent) yield { role: "custom", text: this.#text(message.summary) };
+				break;
 			case "bashExecution":
 			case "pythonExecution": {
 				const name = message.role === "bashExecution" ? "bash" : "python";
@@ -1203,7 +1476,7 @@ export class CompanionBridge {
 	}
 
 	*#images(content: string | readonly { type: string }[]): IterableIterator<TranscriptRow> {
-		if (typeof content === "string") return;
+		if (this.agent || typeof content === "string") return;
 		for (let index = content.length - 1; index >= 0; index--) {
 			const part = content[index]!;
 			if (part.type === "image") yield { image: part };
@@ -1212,10 +1485,10 @@ export class CompanionBridge {
 
 	#toolIdentity(id: string, name: string): ToolMetadata {
 		// Do not collapse different IDs to the same truncated/redacted ID: an unsafe ID is unpaired.
-		return { id: this.#decisionText(id, 256) === id ? id : "", name: this.#text(name, 128) };
+		return { id: visibleIdentity(id, 256, this.mask) === id ? id : "", name: this.#text(name, 128) };
 	}
 
-	#chatText(content: string | readonly { type: string; text?: string }[]): string {
+	chatText(content: string | readonly { type: string; text?: string }[], mask = this.mask): string {
 		let raw = "";
 		if (typeof content === "string") raw = content;
 		else {
@@ -1229,14 +1502,18 @@ export class CompanionBridge {
 		if (raw.length > FRAME_BYTES || Buffer.byteLength(raw) > FRAME_BYTES) {
 			return "Message exceeds the 16 MiB Companion limit. Read it in the terminal.";
 		}
-		return raw ? this.#masked(raw) : "";
+		return raw ? mask(raw) : "";
 	}
 
 	*#chatRows(message: Extract<AgentMessage, { role: "assistant" | "user" }>): IterableIterator<Message> {
 		// Give normal replies one intact Markdown row. A reply larger than an entire
 		// snapshot uses the same reverse row cursor as parallel tool calls.
-		let text = this.#chatText(message.content);
+		let text = this.chatText(message.content);
 		let bytes = Buffer.byteLength(text);
+		if (this.beforeParentMask && bytes > CHAT_PAGE_BYTES) {
+			yield { role: message.role, text: ELLIPSIS };
+			return;
+		}
 		while (bytes > CHAT_PAGE_BYTES) {
 			const tail = truncateTailBytes(text, CHAT_PAGE_BYTES);
 			yield { role: message.role, text: tail.text };
@@ -1247,6 +1524,10 @@ export class CompanionBridge {
 	}
 
 	#content(content: string | readonly { type: string; text?: string }[], bytes = MESSAGE_BYTES): string {
+		if (this.beforeParentMask) {
+			const text = this.chatText(content);
+			return Buffer.byteLength(text) <= bytes ? text : ELLIPSIS;
+		}
 		if (typeof content === "string") return this.#text(content, bytes);
 		let result = "";
 		for (const part of content) {
@@ -1261,30 +1542,42 @@ export class CompanionBridge {
 		return result;
 	}
 
-	#masked(text: string): string {
-		return this.host.mask(sanitizeText(text).replaceAll(this.options.token, "[redacted]"));
-	}
-
-	#safeModelId(id: string): boolean {
-		return id.length <= MODEL_ID_BYTES && MODEL_ID.test(id) && this.#decisionText(id, MODEL_ID_BYTES) === id;
-	}
-
-	#decisionText(text: string, bytes: number): string | undefined {
-		if (text.length > bytes || Buffer.byteLength(text) > bytes) return undefined;
-		const clean = sanitizeText(text);
-		return clean.trim() && this.#masked(clean) === clean ? clean : undefined;
-	}
-
 	#text(raw: string, bytes = MESSAGE_BYTES): string {
-		if (bytes <= 0) return "";
-		// Do not scan giant saved blobs for every live snapshot. Omitting the whole field also
-		// avoids cutting a credential in half before the masking pass could recognize it.
-		if (raw.length > 128 * 1024) return ELLIPSIS;
-		const text = this.#masked(raw);
-		if (Buffer.byteLength(text) <= bytes) return text;
-		if (bytes < 3) return "";
-		return `${truncateHeadBytes(text, bytes - 3).text}${ELLIPSIS}`;
+		return boundedText(raw, bytes, this.mask, this.beforeParentMask);
 	}
+}
+
+function withoutBearerToken(raw: string, token?: string, streaming = false): string {
+	if (!token) return raw;
+	const text = raw.replaceAll(token, "[redacted]");
+	if (!streaming) return text;
+	// Do not show a bearer-token prefix while the rest may still arrive.
+	const first = token[0]!;
+	const start = Math.max(0, text.length - token.length + 1);
+	for (let at = text.indexOf(first, start); at >= 0; at = text.indexOf(first, at + 1)) {
+		let end = at + 1;
+		while (end < text.length && text.charCodeAt(end) === token.charCodeAt(end - at)) end++;
+		if (end === text.length) return text.slice(0, at);
+	}
+	return text;
+}
+
+function visibleIdentity(text: string, bytes: number, mask: (value: string) => string): string | undefined {
+	if (text.length > bytes || Buffer.byteLength(text) > bytes) return undefined;
+	const clean = sanitizeText(text);
+	return clean.trim() && mask(clean) === clean ? clean : undefined;
+}
+
+function boundedText(raw: string, bytes: number, mask: (text: string) => string, omitOversized = false): string {
+	if (bytes <= 0) return "";
+	// Do not scan giant saved blobs for every live snapshot. Omitting the whole field also
+	// avoids cutting a credential in half before the masking pass could recognize it.
+	if (raw.length > 128 * 1024) return ELLIPSIS;
+	const text = mask(raw);
+	if (Buffer.byteLength(text) <= bytes) return text;
+	if (bytes < 3) return "";
+	if (omitOversized) return ELLIPSIS;
+	return `${truncateHeadBytes(text, bytes - 3).text}${ELLIPSIS}`;
 }
 
 function toolTextBytes(tool: ToolMetadata): number {
@@ -1354,6 +1647,12 @@ function parseSubmitAttachments(
 	return { images: images.length ? images : undefined, files: files.length ? files : undefined };
 }
 
+function transcriptCursor(cursor: unknown): Cursor | undefined {
+	if (Array.isArray(cursor) && cursor.length === 2 && cursor.every(n => Number.isSafeInteger(n) && n >= 0)) {
+		return [cursor[0], cursor[1]];
+	}
+}
+
 function parseAction(data: unknown): Action | undefined {
 	if (typeof data !== "string" || data.length > FRAME_BYTES || Buffer.byteLength(data) > FRAME_BYTES) return undefined;
 	let value: unknown;
@@ -1364,6 +1663,21 @@ function parseAction(data: unknown): Action | undefined {
 	}
 	if (!isRecord(value) || typeof value.id !== "string" || typeof value.request !== "string") return undefined;
 	const { type, id, request, decision, choice, text, revision } = value;
+	if (type === "agentchat") {
+		const { target, version, before } = value;
+		const cursor = transcriptCursor(before);
+		const query =
+			typeof version === "string" && version.length <= 128 && (before === undefined || cursor)
+				? { version, before: cursor }
+				: undefined;
+		return {
+			type,
+			id,
+			request,
+			target: typeof target === "string" && target.length <= 128 ? target : undefined,
+			query,
+		};
+	}
 	if (
 		type === "turns" &&
 		typeof revision === "string" &&
@@ -1381,10 +1695,8 @@ function parseAction(data: unknown): Action | undefined {
 			return { type: "turnControl", id, request, revision };
 	}
 	if (type === "history" && typeof value.branch === "string") {
-		const cursor = value.before;
-		if (Array.isArray(cursor) && cursor.length === 2 && cursor.every(n => Number.isSafeInteger(n) && n >= 0)) {
-			return { type, id, request, branch: value.branch, before: [cursor[0], cursor[1]] };
-		}
+		const cursor = transcriptCursor(value.before);
+		if (cursor) return { type, id, request, branch: value.branch, before: cursor };
 	}
 	if (type === "control" && typeof revision === "string" && isRecord(value.action)) {
 		const { op, target, text: body, policy, key, x, y } = value.action;
@@ -1395,6 +1707,7 @@ function parseAction(data: unknown): Action | undefined {
 				break;
 			case "interrupt":
 			case "recall":
+			case "shutdown":
 				return { type, id, request, revision, action: { op } };
 			case "cancelQueued":
 			case "editQueued":

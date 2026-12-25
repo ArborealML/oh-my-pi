@@ -1,6 +1,6 @@
 import { type AgentMessage, isSyntheticToolResultMessage, type QueuedMessageQueue } from "@oh-my-pi/pi-agent-core";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { richTextToPlainCopy } from "../atoms";
 import type { CollabGuestLink } from "../collab/guest";
 import { formatModelString } from "../config/model-resolver";
@@ -15,13 +15,23 @@ import {
 	MAIN_AGENT_ID,
 } from "../registry/agent-registry";
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
-import { isLocalAgentSession } from "../session/agent-session-handle";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { SessionSecrets } from "../secrets/session-secrets";
+import type { AgentSession } from "../session/agent-session";
+import { isAgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { isUserAuthoredQueuedMessage, queuedTextRegion, replaceQueuedTextRegion } from "../session/queued-messages";
-import type { CommandOutput } from "./command-output";
 import { buildSessionContext } from "../session/session-context";
-import { loadSessionTranscriptReadOnly, parseSessionEntries } from "../session/session-loader";
+import type { SessionEntry } from "../session/session-entries";
+import {
+	loadSessionEntriesReadOnly,
+	loadSessionTranscriptReadOnly,
+	parseSessionEntries,
+} from "../session/session-loader";
+import { FileSessionStorage, type SessionStorageStat } from "../session/session-storage";
 import { truncateHeadBytes } from "../tools/streaming-output";
+import type { CommandOutput } from "./command-output";
+import type { AgentChatTranscript, RemoteAgentChatTranscript } from "./companion-bridge";
 import type { InteractiveMode } from "./interactive-mode";
 import type { CompactionQueuedMessage } from "./types";
 import { continuesConversation } from "./utils/conversation-position";
@@ -61,6 +71,7 @@ export interface ControlAction {
 
 interface AgentControl {
 	id: string;
+	chat?: string;
 	label: string;
 	status: string;
 	canMessage: boolean;
@@ -70,7 +81,8 @@ interface AgentControl {
 
 export interface CompanionControls {
 	snapshot(): ControlState;
-	models?(): Iterable<string>;
+	models?(): Iterable<readonly [id: string, contextWindow: number]>;
+	agentChat?(target: string, verify: () => void): Promise<AgentChatTranscript | RemoteAgentChatTranscript>;
 	execute(action: ControlAction, verify?: () => void): Promise<void>;
 	dispose(): void;
 }
@@ -104,6 +116,8 @@ interface Scope extends ScopeKey {
 	token: string | undefined;
 	targets: Map<string, Target>;
 	identities: WeakMap<AgentRef, Target>;
+	chats: Map<string, ChatIdentity>;
+	transcripts: Map<Target, AgentTranscript>;
 	queueIdentities: WeakMap<AgentMessage | CompactionQueuedMessage, QueueTarget>;
 	queueTargets: Map<string, { target: QueueTarget; editable: boolean }>;
 	unsubscribe: () => void;
@@ -112,8 +126,21 @@ interface Scope extends ScopeKey {
 	inspectRequest?: object;
 }
 
+interface ChatIdentity {
+	id: string;
+	ref: AgentRef;
+	mask?: SecretObfuscator;
+}
+
+interface AgentTranscript {
+	cache?: { key: readonly unknown[]; messages: readonly AgentMessage[] };
+	pending?: Promise<readonly AgentMessage[]>;
+	live?: LiveAgentChatMessages;
+}
+
 interface Target {
 	id: string;
+	chat?: ChatIdentity;
 	ref: AgentRef;
 	generation: number;
 	session: AgentRef["session"];
@@ -135,6 +162,9 @@ const INSPECTION_BYTES = 48 * 1024;
 const INSPECTION_ROW_BYTES = 6 * 1024;
 const REMOTE_READ_BYTES = 512 * 1024;
 const OMITTED = "Earlier agent transcript omitted.";
+const TRANSCRIPT_CACHE_SIZE = 4;
+const transcriptStorage = new FileSessionStorage();
+const emptyTranscript: readonly AgentMessage[] = [];
 
 /** Companion acts on the main session, independent of the terminal's focused view. */
 export function createCompanionControls(mode: InteractiveMode, options: ControlOptions = {}): CompanionControls {
@@ -147,12 +177,29 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 		const key = scopeKey(mode);
 		const registry = key.guest?.agentRegistry ?? AgentRegistry.global();
 		if (scope && sameScope(scope, key) && scope.registry === registry) return scope;
-		scope?.unsubscribe();
+		const chats =
+			scope?.registry === registry &&
+			scope.session === key.session &&
+			scope.manager === key.manager &&
+			scope.id === key.id &&
+			scope.guest === key.guest
+				? scope.chats
+				: new Map<string, ChatIdentity>();
+		if (scope) closeScope(scope);
 		const identities = new WeakMap<AgentRef, Target>();
+		const transcripts = new Map<Target, AgentTranscript>();
 		// Parked → live → parked can happen between snapshots without a new registry ref.
-		const unsubscribe = registry.onChange(({ ref }) => {
+		const unsubscribe = registry.onChange(({ type, ref }) => {
+			const chat = chats.get(ref.id);
+			if (chat?.ref === ref) {
+				if (type === "removed") chats.delete(ref.id);
+				else if (ref.session && isLocalAgentSession(ref.session)) chat.mask = ref.session.obfuscator;
+			}
 			const target = identities.get(ref);
-			if (target && (ref.session !== target.session || phase(ref) !== target.phase)) identities.delete(ref);
+			if (target && (type === "removed" || ref.session !== target.session || phase(ref) !== target.phase)) {
+				identities.delete(ref);
+				transcripts.delete(target);
+			}
 		});
 		return (scope = {
 			...key,
@@ -160,6 +207,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			token,
 			targets: new Map(),
 			identities,
+			chats,
+			transcripts,
 			queueIdentities: new WeakMap(),
 			queueTargets: new Map(),
 			unsubscribe,
@@ -197,7 +246,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 	return {
 		dispose(): void {
 			disposed = true;
-			scope?.unsubscribe();
+			if (scope) closeScope(scope);
 			scope = undefined;
 		},
 
@@ -230,6 +279,9 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				if (!target || !sameTarget(current, target)) {
 					target = {
 						id: crypto.randomUUID(),
+						// The Collab guest mirror can inspect a transcript, but it cannot
+						// project it through the host agent's own redactor.
+						chat: current.guest ? undefined : chatIdentity(current, ref),
 						ref,
 						generation: ref.generation,
 						session: ref.session,
@@ -240,7 +292,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				current.targets.set(target.id, target);
 				agents.push({
 					id: target.id,
-					label: maskText(current, ref.displayName || ref.id, 256),
+					chat: target.chat?.id,
+					label: maskText(current, ref.displayName || ref.id, 256, ref),
 					status: ref.status,
 					...capabilities(ref, canWrite && !stopping.has(ref)),
 				});
@@ -266,18 +319,85 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			};
 		},
 
-		*models(): IterableIterator<string> {
+		async agentChat(id, verify) {
+			if (disposed) throw new Error("The Companion link is closed.");
+			const current = currentScope();
+			const target = current.targets.get(id);
+			if (!target?.chat) throw new Error("This agent changed. Select it again from the roster.");
+			const chat = target.chat;
+			const verifyTarget = () => {
+				if (
+					disposed ||
+					mode.isShuttingDown ||
+					current.session.isSessionTransitioning ||
+					currentScope() !== current ||
+					!sameTarget(current, target)
+				) {
+					throw new Error("This agent changed. Select it again from the roster.");
+				}
+			};
+			verify();
+			verifyTarget();
+			const { ref, session: live } = target;
+			const file = ref.sessionFile;
+			const remote = live && isAgentViewSession(live) && live.companionChat?.bind(live);
+			if (remote) {
+				return {
+					parentMaskKey: outputMaskKey(current.session.obfuscator),
+					mask: (raw, streaming) => outputMask(current.session.obfuscator, raw, streaming),
+					async remote(query) {
+						verify();
+						verifyTarget();
+						const page = await remote(query);
+						verify();
+						verifyTarget();
+						return page;
+					},
+				};
+			}
+			const transcript = trackTranscript(current, target);
+			const pending =
+				transcript.pending ??
+				(transcript.pending = readAgentChat(current, chat, transcript, () => {
+					verifyTarget();
+					if (file !== ref.sessionFile) throw new Error("The agent transcript changed.");
+				}));
+			let messages: readonly AgentMessage[];
+			try {
+				messages = await pending;
+			} finally {
+				if (transcript.pending === pending) transcript.pending = undefined;
+			}
+			verify();
+			verifyTarget();
+			if (file !== ref.sessionFile) throw new Error("The agent transcript changed.");
+			const agent = live && isLocalAgentSession(live) ? live.obfuscator : chat.mask;
+			chat.mask = agent;
+			const parent = current.session.obfuscator;
+			return {
+				messages,
+				partial: live && isLocalAgentSession(live) ? (live.agent?.state.streamMessage ?? null) : null,
+				agentMaskKey: outputMaskKey(agent),
+				parentMaskKey: outputMaskKey(parent),
+				mask: (raw, streaming) => {
+					const agentMasked = outputMask(agent, raw, streaming);
+					return agent === parent ? agentMasked : outputMask(parent, agentMasked, streaming);
+				},
+			};
+		},
+
+		*models(): IterableIterator<[string, number]> {
 			if (disposed) throw new Error("The Companion link is closed.");
 			const current = currentScope();
 			verifyModelIdle(current);
-			const identifiers = new Map<string, boolean>();
+			const identifiers = new Map<string, number | undefined>();
 			for (const model of current.session.getAvailableModels()) {
 				if (model.provider.includes("/")) continue;
 				const id = formatModelString(model);
-				identifiers.set(id, !identifiers.has(id));
+				identifiers.set(id, identifiers.has(id) ? undefined : (model.contextWindow ?? 0));
 			}
 			// Variants can share provider/id. Do not advertise a choice we cannot resolve exactly.
-			for (const [id, unique] of identifiers) if (unique) yield id;
+			for (const [id, window] of identifiers) if (window !== undefined) yield [id, window];
 		},
 
 		async execute(action: ControlAction, verify?: () => void): Promise<void> {
@@ -496,21 +616,27 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					await sendOperatorMessage(ref.id, requiredText(action.text), {
 						lifecycle,
 						prompt: async (live, body) => {
-							verifyScope();
-							// A parked agent can attach a new session while preserving its registry ref.
-							if (
-								current.registry.get(ref.id) !== ref ||
-								!inScope(current, ref) ||
-								ref.session !== live ||
-								!capabilities(ref, !stopping.has(ref)).canMessage
-							) {
-								throw new Error("This agent changed before it could receive the message.");
-							}
+							const verifyLive = () => {
+								verifyScope();
+								// Only a parked target may attach a new session to fulfill this send.
+								if (
+									current.registry.get(ref.id) !== ref ||
+									!inScope(current, ref) ||
+									ref.session !== live ||
+									(target.session && target.session !== live) ||
+									!capabilities(ref, !stopping.has(ref)).canMessage
+								) {
+									throw new Error("This agent changed before it could receive the message.");
+								}
+							};
+							verifyLive();
 							await live.prompt(body, {
 								streamingBehavior: "steer",
 								runCommands: false,
+								expandPromptTemplates: false,
 								throwOnDrop: true,
 								notifyOnDrop: false,
+								verifyQueueAdmission: isLocalAgentSession(live) ? verifyLive : undefined,
 							});
 						},
 					});
@@ -551,6 +677,139 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			}
 		},
 	};
+}
+
+function chatIdentity(scope: Scope, ref: AgentRef): ChatIdentity {
+	const old = scope.chats.get(ref.id);
+	// Reopening a killed agent replaces its ref but preserves its original transcript and launch time.
+	const reopened =
+		old?.ref.status === "aborted" &&
+		ref.sessionFile !== null &&
+		old.ref.sessionFile === ref.sessionFile &&
+		old.ref.createdAt === ref.createdAt;
+	const chat = old && (old.ref === ref || reopened) ? old : { id: crypto.randomUUID(), ref };
+	chat.ref = ref;
+	if (ref.session && isLocalAgentSession(ref.session)) chat.mask = ref.session.obfuscator;
+	scope.chats.set(ref.id, chat);
+	return chat;
+}
+
+function closeScope(scope: Scope): void {
+	scope.unsubscribe();
+	scope.transcripts.clear();
+}
+
+function trackTranscript(scope: Scope, target: Target): AgentTranscript {
+	const transcript = scope.transcripts.get(target) ?? {};
+	scope.transcripts.delete(target);
+	scope.transcripts.set(target, transcript);
+	if (scope.transcripts.size > TRANSCRIPT_CACHE_SIZE) {
+		scope.transcripts.delete(scope.transcripts.keys().next().value!);
+	}
+	return transcript;
+}
+
+export function outputMaskKey(mask: SecretObfuscator | undefined): object | undefined {
+	return mask?.withOutputRedaction(() => mask.projectionKey);
+}
+
+export function outputMask(mask: SecretObfuscator | undefined, text: string, streaming = false): string {
+	if (!mask) return text;
+	return mask.withOutputRedaction(() => {
+		const end = streaming ? mask.streamPrefixEnd(text) : text.length;
+		return mask.obfuscate(end === text.length ? text : text.slice(0, end));
+	});
+}
+
+/** Rebuild full local history only after the journal or the completed loop messages change. */
+export class LiveAgentChatMessages {
+	#key?: readonly unknown[];
+	#messages: readonly AgentMessage[] = emptyTranscript;
+
+	read(live: AgentSession): readonly AgentMessage[] {
+		const messages = live.messages;
+		const manager = live.sessionManager;
+		const key = [
+			messages,
+			messages.length,
+			messages.at(-1),
+			manager?.bodyRevision,
+			manager?.getLeafId(),
+			live.isStreaming,
+		];
+		if (this.#key && key.every((part, index) => this.#key![index] === part)) return this.#messages;
+		this.#key = key;
+		const history = live.buildTranscriptSessionContext?.({
+			collapseCompactedHistory: false,
+			includeLiveTranscript: true,
+			keepInFlightToolCalls: true,
+		}).messages;
+		return (this.#messages = history?.length ? history : messages.slice());
+	}
+}
+
+async function readAgentChat(
+	scope: Scope,
+	chat: ChatIdentity,
+	transcript: AgentTranscript,
+	verify: () => void,
+): Promise<readonly AgentMessage[]> {
+	const { ref } = chat;
+	const previous = transcript.cache;
+	const cached = (key: readonly unknown[]) =>
+		previous?.key.length === key.length && key.every((part, index) => previous.key[index] === part)
+			? previous.messages
+			: undefined;
+	const store = (key: readonly unknown[], messages: readonly AgentMessage[]) => {
+		transcript.cache = { key, messages };
+		return messages;
+	};
+	const live = ref.session;
+	if (live && isLocalAgentSession(live)) return (transcript.live ??= new LiveAgentChatMessages()).read(live);
+
+	const file = ref.sessionFile;
+	if (!file) return emptyTranscript;
+	const storage = agentTranscriptStorage(ref) ?? transcriptStorage;
+	let stat: SessionStorageStat;
+	try {
+		stat = storage === transcriptStorage ? await Bun.file(file).stat() : storage.statSync(file);
+	} catch (error) {
+		if (isEnoent(error)) return emptyTranscript;
+		throw new Error("The agent transcript could not be read.");
+	}
+	verify();
+	const key = [file, storage, stat.size, stat.mtimeMs];
+	const source = cached(key);
+	if (source) return source;
+	let entries: SessionEntry[];
+	try {
+		entries = await loadSessionEntriesReadOnly(file, storage);
+	} catch {
+		throw new Error("The agent transcript could not be read.");
+	}
+	verify();
+	if (!chat.mask && scope.session.settings) {
+		// A detached agent has no live redactor. Recover its persisted named
+		// secret references without resuming it or resolving any transcript blobs.
+		const { settings } = scope.session;
+		const dir = settings.getAgentDir();
+		const secrets = new SessionSecrets(settings, dir, () => scope.manager.getCwd(), dir);
+		let mask: SecretObfuscator | undefined;
+		try {
+			await secrets.load(entries);
+			mask = secrets.obfuscator;
+		} catch {
+			throw new Error("The agent transcript could not be protected.");
+		} finally {
+			secrets.dispose();
+		}
+		verify();
+		chat.mask = mask;
+	}
+	return store(
+		key,
+		buildSessionContext(entries, undefined, undefined, { transcript: true, includeLiveTranscript: true }).messages,
+	);
 }
 
 function scopeKey(mode: InteractiveMode): ScopeKey {

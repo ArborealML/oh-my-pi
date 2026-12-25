@@ -2706,7 +2706,9 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Host before extension hooks run so a `session_start` dialog is retained for the first writer to join.
 		if (options.autoStartCollab === true) this.collabController.autoStart();
-		if (options.companion) this.#startCompanionBridge(options.companion.token, options.companion.port);
+		if (options.companion) {
+			this.#startCompanionBridge(options.companion.token, options.companion.port, options.companionManaged);
+		}
 		if (options.companionReady) {
 			if (!this.#companion) throw new Error("The managed terminal could not start its Companion bridge.");
 			options.companionReady();
@@ -6242,7 +6244,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#companion?.ready();
 	}
 
-	#startCompanionBridge(token: string, port: string | undefined): void {
+	#startCompanionBridge(token: string, port: string | undefined, managed?: () => boolean): void {
 		const submit = this.#companionSubmit;
 		if (!submit || this.#companion) return;
 		try {
@@ -6255,6 +6257,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						id: sessionManager.getSessionId(),
 						title: sessionManager.getSessionName() ?? "Untitled session",
 						project: sessionManager.getCwd(),
+						managed: managed?.(),
 						busy:
 							this.#isShuttingDown ||
 							!!this.#pendingSubmittedInput ||
@@ -6264,7 +6267,9 @@ export class InteractiveMode implements InteractiveModeContext {
 							session.isRunActive ||
 							session.isCompacting ||
 							session.isBashRunning ||
-							session.isEvalRunning,
+							session.isEvalRunning ||
+							(!!managed &&
+								(session.hasAdmittedSubmission || session.isAborting || this.#liveCommandController.active)),
 						terminalOnly:
 							!!this.collabGuest ||
 							this.editorAreaDialogOpen() ||
@@ -6275,6 +6280,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						transcriptEpoch: session.transcriptEpoch,
 						navigation: sessionManager.branchNavigationRevision,
 						contextUsageRevision: session.contextUsageRevision,
+						contextWindow: session.model?.contextWindow ?? 0,
 						messages: session.messages,
 						partial: session.agent.state.streamMessage,
 					};
@@ -6339,6 +6345,16 @@ export class InteractiveMode implements InteractiveModeContext {
 				},
 				mask: text => this.session.obfuscator?.obfuscate(text) ?? text,
 				submit,
+				shutdown:
+					managed &&
+					(receipt => {
+						if (!managed()) throw new Error("This session was not started by Companion.");
+						if (receipt()) {
+							void this.shutdown({ cancellable: false }).catch(error =>
+								logger.warn("Companion could not close its terminal", { error: errorMessage(error) }),
+							);
+						}
+					}),
 			});
 			this.#companion.start(true);
 		} catch (error) {

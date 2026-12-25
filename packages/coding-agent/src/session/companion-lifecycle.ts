@@ -1,24 +1,28 @@
 import * as fs from "node:fs";
-import { homedir } from "node:os";
 import * as path from "node:path";
 import {
-	CONFIG_DIR_NAME,
 	getActiveProfile,
 	getAgentDir,
-	getProfileRootDir,
+	getCompanionSessionsDir,
+	getProfileSessionsDir,
 	getSessionsDir,
 	profileOwningPath,
 	setAgentDir,
+	setCompanionSessionsScope,
 	setProfile,
 	setProjectDir,
 } from "@oh-my-pi/pi-utils/dirs";
-import { ownershipRoot, reserveOwner } from "./companion-ownership";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { ownershipRoot } from "./companion-ownership";
 import type { SessionHeader } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import type { FileSessionStorage } from "./session-storage";
 
 const CONTROL = "--companion-lifecycle";
 const LAUNCH_TIMEOUT = 15_000;
+const STARTUP_STOP_GRACE = 1_000;
+const POLL_MS = 50;
+const STARTUP_FAILED = "Managed OMP startup failed. Check the host configuration.";
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const REVISION = /^\d+:\d+:\d+:-?\d+:-?\d+$/;
 const OWNER_DIR = ".companion-owners";
@@ -26,6 +30,7 @@ const OWNER_DIR = ".companion-owners";
 type Request = { op: "new" } | { op: "resume" | "fork" | "archive" | "delete"; id: string; revision: string };
 type LaunchRequest = Extract<Request, { op: "new" }> | (Extract<Request, { id: string }> & { op: "resume" | "fork" });
 type Result = { result: string } | { error: string };
+type Decision = "accepted" | "cancelled";
 
 interface Config {
 	omp: string;
@@ -34,14 +39,21 @@ interface Config {
 	cwd: string;
 	root: string;
 	context: string;
+	forkSource?: { root: string; identity: string };
 }
 
 interface BoundConfig extends Config {
 	owners: string;
 }
 
-interface Context extends BoundConfig {
+interface SelectionContext {
+	cwd: string;
+	root: string;
 	bucket: string;
+}
+
+interface Context extends BoundConfig, SelectionContext {
+	source?: SelectionContext;
 }
 
 class LifecycleRefused extends Error {}
@@ -86,40 +98,69 @@ function configFromEnv(): Config {
 		return value;
 	};
 	const profile = required("OMP_COMPANION_MANAGED_PROFILE");
+	const source = process.env.OMP_COMPANION_MANAGED_FORK_SOURCE;
+	const identity = process.env.OMP_COMPANION_MANAGED_FORK_CONTEXT;
+	if (
+		(source !== undefined || identity !== undefined) &&
+		(!source || !path.isAbsolute(source) || !/^\d+:\d+$/.test(identity ?? ""))
+	) {
+		throw new Error("Invalid managed fork source");
+	}
 	return {
 		omp: required("OMP_COMPANION_MANAGED_OMP"),
 		profile,
-		profileName: profileOwningPath(profile) ?? getActiveProfile(),
+		profileName: profileOwningPath(profile),
 		cwd: required("OMP_COMPANION_MANAGED_CWD"),
 		root: required("OMP_COMPANION_MANAGED_SESSIONS"),
 		context: process.env.OMP_COMPANION_MANAGED_CONTEXT ?? "",
+		forkSource: source && identity ? { root: source, identity } : undefined,
 	};
 }
 
 function validateContext(config: Config, activate = false): BoundConfig {
-	const { omp, profile, profileName, cwd, root, context } = config;
+	const { omp, profile, profileName, cwd, root, context, forkSource } = config;
 	if (fs.realpathSync(process.execPath) !== omp) throw new Error("Use the configured built OMP executable");
-	const defaults = [path.join(getProfileRootDir(undefined), "agent"), path.join(homedir(), CONFIG_DIR_NAME, "agent")];
-	if (defaults.some(dir => dir === profile || (fs.existsSync(dir) && fs.realpathSync(dir) === profile))) {
-		throw new Error("The default OMP profile cannot be managed by Companion");
-	}
+	if (!process.getuid) throw new Error("Managed OMP sessions are not supported on this host");
+	const uid = BigInt(process.getuid());
 	const owners = ownershipRoot(root);
-	if (!owners) throw new Error("The OMP profile has not opted in to durable ownership");
-	const identities = [profile, cwd, root, owners].map(dir => {
+	if (!owners) throw new Error("The managed session store has not opted in to durable ownership");
+	const trustedDirectory = (dir: string) => {
 		const stat = canonicalDirectory(dir);
-		if (dir !== cwd && (stat.uid !== BigInt(process.getuid!()) || (stat.mode & 0o022n) !== 0n)) {
-			throw new Error("The managed profile and ownership directory must be writable only by the host account");
+		if (stat.uid !== uid || (stat.mode & 0o022n) !== 0n) {
+			throw new Error("Managed session directories must be writable only by the host account");
 		}
-		return `${stat.dev}:${stat.ino}`;
-	});
-	if (identities.join(":") !== context)
+		return stat;
+	};
+	const identities = [
+		trustedDirectory(profile),
+		canonicalDirectory(cwd),
+		trustedDirectory(root),
+		trustedDirectory(owners),
+	];
+	if (identities.map(stat => `${stat.dev}:${stat.ino}`).join(":") !== context)
 		throw new Error("The managed profile or project changed; restart the hub after reviewing the host configuration");
+	const privateRoot = getCompanionSessionsDir(profile);
+	if (root === privateRoot) trustedDirectory(path.dirname(privateRoot));
 	if (activate) {
-		if (profileName) setProfile(profileName);
-		else setAgentDir(profile);
+		setProfile(profileName);
+		if (!profileName && getAgentDir() !== profile) setAgentDir(profile);
+		if (root === privateRoot) setCompanionSessionsScope();
 	}
 	if (getActiveProfile() !== profileName || getAgentDir() !== profile || getSessionsDir() !== root) {
 		throw new Error("OMP session storage does not match the hub's approved profile");
+	}
+	if (forkSource) {
+		const stat = canonicalDirectory(forkSource.root);
+		if (
+			profileName !== undefined ||
+			root !== privateRoot ||
+			root === forkSource.root ||
+			getProfileSessionsDir() !== forkSource.root ||
+			`${stat.dev}:${stat.ino}` !== forkSource.identity ||
+			ownershipRoot(forkSource.root)
+		) {
+			throw new LifecycleRefused("The original session store changed. Review the host configuration.");
+		}
 	}
 	return { ...config, owners };
 }
@@ -130,7 +171,13 @@ async function sessionContext(config: BoundConfig): Promise<Context> {
 	const { sessionDirForCwd } = await import("./session-paths");
 	const bucket = sessionDirForCwd(config.cwd, config.root);
 	if (fs.lstatSync(bucket, { throwIfNoEntry: false })) canonicalDirectory(bucket);
-	return { ...config, bucket };
+	const source = config.forkSource && {
+		cwd: config.cwd,
+		root: config.forkSource.root,
+		bucket: sessionDirForCwd(config.cwd, config.forkSource.root),
+	};
+	if (source) canonicalDirectory(source.bucket);
+	return { ...config, bucket, source };
 }
 
 function parseRequest(op: string | undefined, id: string | undefined, revision: string | undefined): Request {
@@ -157,7 +204,7 @@ interface Target {
 	header: SessionHeader;
 }
 
-function requireRevision(ctx: Context, req: Extract<Request, { id: string }>, file: string): void {
+function requireRevision(ctx: SelectionContext, req: Extract<Request, { id: string }>, file: string): void {
 	const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 	if (
 		!stat?.isFile() ||
@@ -170,7 +217,7 @@ function requireRevision(ctx: Context, req: Extract<Request, { id: string }>, fi
 	}
 }
 
-async function resolveTarget(ctx: Context, req: Extract<Request, { id: string }>): Promise<Target> {
+async function resolveTarget(ctx: SelectionContext, req: Extract<Request, { id: string }>): Promise<Target> {
 	// Load only once the approved profile is active.
 	const [{ readSessionHeaderPrefix }, { parseSessionFileName }] = await Promise.all([
 		import("./session-header-id"),
@@ -223,7 +270,7 @@ async function resolveTarget(ctx: Context, req: Extract<Request, { id: string }>
 	return target;
 }
 
-function copyArtifacts(from: string, to: string): void {
+function copyArtifacts(from: string, to: string, readOnlySource = false): void {
 	const source = from.slice(0, -6);
 	const stat = fs.lstatSync(source, { throwIfNoEntry: false });
 	if (!stat) return;
@@ -234,6 +281,14 @@ function copyArtifacts(from: string, to: string): void {
 		force: false,
 		errorOnExist: true,
 		verbatimSymlinks: true,
+		filter: readOnlySource
+			? file => {
+					const entry = fs.lstatSync(file);
+					if (!entry.isFile() && !entry.isDirectory())
+						throw new LifecycleRefused("The original session artifacts include a link or special file.");
+					return true;
+				}
+			: undefined,
 	});
 }
 
@@ -243,6 +298,9 @@ async function removeSaved(
 	storage: FileSessionStorage,
 ): Promise<void> {
 	const initial = await resolveTarget(ctx, req);
+	const release = storage.claimSession(req.id, initial.file, { requireExisting: true });
+	if (!release) throw new LifecycleRefused("Close the session before changing it");
+	using _owner = { [Symbol.dispose]: release };
 	const verify = async () => {
 		validateContext(ctx);
 		const target = await resolveTarget(ctx, req);
@@ -250,12 +308,9 @@ async function removeSaved(
 			throw new LifecycleRefused("The saved session changed; refresh before retrying");
 	};
 	if (req.op === "delete") {
-		await storage.deleteSessionWithArtifacts(initial.file, { verify });
+		await storage.deleteSessionWithArtifacts(initial.file, { ownedSessionId: req.id, verify });
 		return;
 	}
-
-	using reservation = reserveOwner(ctx.owners, req.id);
-	if (!reservation) throw new Error("Close the managed session before archiving it");
 	await verify();
 	const base = path.basename(initial.file);
 	if (fs.readdirSync(ctx.bucket).some(name => name.startsWith(`${base}.`) && name.endsWith(".bak"))) {
@@ -313,16 +368,19 @@ export async function prepareCompanionLaunch(
 		return { manager, initialRevision: fileRevision(fs.lstatSync(manager.getSessionFile()!, { bigint: true })) };
 	}
 
-	const initial = await resolveTarget(ctx, req);
-	const release = storage.claimSession(req.id, initial.file, {
-		draftCwd: ctx.cwd,
-		draftDirectories: [],
-		requireExisting: true,
-	});
-	if (!release) throw new LifecycleRefused("The managed session is in use; open its terminal instead");
+	const source = ctx.source ?? ctx;
+	const initial = await resolveTarget(source, req);
+	const release = ctx.source
+		? undefined
+		: storage.claimSession(req.id, initial.file, {
+				draftCwd: ctx.cwd,
+				draftDirectories: [],
+				requireExisting: true,
+			});
+	if (!ctx.source && !release) throw new LifecycleRefused("The managed session is in use; open its terminal instead");
 	try {
 		validateContext(ctx);
-		const target = await resolveTarget(ctx, req);
+		const target = await resolveTarget(source, req);
 		if (target.file !== initial.file)
 			throw new LifecycleRefused("The saved session changed; refresh before retrying");
 		// Transfer imports session settings, which must see the bound profile.
@@ -348,6 +406,8 @@ export async function prepareCompanionLaunch(
 			}
 		}
 
+		fs.mkdirSync(ctx.bucket, { recursive: true });
+		canonicalDirectory(ctx.bucket);
 		const id = mintSessionId();
 		const timestamp = new Date().toISOString().replaceAll(/[:.]/g, "-");
 		const file = path.join(ctx.bucket, `${timestamp}_${id}.jsonl`);
@@ -361,14 +421,18 @@ export async function prepareCompanionLaunch(
 				throw new Error("The fork destination already exists");
 			}
 			try {
-				copyArtifacts(target.file, file);
-				requireRevision(ctx, req, target.file);
+				copyArtifacts(target.file, file, !!ctx.source);
+				requireRevision(source, req, target.file);
 				const manager = await SessionManager.forkFrom(target.file, ctx.cwd, ctx.bucket, storage, {
 					copyArtifacts: false,
 					sessionFile: file,
 					sessionId: id,
 					suppressBreadcrumb: true,
 					repairInterruptedTail: true,
+					verifySource: () => {
+						validateContext(ctx);
+						requireRevision(source, req, target.file);
+					},
 				});
 				try {
 					const marker = lastSessionTransfer(manager.getEntries());
@@ -389,20 +453,31 @@ export async function prepareCompanionLaunch(
 			releaseFork();
 		}
 	} finally {
-		release();
+		release?.();
 	}
 }
 
 function reportToLauncher(dir: string, result: Result): void {
-	const staged = path.join(dir, "report.tmp");
+	const staged = path.join(dir, `report-${process.pid}.tmp`);
 	try {
 		fs.writeFileSync(staged, JSON.stringify(result), { mode: 0o600, flag: "wx" });
 		fs.renameSync(staged, path.join(dir, "report"));
 	} catch (error) {
-		// Losing the hub or launcher is not permission to stop a terminal that
-		// already owns a session. The hub will reconcile on its next connection.
-		if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+		if (!isEnoent(error)) throw error;
 	}
+}
+
+function requireLaunchDirectory(config: BoundConfig, dir: string): void {
+	const runtime = path.join(config.owners, "runtime");
+	if (
+		process.cwd() !== config.cwd ||
+		path.dirname(dir) !== runtime ||
+		!/^launch-[a-zA-Z0-9]{6}$/.test(path.basename(dir))
+	) {
+		throw new Error("Invalid managed launch directory");
+	}
+	canonicalDirectory(runtime, true);
+	canonicalDirectory(dir, true);
 }
 
 async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Promise<void> {
@@ -419,53 +494,53 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 		throw new Error("Invalid managed launch request");
 	}
 	const handoff = JSON.parse(fs.readFileSync(handoffPath, "utf8")) as Handoff;
-	fs.unlinkSync(handoffPath);
 	let prepared: Prepared | undefined;
 	let ready = false;
 	const { request } = handoff;
 	let storage: FileSessionStorage | undefined;
 	try {
 		const config = validateContext(handoff.config, true);
-		if (
-			path.dirname(dir) !== path.join(config.owners, "runtime") ||
-			process.cwd() !== config.cwd ||
-			!process.stdin.isTTY ||
-			!process.stdout.isTTY
-		)
-			throw new Error("OMP did not start in the approved terminal");
+		if (config.forkSource && request.op !== "fork") throw new Error("A source store requires Fork");
+		requireLaunchDirectory(config, dir);
+		if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("OMP did not start in the approved terminal");
+		fs.unlinkSync(handoffPath);
 		setProjectDir(config.cwd);
-		process.env.OMP_BRIDGE_TOKEN = handoff.bridgeToken;
-		if (handoff.hubPort === undefined) delete process.env.OMP_HUB_PORT;
-		else process.env.OMP_HUB_PORT = handoff.hubPort;
 		// Storage and CLI modules load the active profile's settings.
 		const [ctx, { FileSessionStorage }] = await Promise.all([sessionContext(config), import("./session-storage")]);
 		storage = new FileSessionStorage(ctx.root);
 		prepared = await prepareCompanionLaunch(ctx, request, storage);
 		const { manager } = prepared;
 		const sessionId = manager.getSessionId();
+		const sessionFile = manager.getSessionFile();
+		const matches = (actual: SessionManager) =>
+			actual === manager &&
+			actual.getSessionId() === sessionId &&
+			actual.getSessionFile() === sessionFile &&
+			actual.getCwd() === ctx.cwd &&
+			actual.getAdditionalDirectories().length === 0 &&
+			!actual.isOwnedElsewhere();
 		validateContext(ctx);
 		await bootstrap();
 		// Keep the interactive graph out of check, archive and delete.
 		const [{ runRootCommand }, { parseArgs }] = await Promise.all([import("../main"), import("../cli/args")]);
-		// Interactive restart/resume must not replay the consumed private handoff.
+		// An interactive restart or nested OMP must not replay or inherit the private launch.
 		process.argv.splice(2);
+		for (const key of Object.keys(process.env)) {
+			if (key.startsWith("OMP_COMPANION_MANAGED_") || key === "OMP_BRIDGE_TOKEN" || key === "OMP_HUB_TOKEN") {
+				delete process.env[key];
+			}
+		}
 		await runRootCommand(parseArgs([]), [], {
 			companionLaunch: {
 				manager,
 				resumed: request.op !== "new",
+				bridge: { token: handoff.bridgeToken, port: handoff.hubPort },
+				matches,
 				ready: actual => {
 					validateContext(ctx);
-					if (
-						actual !== manager ||
-						actual.getSessionId() !== sessionId ||
-						actual.getCwd() !== ctx.cwd ||
-						actual.getAdditionalDirectories().length !== 0 ||
-						actual.isOwnedElsewhere()
-					) {
-						throw new Error("OMP did not start the exact approved session");
-					}
-					ready = true;
+					if (!matches(actual)) throw new Error("OMP did not start the exact approved session");
 					reportToLauncher(dir, { result: sessionId });
+					ready = true;
 				},
 			},
 		});
@@ -493,104 +568,175 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 				`Could not roll back failed managed launch; saved session retained: ${String(rollback)}\n`,
 			);
 		}
-		reportToLauncher(dir, {
-			error:
-				error instanceof LifecycleRefused
-					? error.message
-					: "Managed OMP startup failed; check the host terminal and refresh sessions",
-		});
+		reportToLauncher(dir, { error: error instanceof LifecycleRefused ? error.message : STARTUP_FAILED });
 		throw error;
 	}
 }
 
-function tmuxPath(): string {
-	const tmux = Bun.which("tmux");
-	if (!tmux || !path.isAbsolute(tmux)) throw new Error("Install tmux on the host to manage Companion terminals");
-	return fs.realpathSync(tmux);
+/** The launcher and supervisor race to settle startup. A decision is atomic and cannot be changed. */
+function decide(dir: string, decision: Decision): boolean {
+	try {
+		fs.symlinkSync(decision, path.join(dir, "decision"));
+		return true;
+	} catch (error) {
+		if (isEnoent(error) || (error instanceof Error && "code" in error && error.code === "EEXIST")) return false;
+		throw error;
+	}
 }
 
-async function launch(ctx: Context, request: LaunchRequest, tmux: string): Promise<string> {
+function readDecision(dir: string): Decision | undefined {
+	try {
+		const decision = fs.readlinkSync(path.join(dir, "decision"));
+		if (decision === "accepted" || decision === "cancelled") return decision;
+		throw new Error("Invalid managed launch decision");
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+}
+
+async function supervise(dir: string): Promise<void> {
+	requireLaunchDirectory(validateContext(configFromEnv(), true), dir);
+	const deadline = performance.now() + LAUNCH_TIMEOUT;
+	let pty: Bun.Terminal | undefined;
+	let child: Bun.Subprocess | undefined;
+	try {
+		try {
+			// This terminal has no viewer. Drain its output without keeping a transcript.
+			pty = new Bun.Terminal({ cols: 100, rows: 30, data() {} });
+			child = Bun.spawn([process.execPath, CONTROL, "terminal", path.join(dir, "request")], { terminal: pty });
+		} catch {
+			reportToLauncher(dir, { error: "OMP could not open a pseudo-terminal on the host." });
+		}
+		let decision = readDecision(dir);
+		const report = path.join(dir, "report");
+		while (!decision && performance.now() < deadline) {
+			if (child && (child.exitCode !== null || child.signalCode !== null)) {
+				child = undefined;
+				// Preserve a precise refusal already written by the child. Replace a ready
+				// report if the terminal died before the launcher had accepted it.
+				const result = fs.existsSync(report) ? (JSON.parse(fs.readFileSync(report, "utf8")) as Result) : undefined;
+				if (!result || "result" in result) reportToLauncher(dir, { error: STARTUP_FAILED });
+			}
+			await Bun.sleep(POLL_MS);
+			decision = readDecision(dir);
+		}
+		// The launcher can disappear without acknowledging a ready report.
+		// Claim cancellation before stopping the exact child we started.
+		if (!decision) {
+			decide(dir, "cancelled");
+			decision = readDecision(dir);
+		}
+		if (decision === "accepted") await child?.exited;
+	} finally {
+		try {
+			if (child && child.exitCode === null && child.signalCode === null) {
+				child.kill("SIGTERM");
+				if ((await Promise.race([child.exited, Bun.sleep(STARTUP_STOP_GRACE).then(() => null)])) === null) {
+					child.kill("SIGKILL");
+					await child.exited;
+				}
+			}
+		} finally {
+			pty?.close();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	}
+}
+
+async function launch(ctx: Context, request: LaunchRequest): Promise<string> {
+	if (typeof Bun.Terminal !== "function") throw new Error("Update OMP to a build with terminal support");
 	const bridgeToken = process.env.OMP_BRIDGE_TOKEN;
 	if (!bridgeToken) throw new Error("The managed OMP terminal has no hub bridge credential");
 	const runtime = privateDirectory(path.join(ctx.owners, "runtime"));
 	const dir = fs.mkdtempSync(path.join(runtime, "launch-"));
-	const requestPath = path.join(dir, "request");
-	const pane = `companion-${path.basename(dir)}`;
-	const socket = path.join(runtime, "tmux.sock");
+	let supervisor: Bun.Subprocess | undefined;
+	let accepted = false;
+	let exited = false;
 	try {
 		fs.writeFileSync(
-			requestPath,
+			path.join(dir, "request"),
 			JSON.stringify({ config: ctx, request, bridgeToken, hubPort: process.env.OMP_HUB_PORT } satisfies Handoff),
-			{
-				mode: 0o600,
-				flag: "wx",
-			},
+			{ mode: 0o600, flag: "wx" },
 		);
-		const env = { ...process.env };
-		delete env.OMP_BRIDGE_TOKEN;
-		delete env.OMP_HUB_TOKEN;
-		delete env.TMUX;
-		delete env.TMUX_PANE;
-		// Multiple command arguments make tmux exec OMP directly (no shell).
-		const start = Bun.spawnSync({
-			cmd: [
-				tmux,
-				"-S",
-				socket,
-				"-f",
-				"/dev/null",
-				"new-session",
-				"-d",
-				"-s",
-				pane,
-				"-c",
-				ctx.cwd,
-				"--",
-				ctx.omp,
-				CONTROL,
-				"terminal",
-				requestPath,
-			],
+		const env: NodeJS.ProcessEnv = { ...process.env, TERM: "xterm-256color" };
+		for (const key of [
+			"OMP_BRIDGE_TOKEN",
+			"OMP_HUB_TOKEN",
+			"TMUX",
+			"TMUX_PANE",
+			"STY",
+			"TERM_PROGRAM",
+			"TERM_PROGRAM_VERSION",
+			"KITTY_WINDOW_ID",
+			"WEZTERM_PANE",
+			"ZELLIJ",
+			"ZELLIJ_PANE_ID",
+		]) {
+			delete env[key];
+		}
+		supervisor = Bun.spawn([ctx.omp, CONTROL, "supervise", dir], {
+			cwd: ctx.cwd,
 			env,
+			detached: true,
+			stdin: "ignore",
 			stdout: "ignore",
-			stderr: "pipe",
-			timeout: 5_000,
+			stderr: "ignore",
 		});
-		if (start.exitCode !== 0)
-			throw new Error("Could not start the managed tmux terminal; check the host socket and tmux installation");
+		void supervisor.exited.then(() => {
+			exited = true;
+		});
 		const report = path.join(dir, "report");
 		const deadline = performance.now() + LAUNCH_TIMEOUT;
-		while (performance.now() < deadline) {
-			if (fs.existsSync(report)) {
+		do {
+			try {
 				const result = JSON.parse(fs.readFileSync(report, "utf8")) as Result;
 				if ("error" in result) throw new Error(result.error);
+				accepted = decide(dir, "accepted");
+				if (!accepted) throw new Error(STARTUP_FAILED);
 				return result.result;
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
 			}
-			await Bun.sleep(100);
-		}
-		throw new Error(`OMP did not confirm startup; check tmux session ${pane} and refresh before retrying`);
+			if (exited) throw new Error(STARTUP_FAILED);
+			await Bun.sleep(POLL_MS);
+		} while (performance.now() < deadline);
+		throw new Error("OMP did not confirm startup in time. Check the host configuration.");
 	} finally {
-		fs.rmSync(dir, { recursive: true, force: true });
+		if (!accepted) {
+			if (!supervisor || exited) fs.rmSync(dir, { recursive: true, force: true });
+			else {
+				decide(dir, "cancelled");
+				const grace = Promise.withResolvers<void>();
+				const timer = setTimeout(grace.resolve, STARTUP_STOP_GRACE + 1_000).unref();
+				try {
+					await Promise.race([supervisor.exited, grace.promise]);
+				} finally {
+					clearTimeout(timer);
+				}
+			}
+		}
+		supervisor?.unref();
 	}
 }
 
 /** Private built-CLI entry. Only the host supplies executable, profile, cwd and credentials. */
 export async function runCompanionLifecycle(args: string[], bootstrap: () => Promise<void>): Promise<void> {
-	if (args[0] === "terminal" && args.length === 2 && args[1]) {
-		await terminal(args[1], bootstrap);
-		return;
+	if (args.length === 2 && args[1]) {
+		if (args[0] === "supervise") return supervise(args[1]);
+		if (args[0] === "terminal") return terminal(args[1], bootstrap);
 	}
 	try {
 		const check = args.length === 1 && args[0] === "check";
 		if (!check && args.length !== 3) throw new Error("Invalid managed session request");
 		const request = check ? undefined : parseRequest(args[0], args[1], args[2]);
-		const tmux = request && isLaunch(request) ? tmuxPath() : undefined;
-		const config = validateContext(configFromEnv(), true);
+		const configured = configFromEnv();
+		if (configured.forkSource && request?.op !== "fork") throw new Error("A source store requires Fork");
+		const config = validateContext(configured, true);
 		setProjectDir(config.cwd);
 		const ctx = await sessionContext(config);
 		let result = "";
 		if (!request) result = ctx.bucket;
-		else if (isLaunch(request)) result = await launch(ctx, request, tmux!);
+		else if (isLaunch(request)) result = await launch(ctx, request);
 		else {
 			// Storage uses the already bound profile's index and history paths.
 			const { FileSessionStorage } = await import("./session-storage");

@@ -5698,6 +5698,8 @@ export class SessionManager {
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
+			/** Verify a read-only source after reading its transcript but before publishing the copy. */
+			verifySource?: () => void;
 			/** Id of the fork in place of a minted one (see {@link NewSessionOptions.sessionId}). */
 			sessionId?: string;
 		},
@@ -5746,6 +5748,7 @@ export class SessionManager {
 				verbatimBody = undefined;
 			}
 		}
+		options?.verifySource?.();
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,

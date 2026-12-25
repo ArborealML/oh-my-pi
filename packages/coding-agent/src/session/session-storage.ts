@@ -1,14 +1,14 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { getCompanionSessionsDir, getProfileSessionsDir, getSessionsDir, pathIsWithin } from "@oh-my-pi/pi-utils/dirs";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { ownershipRoot, reserveOwner } from "./companion-ownership";
+import { ownershipRoot, privateCompanionStore, reserveOwner } from "./companion-ownership";
 import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
 export {
 	isSessionLeaseHeld,
@@ -268,7 +268,12 @@ export interface SessionStorage {
 	claimSession?(
 		sessionId: string,
 		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean; requireExisting?: boolean },
+		options?: {
+			draftCwd?: string;
+			draftDirectories?: readonly string[];
+			managed?: boolean;
+			requireExisting?: boolean;
+		},
 	): (() => void) | null;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
@@ -592,6 +597,18 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	}
 }
 
+/**
+ * Explicit paths (including symlink aliases) must not bypass the private store's durable lease.
+ * A private session also must not take its own store's lease for a regular profile journal.
+ */
+function requirePrivateStoreAccess(profile: string, file: string): void {
+	const store = privateCompanionStore(file);
+	if (store === profile) return;
+	if (store || (profile === getCompanionSessionsDir() && pathIsWithin(getProfileSessionsDir(), file))) {
+		throw new SessionLockError(file, "the session belongs to a different Companion store");
+	}
+}
+
 /** All cooperating publishers of a file, including its managed append descriptor, use this key. */
 function acquirePublishLease(profile: string, target: string, managed = false): LeaseHandle {
 	const lease = claimLease(profile, `publish:${target}`, { share: true, managed });
@@ -728,7 +745,10 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	#withPublishLock<T>(fpath: string, operation: () => T): T {
-		return withPublishLease(this.profile ?? getSessionsDir(), path.resolve(fpath), operation);
+		const profile = this.profile ?? getSessionsDir();
+		const target = path.resolve(fpath);
+		requirePrivateStoreAccess(profile, target);
+		return withPublishLease(profile, target, operation);
 	}
 
 	ensureDirSync(dir: string): void {
@@ -1059,6 +1079,7 @@ export class FileSessionStorage implements SessionStorage {
 	openWriter(fpath: string, options?: SessionWriterOptions): SessionStorageWriter {
 		const target = path.resolve(sessionPublishTarget(fpath));
 		const profile = this.profile ?? getSessionsDir();
+		requirePrivateStoreAccess(profile, target);
 		const lease = acquirePublishLease(profile, target, options?.managed);
 		try {
 			const writer = new FileSessionStorageWriter(
@@ -1101,11 +1122,18 @@ export class FileSessionStorage implements SessionStorage {
 	claimSession(
 		sessionId: string,
 		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean; requireExisting?: boolean },
+		options?: {
+			draftCwd?: string;
+			draftDirectories?: readonly string[];
+			managed?: boolean;
+			requireExisting?: boolean;
+		},
 	): (() => void) | null {
+		const profile = this.profile ?? getSessionsDir();
+		requirePrivateStoreAccess(profile, sessionPath);
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if ((onDisk !== undefined || options?.requireExisting) && onDisk !== sessionId) return null;
-		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, {
+		const lease = claimLease(profile, `session:${sessionId}`, {
 			share: true,
 			managed: options?.managed,
 			session: {
@@ -1116,7 +1144,7 @@ export class FileSessionStorage implements SessionStorage {
 			},
 		});
 		if (!lease) return null;
-		if (!ownershipRoot(this.profile)) return lease.release;
+		if (!ownershipRoot(profile)) return lease.release;
 		try {
 			const current = readSessionHeaderIdSync(sessionPath);
 			if (current === onDisk) return lease.release;
@@ -1150,10 +1178,14 @@ export class FileSessionStorage implements SessionStorage {
 		return held.length !== 0 || unknown.length !== 0;
 	}
 
-	#reserveDeletion(sessionPath: string, ownedSessionId?: string) {
+	#reserveDeletion(sessionPath: string, ownedSessionId?: string, requireDurability?: boolean) {
 		const profile = this.profile ?? getSessionsDir();
+		requirePrivateStoreAccess(profile, sessionPath);
 		const root = ownershipRoot(profile);
-		if (!root) return;
+		if (!root) {
+			if (requireDurability) throw new SessionLockError(sessionPath, "durable ownership is no longer enabled");
+			return;
+		}
 		const id = readSessionHeaderIdSync(sessionPath);
 		if (ownedSessionId !== undefined) {
 			// A managed writer already holds the exclusive SQLite transaction. It
@@ -1161,10 +1193,7 @@ export class FileSessionStorage implements SessionStorage {
 			if (!localLeaseHeld(profile, `session:${ownedSessionId}`)) {
 				throw new SessionLockError(sessionPath, "the managed session ownership was lost");
 			}
-			if (
-				id !== ownedSessionId &&
-				(id !== undefined || fs.lstatSync(sessionPath, { throwIfNoEntry: false }))
-			) {
+			if (id !== ownedSessionId && (id !== undefined || fs.lstatSync(sessionPath, { throwIfNoEntry: false }))) {
 				throw new SessionLockError(sessionPath, "the managed session changed");
 			}
 			return;
@@ -1220,11 +1249,8 @@ export class FileSessionStorage implements SessionStorage {
 			verify?: () => void | Promise<void>;
 		},
 	): Promise<void> {
-		using reservation = this.#reserveDeletion(sessionPath, options?.ownedSessionId);
-		if (options?.verify) {
-			if (!reservation) throw new SessionLockError(sessionPath, "durable ownership is no longer enabled");
-			await options.verify();
-		}
+		using reservation = this.#reserveDeletion(sessionPath, options?.ownedSessionId, options?.verify !== undefined);
+		await options?.verify?.();
 		// Read the id while the transcript is still here. Rows are purged only
 		// once that transcript is gone, so a failed unlink does not drop
 		// history/stats for a session that is still on disk. A transcript that

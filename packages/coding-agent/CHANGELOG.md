@@ -12,12 +12,14 @@
 - Use slash commands from OMP Companion while a turn runs. OMP applies the same command handlers and input hooks as the terminal. Ask a side question with `/btw` or `?` and read the answer separately.
 - Read side answers as they stream and follow up in OMP Companion without sending the question to the main agent.
 - OMP Companion now confirms uploads when the agent starts the turn, without waiting for the reply.
-- Change the model for an idle session in OMP Companion without changing your default model.
+- Check each model’s context limit in OMP Companion and change the active session’s model without changing your default.
 - Navigate the model and reasoning effort pickers from OMP Companion with `/switch` and `/effort`.
 - Open Model Hub with `/model` in OMP Companion to assign models to roles. Sign in from the terminal.
 - Edit or cancel a pending steer or follow-up in OMP Companion without recalling the rest of the queue.
 - In an idle session, edit and resend a prompt, rewind the conversation or fork a separate session from OMP Companion.
 - See current context use and the last compaction time in OMP Companion. Dismiss the compaction notice without sending a message.
+- Start and close idle managed sessions from OMP Companion without tmux. Managed sessions can use your usual OMP extensions and settings with a separate session store.
+- Open a separate chat for each subagent in OMP Companion. Read live replies and tool results, send messages, and stop or revive the subagent.
 
 ### Fixed
 

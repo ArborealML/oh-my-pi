@@ -1,16 +1,29 @@
 import { Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
-import { join } from "node:path";
-import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { dirname, join, sep } from "node:path";
+import { getCompanionSessionsDir, getSessionsDir, resolveEquivalentPath } from "@oh-my-pi/pi-utils/dirs";
 
-// An isolated, opted-in profile only. Never enable or remove this directory while any
-// writer is running. Legacy writers do not participate; the hub cannot enable this.
+// Only stores the host opts in. Never enable or remove this directory while any
+// writer is running in the store. Legacy writers do not participate.
 export function ownershipRoot(profile = getSessionsDir()): string | undefined {
 	const root = join(profile, ".companion-owners");
 	const marker = lstatSync(root, { throwIfNoEntry: false });
 	if (!marker) return undefined;
 	if (!marker.isDirectory()) throw new Error("Invalid Companion ownership directory.");
 	return root;
+}
+
+const PRIVATE_STORE_SUFFIX = sep + getCompanionSessionsDir("");
+
+/** Identify a private store from a session path, even when a caller uses a symlink alias. */
+export function privateCompanionStore(file: string): string | undefined {
+	let candidate = resolveEquivalentPath(file, { throughMissing: true });
+	while (candidate.length > 1) {
+		if (candidate.endsWith(PRIVATE_STORE_SUFFIX) && ownershipRoot(candidate)) return candidate;
+		const parent = dirname(candidate);
+		if (parent === candidate) break;
+		candidate = parent;
+	}
 }
 
 // A local SQLite write transaction survives loss of the lease daemon and is released
