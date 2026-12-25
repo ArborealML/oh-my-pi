@@ -11,7 +11,7 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
-import type { CompanionControls } from "../src/modes/companion-controls";
+import type { CompanionControls, ControlState } from "../src/modes/companion-controls";
 import type { CompanionFile } from "../src/modes/companion-files";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
@@ -39,7 +39,7 @@ interface StateFrame {
 			tool?: { id: string; name: string; failed?: boolean; target?: string; intent?: string };
 		}[];
 		todos?: TodoPhase[];
-		controls?: { queue: string[]; steering?: number; images?: true; files?: true; output?: CommandOutput };
+		controls?: ControlState;
 	};
 }
 
@@ -47,6 +47,7 @@ type Frame =
 	| StateFrame
 	| { type: "history"; messages: StateFrame["state"]["messages"]; history: StateFrame["state"]["history"] }
 	| { type: "result"; id: string; request: string; error?: string }
+	| { type: "completions"; id: string; request: string; items: string[] }
 	| { type: "stream"; id: string; stream: string };
 
 const pixel: ImageContent = {
@@ -152,6 +153,96 @@ function link(
 		},
 	};
 }
+
+it("returns only safe, bounded model identifiers on demand", async () => {
+	const expected = ["test/publisher/模型", ...Array.from({ length: 1023 }, (_, n) => `test/model-${n}`)];
+	let secretId = "";
+	let modelRequests = 0;
+	const connection = link(
+		async () => {
+			throw new Error("Model listing must not submit input.");
+		},
+		{
+			controls: {
+				snapshot: () => ({ running: false, model: secretId, queue: [], agents: [] }),
+				*models() {
+					modelRequests++;
+					yield secretId;
+					yield "test/private-model";
+					yield "test/model?key=fixture";
+					yield `test/${"界".repeat(170)}`;
+					yield* expected;
+					yield "test/beyond-limit";
+				},
+				execute: async () => {
+					throw new Error("Model listing must not execute a control action.");
+				},
+				dispose: () => {},
+			},
+			mask: text => text.replaceAll("private-model", "[masked]"),
+		},
+	);
+	secretId = `test/${connection.token}`;
+	try {
+		const { state } = await connection.next("state");
+		expect(state.controls?.model).toBeUndefined();
+		expect(modelRequests).toBe(0);
+		connection.send({ type: "models", id: "first", revision: state.revision, request: "catalog" });
+		const roster = await connection.next("completions");
+		expect(roster).toEqual({ type: "completions", id: "first", request: "catalog", items: expected });
+	} finally {
+		connection.close();
+	}
+});
+
+it("keeps model controls bound to the current idle session and revision", async () => {
+	let model = "test/demo";
+	const connection = link(
+		async () => {
+			throw new Error("Model selection must not submit input.");
+		},
+		{
+			controls: {
+				snapshot: () => ({ running: false, model, queue: [], agents: [] }),
+				models: () => ["test/demo", "test/next"],
+				execute: async (action, verify) => {
+					verify?.();
+					if (action.op === "model" && action.target) model = action.target;
+				},
+				dispose: () => {},
+			},
+		},
+	);
+	const select = (request: string, revision: string, target = "test/next", id = "first") => {
+		connection.send({ type: "control", id, revision, request, action: { op: "model", target } });
+		return connection.next("result", frame => frame.request === request);
+	};
+	try {
+		const { state: initial } = await connection.next("state");
+		connection.session.busy = true;
+		expect((await select("busy", initial.revision)).error).toMatch(/busy/i);
+		connection.session.busy = false;
+		connection.session.terminalOnly = true;
+		expect((await select("terminal", initial.revision)).error).toMatch(/terminal/i);
+		connection.session.terminalOnly = false;
+		expect((await select("other-session", initial.revision, "test/next", "other")).error).toMatch(/another session/i);
+		expect((await select("masked", initial.revision, `test/${connection.token}`)).error).toBeDefined();
+		expect(model).toBe("test/demo");
+
+		// A terminal change with the same transcript and model capabilities invalidates the old view.
+		model = "test/next";
+		const { state: updated } = await connection.next("state", frame => frame.state.controls?.model === "test/next");
+		expect(updated.revision).not.toBe(initial.revision);
+		connection.send({ type: "models", id: "first", revision: initial.revision, request: "stale-list" });
+		expect((await connection.next("result", frame => frame.request === "stale-list")).error).toMatch(/changed/i);
+		expect((await select("stale", initial.revision, "test/demo")).error).toMatch(/changed/i);
+		expect((await select("current", updated.revision, "test/demo")).error).toBeUndefined();
+		const { state: selected } = await connection.next("state", frame => frame.state.controls?.model === "test/demo");
+		expect(selected.messages).toEqual([]);
+	} finally {
+		connection.close();
+	}
+});
 
 it("publishes one terminal-owned decision, accepts only the first answer, and retains the next decision on reconnect", async () => {
 	const connection = link(async () => {});

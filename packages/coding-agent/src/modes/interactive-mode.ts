@@ -6290,7 +6290,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						this.#isShuttingDown ||
 						this.collabGuest ||
 						this.viewSession !== this.session ||
-						this.editorAreaDialogOpen() ||
+						(this.editorAreaDialogOpen() && this.shell.overlays.open()) ||
 						this.approvalOwnsComposer ||
 						this.#extensionUiController.composerAsk()
 					)
@@ -7376,7 +7376,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		};
 		this.#editorAreaDialog = handle;
 		frame.editorArea.set(view.node);
-		this.shell.setHome(view.node);
+		this.shell.setHome(view.node, options?.companion);
 		const focus = options?.focus ?? true;
 		if (focus === true) this.shell.focus(view.node);
 		else if (focus) stopFocus = followFocus(view.node, focus, this.shell);

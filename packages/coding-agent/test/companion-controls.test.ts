@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -16,6 +16,7 @@ import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
+import { testModel } from "./helpers/t-model-3";
 
 const controlsToDispose: CompanionControls[] = [];
 afterEach(() => {
@@ -38,7 +39,7 @@ function fixture(
 	const mode = {
 		sessionManager: manager,
 		session: {
-			model: { input: ["text", "image"] as ("text" | "image")[] },
+			model: { provider: "test", id: "default", input: ["text", "image"] as ("text" | "image")[] },
 			transcriptEpoch: 0,
 			isRunActive: false,
 			isStreaming: false,
@@ -81,6 +82,66 @@ it("advertises file uploads on text-only models and withholds uploads from Colla
 		expect(state.images).toBeUndefined();
 		expect(state.files).toBeUndefined();
 	}
+});
+
+it("does not expose or change models from a Collab guest", async () => {
+	const { controls } = fixture({ guest: {} as CollabGuestLink });
+	expect(controls.snapshot().model).toBeUndefined();
+	expect(() => [...controls.models!()]).toThrow("Collab host");
+	await expect(controls.execute({ op: "model", target: "test/default" })).rejects.toThrow("Collab host");
+});
+
+it("selects only an exact, unambiguous session model without changing the default", async () => {
+	using dir = TempDir.createSync("omp-companion-model-");
+	const authStorage = await AuthStorage.create(":memory:");
+	using _auth = { [Symbol.dispose]: () => authStorage.close() };
+	const first = testModel({ id: "demo" });
+	const second = testModel({ id: "publisher/demo" });
+	const ambiguous = testModel({ id: "ambiguous" });
+	const ambiguousVariant = { ...ambiguous, baseUrl: "https://variant.invalid/v1" };
+	const settings = Settings.isolated();
+	settings.setModelRole("default", "test/demo");
+	const sessionManager = SessionManager.inMemory();
+	const registry = new ModelRegistry(authStorage, dir.join("models.yml"));
+	const session = new AgentSession({
+		agent: new Agent({ initialState: { model: first, systemPrompt: ["Test"], tools: [] } }),
+		sessionManager,
+		settings,
+		modelRegistry: registry,
+	});
+	await using _session = { [Symbol.asyncDispose]: () => session.dispose() };
+	spyOn(session, "getAvailableModels").mockReturnValue([first, second, ambiguous, ambiguousVariant]);
+	spyOn(registry, "hasConfiguredAuth").mockReturnValue(true);
+	const mode = { session, sessionManager, hasPendingSubmission: () => false, compactionQueuedMessages: [] };
+	const controls = createCompanionControls(mode as unknown as InteractiveMode, { terminalOnly: () => false });
+	controlsToDispose.push(controls);
+
+	expect([...controls.models!()]).toEqual(["test/demo", "test/publisher/demo"]);
+	for (const target of ["test/ambiguous", "publisher/demo"]) {
+		await expect(controls.execute({ op: "model", target })).rejects.toThrow("not available");
+	}
+
+	// A local model may need a metadata probe. Do not publish its result in a different session.
+	const metadata = Promise.withResolvers<void>();
+	spyOn(registry, "refreshSelectedModelMetadata").mockImplementationOnce(async model => {
+		await metadata.promise;
+		return model;
+	});
+	const selection = { op: "model", target: "test/publisher/demo" } as const;
+	const stale = controls.execute(selection);
+	mode.sessionManager = SessionManager.inMemory();
+	metadata.resolve();
+	await expect(stale).rejects.toThrow("changed sessions or branches");
+	expect(session.model?.id).toBe(first.id);
+	expect(sessionManager.getEntries().filter(entry => entry.type === "model_change")).toEqual([]);
+
+	mode.sessionManager = sessionManager;
+	registry.suppressSelector(selection.target, Number.MAX_SAFE_INTEGER);
+	await controls.execute(selection);
+	expect(controls.snapshot().model).toBe("test/publisher/demo");
+	expect(settings.getModelRole("default")).toBe("test/demo");
+	expect(registry.isSelectorSuppressed(selection.target)).toBe(true);
+	expect(session.messages).toEqual([]);
 });
 
 it.each(["steer", "followUp"] as const)("refuses stale %s after preparing the text", async op => {

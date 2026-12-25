@@ -2970,9 +2970,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// An explicit selection, including same-model reselection, takes ownership when it publishes. The reset
 				// publishes before its first await, so releasing first lets an in-flight prewalk switch see the newer
 				// selection without a window where the new model is live but the handoff still owns the session.
+				const generation = this.#sessionGeneration;
+				const navigation = this.sessionManager.branchNavigationRevision;
 				if (selection === "explicit") this.#prewalk.releaseHandoff();
 				await this.#setModelWithProviderSessionReset(model);
-				if (selection === "explicit") this.#recovery.notePickedModel();
+				if (
+					selection === "explicit" &&
+					this.#sessionGeneration === generation &&
+					this.sessionManager.branchNavigationRevision === navigation
+				) {
+					this.#recovery.notePickedModel();
+				}
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
@@ -15763,9 +15771,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; preserveSelectorSuppression?: boolean; verifyModelAdmission?: () => void },
 	): Promise<void> {
-		await this.#models.setModelTemporary(model, thinkingLevel, options);
+		const switched = await this.#models.setModelTemporary(model, thinkingLevel, options);
+		if (options?.verifyModelAdmission && !switched) throw new Error("The session or model changed during selection.");
 	}
 
 	/** Apply an agent URL change using the same session-only controls as the model and effort pickers. */

@@ -12,6 +12,8 @@
 - Use slash commands from OMP Companion while a turn runs. OMP applies the same command handlers and input hooks as the terminal. Ask a side question with `/btw` or `?` and read the answer separately.
 - Read side answers as they stream and follow up in OMP Companion without sending the question to the main agent.
 - OMP Companion now confirms uploads when the agent starts the turn, without waiting for the reply.
+- Change the model for an idle session in OMP Companion without changing your default model.
+- Navigate the model and reasoning effort pickers from OMP Companion with `/switch` and `/effort`.
 
 ## [19.8.2] - 2026-12-18
 

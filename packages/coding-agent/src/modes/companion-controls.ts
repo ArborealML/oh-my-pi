@@ -1,6 +1,8 @@
 import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { CollabGuestLink } from "../collab/guest";
+import { formatModelString } from "../config/model-resolver";
 import { IrcBus } from "../irc/bus";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
@@ -24,6 +26,7 @@ import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 
 export interface ControlState {
 	running: boolean;
+	model?: string;
 	images?: true;
 	files?: true;
 	runningInput?: true;
@@ -36,7 +39,7 @@ export interface ControlState {
 }
 
 export interface ControlAction {
-	op: "interrupt" | "steer" | "followUp" | "recall" | "inspect" | "message" | "stop" | "revive";
+	op: "interrupt" | "steer" | "followUp" | "recall" | "inspect" | "message" | "stop" | "revive" | "model";
 	target?: string;
 	text?: string;
 }
@@ -52,6 +55,7 @@ interface AgentControl {
 
 export interface CompanionControls {
 	snapshot(): ControlState;
+	models?(): Iterable<string>;
 	execute(action: ControlAction, verify?: () => void): Promise<void>;
 	dispose(): void;
 }
@@ -135,6 +139,24 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 		options.terminalOnly?.() ??
 		(mode.editorAreaDialogOpen() || mode.shell.overlays.open() || mode.approvalOwnsComposer);
 
+	const verifyModelIdle = (current: Scope): void => {
+		const { session } = current;
+		if (current.guest) throw new Error("Use the Collab host terminal to change this session.");
+		if (terminalOnly()) throw new Error("Finish the open dialog in the terminal first.");
+		if (
+			mode.isShuttingDown ||
+			mode.hasPendingSubmission() ||
+			session.isSessionTransitioning ||
+			running(current) ||
+			session.hasAdmittedSubmission ||
+			session.isCompacting ||
+			session.isBashRunning ||
+			session.isEvalRunning
+		) {
+			throw new Error("The session is busy.");
+		}
+	};
+
 	return {
 		dispose(): void {
 			disposed = true;
@@ -188,8 +210,10 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				if (agents.length >= MAX_AGENTS) break;
 			}
 			if (current.inspection && !current.targets.has(current.inspection.id)) current.inspection = undefined;
+			const model = !current.guest && current.session.model;
 			return {
 				running: running(current),
+				model: model && !model.provider.includes("/") ? formatModelString(model) : undefined,
 				runningInput: options.submitRunning && !current.guest ? true : undefined,
 				images:
 					options.imageInput && !current.guest && current.session.model?.input.includes("image")
@@ -201,6 +225,20 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				agents,
 				inspection: current.inspection,
 			};
+		},
+
+		*models(): IterableIterator<string> {
+			if (disposed) throw new Error("The Companion link is closed.");
+			const current = currentScope();
+			verifyModelIdle(current);
+			const identifiers = new Map<string, boolean>();
+			for (const model of current.session.getAvailableModels()) {
+				if (model.provider.includes("/")) continue;
+				const id = formatModelString(model);
+				identifiers.set(id, !identifiers.has(id));
+			}
+			// Variants can share provider/id. Do not advertise a choice we cannot resolve exactly.
+			for (const [id, unique] of identifiers) if (unique) yield id;
 		},
 
 		async execute(action: ControlAction, verify?: () => void): Promise<void> {
@@ -228,6 +266,40 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 
 			const { session } = current;
 			switch (action.op) {
+				case "model": {
+					verifyModelIdle(current);
+					const target = action.target;
+					const separator = target?.indexOf("/") ?? -1;
+					if (!target || separator < 1 || separator === target.length - 1) {
+						throw new Error("That model is not available for this session.");
+					}
+					const provider = target.slice(0, separator);
+					const id = target.slice(separator + 1);
+					const find = () => {
+						const models = session.getAvailableModels();
+						let match: (typeof models)[number] | undefined;
+						for (const model of models) {
+							if (model.provider !== provider || model.id !== id) continue;
+							if (match) return undefined;
+							match = model;
+						}
+						return match;
+					};
+					const model = find();
+					if (!model) throw new Error("That model is not available for this session.");
+					if (routedModelsAreEqual(session.model, model)) return;
+					await session.setModelTemporary(model, undefined, {
+						preserveSelectorSuppression: true,
+						verifyModelAdmission: () => {
+							verifyScope();
+							verifyModelIdle(current);
+							if (!routedModelsAreEqual(find(), model)) {
+								throw new Error("That model is not available for this session.");
+							}
+						},
+					});
+					return;
+				}
 				case "interrupt":
 				case "steer":
 				case "followUp": {

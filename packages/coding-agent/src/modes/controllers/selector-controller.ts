@@ -462,9 +462,17 @@ export class SelectorController {
 	 * the keys back (in Tern, a click on its row folded under the picker) the picker closes, as a menu
 	 * does on a click outside it, instead of staying open where Esc no longer reaches it.
 	 */
-	#showInEditorArea(build: (done: () => void) => JSXNode, focus: OverlayOptions["focus"] = pickerFocus): void {
+	#showInEditorArea(
+		build: (done: () => void) => JSXNode,
+		focus: OverlayOptions["focus"] = pickerFocus,
+		companion?: OverlayOptions["companion"],
+	): void {
 		const done = (): void => handle.close();
-		const handle = this.ctx.showEditorAreaDialog(() => build(done), { focus, onClose: () => stopDismiss() });
+		const handle = this.ctx.showEditorAreaDialog(() => build(done), {
+			focus,
+			companion,
+			onClose: () => stopDismiss(),
+		});
 		const { shell, composer } = this.ctx;
 		const stopDismiss = createRoot(dispose => {
 			effect(() => {
@@ -1131,6 +1139,7 @@ export class SelectorController {
 				return this.ctx.shell.native() ? picker : bottomSheetView(menuKind, picker);
 			},
 			{
+				companion: companionOverlayScope(this.ctx),
 				focus: root => {
 					menu.focus = firstOfKind(root, "picker");
 					return menu.focus;
@@ -2902,17 +2911,20 @@ export class SelectorController {
 	showThinkingSelector(): void {
 		const viewed = this.ctx.viewSession;
 		const configured = viewed.configuredThinkingLevel();
-		this.#showInEditorArea(done =>
-			ThinkingSelector({
-				current: configured === ThinkingLevel.Inherit ? ThinkingLevel.Off : configured,
-				levels: viewed.getAvailableEffortSelectors(),
-				onSelect: level => {
-					done();
-					// thinking_level_changed refreshes the status line and editor border.
-					this.ctx.viewSession.setThinkingLevel(level);
-				},
-				onCancel: done,
-			}),
+		this.#showInEditorArea(
+			done =>
+				ThinkingSelector({
+					current: configured === ThinkingLevel.Inherit ? ThinkingLevel.Off : configured,
+					levels: viewed.getAvailableEffortSelectors(),
+					onSelect: level => {
+						done();
+						// thinking_level_changed refreshes the status line and editor border.
+						this.ctx.viewSession.setThinkingLevel(level);
+					},
+					onCancel: done,
+				}),
+			pickerFocus,
+			companionOverlayScope(this.ctx),
 		);
 	}
 

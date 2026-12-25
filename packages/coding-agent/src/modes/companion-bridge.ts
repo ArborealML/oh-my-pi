@@ -24,6 +24,11 @@ const TODO_BYTES = 64 * 1024;
 const MAX_TODO_ROWS = 256;
 const MAX_MESSAGES = 200;
 const MAX_COMMANDS = 2_048;
+const MAX_MODELS = 1_024;
+const MODEL_ID_BYTES = 512;
+// The first slash separates the provider; the model may have namespaced path segments.
+const MODEL_ID =
+	/^[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.-]*\/[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.:+-]*(?:\/[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.:+-]*)*$/u;
 export const MAX_COMPANION_DECISION_OPTIONS = 128;
 const FLUSH_MS = 80;
 const POLL_MS = 250;
@@ -101,6 +106,7 @@ type Action = { id: string; request: string } & (
 				| { op: "reply"; target: string; text: string };
 	  }
 	| { type: "complete"; revision: string; text: string }
+	| { type: "models"; revision: string }
 );
 
 export interface CompanionDialog {
@@ -273,6 +279,9 @@ export class CompanionBridge {
 			case "auto_compaction_end":
 				this.#transcriptDirty = true;
 				this.#streamDirty = true;
+				break;
+			case "model_changed":
+				this.#generation++;
 				break;
 			case "agent_start":
 			case "manual_compaction_start":
@@ -482,6 +491,7 @@ export class CompanionBridge {
 
 	#observeControls(view: SessionView): void {
 		let next = this.host.controls?.snapshot();
+		if (next?.model !== undefined && !this.#safeModelId(next.model)) next = { ...next, model: undefined };
 		const output = this.#output;
 		if (output && (output.id !== view.id || output.branch !== this.#branch(view))) this.#output = undefined;
 		else if (next && output) {
@@ -505,6 +515,7 @@ export class CompanionBridge {
 			// must not invalidate every click, but a different generation must.
 			if (
 				next?.running !== this.#controls?.running ||
+				next?.model !== this.#controls?.model ||
 				next?.images !== this.#controls?.images ||
 				next?.files !== this.#controls?.files ||
 				next?.recall !== this.#controls?.recall ||
@@ -519,9 +530,14 @@ export class CompanionBridge {
 		}
 	}
 
+	#verifyModelIdle(view: SessionView): void {
+		if (this.#dialogs.size || view.terminalOnly) throw new Error(TERMINAL_DIALOG_NOTICE);
+		if (view.busy || this.#submitting) throw new Error("The session is busy.");
+	}
+
 	async #control(
 		socket: WebSocket,
-		command: Extract<Action, { type: "control" | "complete" }>,
+		command: Extract<Action, { type: "control" | "complete" | "models" }>,
 		view: SessionView,
 	): Promise<boolean> {
 		const controls = this.host.controls;
@@ -538,9 +554,23 @@ export class CompanionBridge {
 				current.transcriptEpoch !== view.transcriptEpoch
 			)
 				throw new Error("The session changed. Review it before trying again.");
+			return current;
 		};
 		if (command.revision !== this.#revision(view))
 			throw new Error("The session changed. Review it before trying again.");
+		if (command.type === "models") {
+			this.#verifyModelIdle(verify());
+			if (this.#controlling) throw new Error("Another control action is pending.");
+			if (!controls.models) throw new Error("Model selection is not available for this session.");
+			const items: string[] = [];
+			for (const item of controls.models()) {
+				if (!this.#safeModelId(item)) continue;
+				items.push(item);
+				if (items.length === MAX_MODELS) break;
+			}
+			this.#send(socket, { type: "completions", id: view.id, request: command.request, items });
+			return true;
+		}
 		if (command.type === "complete") {
 			if (
 				!this.host.complete ||
@@ -581,10 +611,16 @@ export class CompanionBridge {
 		if ((input || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
 			throw new Error(TERMINAL_DIALOG_NOTICE);
 		if (this.#controlling) throw new Error("Another control action is pending.");
+		if (action.op === "model") {
+			this.#verifyModelIdle(verify());
+			if (!controls.models || !action.target || !this.#safeModelId(action.target)) {
+				throw new Error("That model is not available for this session.");
+			}
+		}
 		// An agent message can await the entire turn. Stop must remain available.
 		const exclusive = action.op !== "message" && action.op !== "inspect";
 		this.#controlling = exclusive;
-		this.#generation++;
+		const generation = ++this.#generation;
 		this.changed();
 		try {
 			if (action.op === "notify") this.#alerts.configure(view.id, action.policy);
@@ -608,6 +644,15 @@ export class CompanionBridge {
 			} else if (input) {
 				this.#notice = undefined;
 				await this.#dispatchInput(socket, view, () => controls.execute(action, verify));
+			} else if (action.op === "model") {
+				await controls.execute(action, () => {
+					const current = verify();
+					this.#verifyModelIdle(current);
+					this.#observeControls(current);
+					if (generation !== this.#generation) {
+						throw new Error("The session changed. Review it before trying again.");
+					}
+				});
 			} else await controls.execute(action, verify);
 		} finally {
 			if (exclusive) this.#controlling = false;
@@ -645,7 +690,7 @@ export class CompanionBridge {
 					return;
 				}
 			}
-		} else if (action.type === "control" || action.type === "complete") {
+		} else if (action.type === "control" || action.type === "complete" || action.type === "models") {
 			try {
 				if (await this.#control(socket, action, view)) return;
 			} catch (cause) {
@@ -1023,6 +1068,10 @@ export class CompanionBridge {
 		return this.host.mask(sanitizeText(text).replaceAll(this.options.token, "[redacted]"));
 	}
 
+	#safeModelId(id: string): boolean {
+		return id.length <= MODEL_ID_BYTES && MODEL_ID.test(id) && this.#decisionText(id, MODEL_ID_BYTES) === id;
+	}
+
 	#decisionText(text: string, bytes: number): string | undefined {
 		if (text.length > bytes || Buffer.byteLength(text) > bytes) return undefined;
 		const clean = sanitizeText(text);
@@ -1143,6 +1192,9 @@ function parseAction(data: unknown): Action | undefined {
 				if (typeof target === "string" && typeof body === "string")
 					return { type, id, request, revision, action: { op, target, text: body } };
 				break;
+			case "model":
+				if (typeof target === "string") return { type, id, request, revision, action: { op, target } };
+				break;
 			case "reply":
 				if (typeof target === "string" && target.length > 0 && target.length <= 128 && typeof body === "string")
 					return { type, id, request, revision, action: { op, target, text: body } };
@@ -1171,6 +1223,7 @@ function parseAction(data: unknown): Action | undefined {
 					};
 		}
 	}
+	if (type === "models" && typeof revision === "string") return { type, id, request, revision };
 	if (typeof text === "string" && typeof revision === "string") {
 		if (type === "submit") return { type, id, request, text, revision, images: value.images, files: value.files };
 		if (type === "complete") return { type, id, request, text, revision };

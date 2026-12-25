@@ -322,7 +322,15 @@ export class ModelControls {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean; prewalk?: boolean; metadataResolved?: boolean },
+		options?: {
+			ephemeral?: boolean;
+			prewalk?: boolean;
+			metadataResolved?: boolean;
+			/** Keep the model's cooldown for other sessions that share the registry. */
+			preserveSelectorSuppression?: boolean;
+			/** Final admission check after metadata preparation, before publishing the model. */
+			verifyModelAdmission?: () => void;
+		},
 		selection: "explicit" | "automatic" = "explicit",
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
@@ -335,15 +343,28 @@ export class ModelControls {
 			? model
 			: await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 		if (isCurrent?.() === false) return false;
+		options?.verifyModelAdmission?.();
 
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
+		const { sessionManager } = this.#host;
+		const sessionId = options?.verifyModelAdmission ? sessionManager.getSessionId() : undefined;
+		const navigation = options?.verifyModelAdmission ? sessionManager.branchNavigationRevision : undefined;
+		if (!options?.preserveSelectorSuppression) {
+			this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
+		}
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel, selection);
+		// End a guarded switch if reconciliation crossed into another session or branch.
+		if (
+			options?.verifyModelAdmission &&
+			(sessionManager.getSessionId() !== sessionId || sessionManager.branchNavigationRevision !== navigation)
+		) {
+			return false;
+		}
 		// Identity, not object equality: the agent's resolver and metadata rebinds swap in refitted rows of the
 		// same model. Only a different model means another selection replaced this one during reconciliation.
 		const landed = routedModelsAreEqual(this.#model, targetModel);
 		if (landed) {
-			this.#host.sessionManager.appendModelChange(
+			sessionManager.appendModelChange(
 				formatModelStringWithRouting(targetModel),
 				options?.prewalk
 					? PREWALK_MODEL_CHANGE_ROLE

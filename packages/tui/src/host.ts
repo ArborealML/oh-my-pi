@@ -35,7 +35,7 @@ import {
 	type TranscriptScroll,
 } from "./term/backend";
 import type { Theme } from "./theme/contract";
-import type { Block } from "./term/paint";
+import { type Block, paintNode } from "./term/paint";
 import { prepareHighlighting } from "./text/highlight";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
@@ -167,6 +167,8 @@ export interface Host {
 	dispatch(event: InputEvent): void;
 	/** The terminal paint of the foremost fullscreen overlay, if it is `node`. Undefined natively. */
 	fullscreenOverlay(node: UiNode): Block | undefined;
+	/** Paint just the focused picker, using the terminal's existing reactive cache. Undefined natively. */
+	focusedPicker(node: UiNode, columns: number, rows: number): Block | undefined;
 	/** Whether the terminal advertises TSP feature `name` (reactive; always false in the terminal renderer). */
 	feature(name: string): boolean;
 	/**
@@ -305,6 +307,7 @@ type Renderer = Pick<
 	| "renew"
 	| "dispatch"
 	| "fullscreenOverlay"
+	| "focusedPicker"
 	| "feature"
 	| "checkoutShown"
 	| "setMouse"
@@ -461,6 +464,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			renew: () => backend.renew(),
 			dispatch: event => backend.dispatch(event),
 			fullscreenOverlay: () => undefined,
+			focusedPicker: () => undefined,
 			feature: name => connection.hasFeature(name),
 			checkoutShown: () => connection.checkout(),
 			setMouse: tracking => driver.setMouse(tracking),
@@ -538,6 +542,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			renew: () => {},
 			dispatch: event => backend.dispatch(event),
 			fullscreenOverlay: node => backend.fullscreenOverlay(node),
+			focusedPicker: (node, columns, rows) => paintNode(backend.environment, node, columns, rows),
 			feature: () => false,
 			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
@@ -601,6 +606,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		},
 		dispatch: event => renderer.dispatch(event),
 		fullscreenOverlay: node => (!stopped && inputAvailable() ? renderer.fullscreenOverlay(node) : undefined),
+		focusedPicker: (node, columns, rows) =>
+			!stopped && inputAvailable() && node.kind === "picker" && options.surface.focused() === node
+				? renderer.focusedPicker(node, columns, rows)
+				: undefined,
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),
 		async suspend(run) {

@@ -164,6 +164,7 @@ export class Shell {
 	readonly #interceptors: InputInterceptor[] = [];
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
+	#homeCompanion: (() => boolean) | undefined;
 	#host: Host | undefined;
 	/** Bumped by every start and stop; a start whose generation moved on was cancelled by a later stop. */
 	#generation = 0;
@@ -377,45 +378,61 @@ export class Shell {
 		return stopping;
 	}
 
+	#companionRoot(): UiNode | undefined {
+		if (this.overlays.open()) return this.overlays.companionRoot();
+		return this.#homeCompanion?.() ? (this.#home ?? undefined) : undefined;
+	}
+
 	/**
-	 * Observe only the foremost opted-in overlay. The terminal host supplies its actual fullscreen paint;
-	 * natively the same mounted tree has an offscreen terminal paint with its own cell hit map.
+	 * Fullscreen reports use the host's paint. For a sheet, paint just the mounted picker:
+	 * the surrounding terminal frame can include unrelated transcript and composer text.
 	 */
 	projectOverlay(maxColumns: number, maxRows: number): OverlayProjection | undefined {
 		const previous = this.#overlayProjection;
 		this.#overlayProjection = undefined;
 		const host = this.#host;
-		const root = this.overlays.companionRoot();
+		const owner = this.#companionRoot();
 		const layers = this.surface.layer();
 		const focused = this.focused();
+		const picker = focused?.kind === "picker";
+		const root = picker ? focused : owner;
 		const theme = this.#theme;
 		const { columns, rows } = this.size();
 		if (
 			!host?.inputAvailable ||
 			!theme ||
+			!owner ||
 			!root ||
-			root.kind !== "overlay" ||
+			(!picker && (root.kind !== "overlay" || owner === this.#home)) ||
+			owner.props().hidden ||
 			root.props().hidden ||
 			!focused ||
 			columns < 1 ||
 			rows < 1 ||
 			columns > maxColumns ||
-			rows > maxRows ||
-			(focused !== root && !within(focused, root)) ||
-			!navigationTree(root, host.native)
+			(!picker && rows > maxRows) ||
+			(focused !== owner && !within(focused, owner)) ||
+			!navigationTree(owner, !picker && host.native) ||
+			(picker && !navigationTree(root, true))
 		)
 			return undefined;
-		const native = host.native;
-		if (!native) host.presentNow();
-		const block = native
-			? this.#paintNativeOverlay(root, focused, columns, rows, untrack(theme))
-			: host.fullscreenOverlay(root);
+		if (!host.native && !picker) host.presentNow();
+		// A second paint environment would evict the terminal's cache and invalidate
+		// the click target whenever the local picker repaints.
+		const block = host.native
+			? this.#paintOverlay(root, focused, columns, rows, untrack(theme))
+			: picker
+				? host.focusedPicker(root, columns, rows)
+				: host.fullscreenOverlay(root);
+		const height = picker ? block?.rows.length : rows;
 		if (
 			!block?.rows.length ||
+			!height ||
+			height > maxRows ||
 			block.cursor ||
 			this.#host !== host ||
 			this.surface.layer() !== layers ||
-			this.overlays.companionRoot() !== root ||
+			this.#companionRoot() !== owner ||
 			this.focused() !== focused
 		)
 			return undefined;
@@ -426,7 +443,7 @@ export class Shell {
 			previous.focused === focused &&
 			previous.layers === layers &&
 			previous.projection.columns === columns &&
-			previous.projection.rows === rows
+			previous.projection.rows === height
 		) {
 			this.#overlayProjection = previous;
 			return previous.projection;
@@ -434,7 +451,7 @@ export class Shell {
 
 		const projection: OverlayProjection = {
 			columns,
-			rows,
+			rows: height,
 			lines: block.rows,
 			dispatch: event => {
 				if (this.projectOverlay(maxColumns, maxRows) !== projection) return false;
@@ -452,7 +469,7 @@ export class Shell {
 						if (!bubbleKey(path, event.key)) widgetFor(focused)?.key?.(focused, event.key, context(path));
 					} else {
 						const mouse = event.mouse;
-						if (mouse.row < 0 || mouse.col < 0 || mouse.row >= rows || mouse.col >= columns) return;
+						if (mouse.row < 0 || mouse.col < 0 || mouse.row >= height || mouse.col >= columns) return;
 						const hits = block.hits;
 						for (let i = (hits?.length ?? 0) - 1; i >= 0; i--) {
 							const hit = hits![i]!;
@@ -479,7 +496,7 @@ export class Shell {
 		return projection;
 	}
 
-	#paintNativeOverlay(root: UiNode, focused: UiNode, columns: number, rows: number, theme: Theme): Block {
+	#paintOverlay(root: UiNode, focused: UiNode, columns: number, rows: number, theme: Theme): Block {
 		ensureTerminalStylesLoaded();
 		const env = (this.#overlayPaint ??= staticEnvironment(theme, { now: Date.now(), reduceMotion: true }));
 		env.setTheme(theme);
@@ -590,9 +607,10 @@ export class Shell {
 	}
 
 	/** Where focus rests when nothing else holds it (the composer's editor). */
-	setHome(node: UiNode | null): void {
+	setHome(node: UiNode | null, companion?: () => boolean): void {
 		const wasHome = this.surface.focused() === this.#home;
 		this.#home = node;
+		this.#homeCompanion = companion;
 		if (wasHome || this.surface.focused() === null) this.focus(node);
 	}
 }
