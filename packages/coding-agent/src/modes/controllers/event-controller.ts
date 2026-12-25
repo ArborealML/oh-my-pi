@@ -3571,13 +3571,13 @@ export class EventController {
 			} else if (!event.skipped) {
 				this.ctx.lastAssistantUsage = undefined;
 				this.ctx.statusLine.refresh();
-				this.ctx.showStatus(label("done"), feedback.state);
+				this.ctx.showStatus(label("done"), feedback.compaction);
 			}
 		} else if (event.result) {
 			this.ctx.rebuildChatFromMessages();
 			this.ctx.statusLine.refresh();
 			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
-			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);
+			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.compaction);
 		} else if (event.errorMessage) {
 			this.ctx.showWarning(event.errorMessage);
 		} else if (event.skipped) {
@@ -3588,7 +3588,7 @@ export class EventController {
 			await this.ctx.renderInitialMessages();
 			this.ctx.statusLine.refresh();
 			await this.ctx.reloadTodos();
-			this.ctx.showStatus(label("done"), feedback.state);
+			this.ctx.showStatus(label("done"), feedback.compaction);
 		} else {
 			this.ctx.showWarning(`${label("pending")} failed; continuing without maintenance`);
 		}

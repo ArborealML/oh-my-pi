@@ -3,8 +3,8 @@
  * the host, icon, lifetime or widget. Unclassified output must remain readable.
  */
 export interface ShowStatusOptions {
-	/** State is visible elsewhere; receipts confirm invisible effects; hints need immediate attention. */
-	kind?: "state" | "receipt" | "hint" | "result";
+	/** State and compaction are visible elsewhere; receipts confirm invisible effects; hints need attention. */
+	kind?: "state" | "compaction" | "receipt" | "hint" | "result";
 	/** Dim the ANSI transcript line (default true). */
 	dim?: boolean;
 	/** Offer a follow-up such as Undo. */
@@ -20,6 +20,7 @@ export interface ShowStatusOptions {
 /** Shared intents for producers that need more than a readable command result. */
 export const feedback = {
 	state: { kind: "state" },
+	compaction: { kind: "compaction" },
 	receipt: { kind: "receipt" },
 	hint: { kind: "hint" },
 } satisfies Record<string, ShowStatusOptions>;
@@ -43,7 +44,7 @@ export type StatusDelivery = "terminal" | "inline" | "success" | "info";
 /** Only a short receipt, time-sensitive hint or interactive action warrants a popup. */
 export function statusDelivery(message: string, options?: ShowStatusOptions): StatusDelivery {
 	if (options?.action) return "success";
-	if (options?.kind === "state") return "terminal";
+	if (options?.kind === "state" || options?.kind === "compaction") return "terminal";
 	if (message.includes("\n")) return "inline";
 	if (options?.kind === "receipt") return "success";
 	if (options?.kind === "hint") return "info";

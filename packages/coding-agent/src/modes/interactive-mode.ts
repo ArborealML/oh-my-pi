@@ -6274,10 +6274,16 @@ export class InteractiveMode implements InteractiveModeContext {
 						transitioning: session.isSessionTransitioning,
 						transcriptEpoch: session.transcriptEpoch,
 						navigation: sessionManager.branchNavigationRevision,
+						contextUsageRevision: session.contextUsageRevision,
 						messages: session.messages,
 						partial: session.agent.state.streamMessage,
 					};
 				},
+				context: () => {
+					const usage = this.session.getContextUsage();
+					return usage && { tokens: usage.tokens, window: usage.contextWindow };
+				},
+				compactedAt: () => this.sessionManager.getLatestCompactionTime(),
 				history: () =>
 					this.session.buildTranscriptSessionContext({
 						collapseCompactedHistory: false,
@@ -7596,7 +7602,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showStatus(message: string, options?: ShowStatusOptions): void {
 		this.#uiHelpers.showStatus(message, options);
-		this.#companion?.notice(message);
+		this.#companion?.notice(message, undefined, options?.kind === "compaction");
 	}
 
 	showError(message: string): void {

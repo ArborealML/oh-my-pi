@@ -17,6 +17,7 @@
 - Open Model Hub with `/model` in OMP Companion to assign models to roles. Sign in from the terminal.
 - Edit or cancel a pending steer or follow-up in OMP Companion without recalling the rest of the queue.
 - In an idle session, edit and resend a prompt, rewind the conversation or fork a separate session from OMP Companion.
+- See current context use and the last compaction time in OMP Companion. Dismiss the compaction notice without sending a message.
 
 ### Fixed
 

@@ -75,6 +75,11 @@ interface Decision {
 	options: string[];
 }
 
+interface Context {
+	tokens: number;
+	window: number;
+}
+
 interface SessionView {
 	id: string;
 	title: string;
@@ -84,12 +89,15 @@ interface SessionView {
 	transitioning: boolean;
 	transcriptEpoch: number;
 	navigation: number;
+	contextUsageRevision?: number;
 	messages: readonly AgentMessage[];
 	partial: AgentMessage | null;
 }
 
 interface CompanionHost {
 	history?(): readonly AgentMessage[];
+	context?(): Context | undefined;
+	compactedAt?(): number | undefined;
 	imageRoot?(): string;
 	controls?: CompanionControls;
 	overlay?(): OverlayProjection | undefined;
@@ -173,6 +181,10 @@ interface SentView {
 	decision?: Decision;
 	dialog?: ProjectedDialog;
 	notice?: string;
+	compactionNotice?: string;
+	context?: Context;
+	contextUsageRevision?: number;
+	compactedAt?: number;
 	stream: string;
 }
 
@@ -221,9 +233,10 @@ export class CompanionBridge {
 	#alerts = new CompanionAlerts(message => this.notice(message));
 	#dialogs = new Set<Dialog>();
 	#overlay: ActiveOverlay | undefined;
-	#notice: { sessionId: string; text: string; key?: string } | undefined;
+	#notice: { sessionId: string; text: string; key?: string; compactionNotice?: string } | undefined;
 	#last: SentView | undefined;
 	#transcriptDirty = true;
+	#contextDirty = true;
 	#commandRefresh = 0;
 	#epoch = -1;
 	#sourceMessages: readonly AgentMessage[] | undefined;
@@ -296,8 +309,11 @@ export class CompanionBridge {
 				break;
 			case "model_changed":
 				this.#generation++;
+				this.#contextDirty = true;
 				break;
 			case "agent_start":
+				this.#contextDirty = true;
+				break;
 			case "manual_compaction_start":
 			case "auto_compaction_start":
 			case "queue_update":
@@ -319,12 +335,21 @@ export class CompanionBridge {
 
 	commandsChanged(): void {
 		this.#commandRefresh = 0;
+		this.#contextDirty = true;
 		this.changed();
 	}
 
-	notice(text: string | undefined, key?: string): void {
+	notice(text: string | undefined, key?: string, compaction = false): void {
 		if (text === undefined && this.#notice?.key !== key) return;
-		this.#notice = text === undefined ? undefined : { sessionId: this.host.view().id, text: this.#text(text), key };
+		this.#notice =
+			text === undefined
+				? undefined
+				: {
+						sessionId: this.host.view().id,
+						text: this.#text(text),
+						key,
+						compactionNotice: compaction ? crypto.randomUUID() : undefined,
+					};
 		this.changed();
 	}
 
@@ -911,14 +936,14 @@ export class CompanionBridge {
 		}
 		let messages = previous?.messages ?? [];
 		let history = previous?.history;
-		if (
+		const transcriptChanged =
 			switched ||
 			this.#epoch !== view.transcriptEpoch ||
 			this.#transcriptDirty ||
 			this.#sourceMessages !== view.messages ||
 			this.#sourceLength !== view.messages.length ||
-			this.#sourceTail !== view.messages.at(-1)
-		) {
+			this.#sourceTail !== view.messages.at(-1);
+		if (transcriptChanged) {
 			this.#epoch = view.transcriptEpoch;
 			this.#sourceMessages = view.messages;
 			this.#sourceLength = view.messages.length;
@@ -929,6 +954,20 @@ export class CompanionBridge {
 			if (history.before[0]) messages.unshift({ role: "custom", text: TRANSCRIPT_OMITTED });
 		}
 		if (!history) return;
+		const branch = this.#branch(view);
+		const compactedAt = this.host.compactedAt?.();
+		let context = previous?.context;
+		// The usage estimate can scan the active branch. Text deltas alone do not change it.
+		if (
+			this.#contextDirty ||
+			transcriptChanged ||
+			previous?.branch !== branch ||
+			previous?.compactedAt !== compactedAt ||
+			previous?.contextUsageRevision !== view.contextUsageRevision
+		) {
+			this.#contextDirty = false;
+			context = this.host.context?.();
+		}
 		// Todo edits need not alter the transcript or invalidate pending controls.
 		const phases = this.host.todos?.();
 		const todoSnapshot = phases && this.#snapshotTodos(phases);
@@ -948,14 +987,11 @@ export class CompanionBridge {
 		const explicitTerminalDialog = this.#dialogs.size > 0 && !decision;
 		const terminalOnly = explicitTerminalDialog || (view.terminalOnly && !decision && !dialog);
 		const turns = this.#observeTurns(view) || undefined;
-		const notice = terminalOnly
-			? TERMINAL_DIALOG_NOTICE
-			: this.#notice?.sessionId === view.id
-				? this.#notice.text
-				: undefined;
-		const next = {
+		const notice = terminalOnly ? TERMINAL_DIALOG_NOTICE : this.#notice?.text;
+		const compactionNotice = terminalOnly ? undefined : this.#notice?.compactionNotice;
+		const next: SentView = {
 			revision: this.#revision(view),
-			branch: this.#branch(view),
+			branch,
 			controls: this.#controls,
 			policy: this.#policy,
 			id: view.id,
@@ -970,6 +1006,10 @@ export class CompanionBridge {
 			decision,
 			dialog,
 			notice,
+			compactionNotice,
+			context,
+			contextUsageRevision: view.contextUsageRevision,
+			compactedAt,
 			stream,
 		};
 		this.#last = next;
@@ -987,7 +1027,11 @@ export class CompanionBridge {
 			previous.turns !== turns ||
 			previous.decision !== decision ||
 			previous.dialog !== dialog ||
-			previous.notice !== notice
+			previous.notice !== notice ||
+			previous.compactionNotice !== compactionNotice ||
+			previous.context?.tokens !== context?.tokens ||
+			previous.context?.window !== context?.window ||
+			previous.compactedAt !== compactedAt
 		) {
 			const { id, title, project, busy } = next;
 			this.#send(socket, {
@@ -1007,6 +1051,9 @@ export class CompanionBridge {
 					decision,
 					dialog,
 					notice,
+					compactionNotice,
+					context,
+					compactedAt,
 					stream,
 				},
 			});

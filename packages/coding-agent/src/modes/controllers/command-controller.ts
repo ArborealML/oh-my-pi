@@ -2396,7 +2396,7 @@ export class CommandController {
 		this.ctx.statusLine.refresh();
 		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
 		// The shake's token divider confirms it; the counts are text-terminal detail.
-		this.ctx.showStatus(formatShakeSummary(result, label), feedback.state);
+		this.ctx.showStatus(formatShakeSummary(result, label), feedback.compaction);
 	}
 
 	async executeCompaction(
@@ -2482,7 +2482,7 @@ export class CommandController {
 				}
 				this.ctx.statusLine.refresh();
 				// Every completed compaction leaves a token divider, its sole confirmation in Tern.
-				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols), feedback.state);
+				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols), feedback.compaction);
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {

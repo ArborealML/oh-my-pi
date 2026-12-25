@@ -16,7 +16,9 @@ import type { CompanionFile } from "../src/modes/companion-files";
 import type { CompanionTurns } from "../src/modes/companion-turns";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
-import type { SessionEntry } from "../src/session/session-entries";
+import { CURRENT_SESSION_VERSION, type SessionEntry } from "../src/session/session-entries";
+import { SessionManager } from "../src/session/session-manager";
+import { SHAKE_DELTA_TYPE } from "../src/session/shake-delta";
 import type { TodoPhase } from "../src/tools/details/todo";
 import { Shell, type OverlayProjection } from "../src/ui/shell/shell";
 import { initTheme } from "../src/ui/theme/service";
@@ -35,6 +37,9 @@ interface StateFrame {
 		decision?: { id: string; options: string[]; wait?: string };
 		dialog?: { id: string; cols: number; lines: string[] };
 		notice?: string;
+		compactionNotice?: string;
+		compactedAt?: number;
+		context?: { tokens: number; window: number };
 		stream: string;
 		messages: {
 			role: string;
@@ -72,6 +77,8 @@ function link(
 		todos?: () => TodoPhase[];
 		controls?: CompanionControls;
 		mask?: (text: string) => string;
+		context?: () => StateFrame["state"]["context"];
+		compactedAt?: () => number | undefined;
 		overlay?: () => OverlayProjection | undefined;
 		turns?: CompanionTurns;
 	} = {},
@@ -118,6 +125,7 @@ function link(
 		transitioning: false,
 		transcriptEpoch: 0,
 		navigation: 0,
+		contextUsageRevision: 0,
 		messages: [] as AgentMessage[],
 		partial: null as AgentMessage | null,
 	};
@@ -1278,6 +1286,203 @@ it("can submit after a custom overlay is closed even before the extension calls 
 		done?.();
 		await result;
 		connection.close();
+	}
+});
+
+it("publishes context and compaction time independently without invalidating controls", async () => {
+	let context: StateFrame["state"]["context"] = { tokens: 900, window: 1024 };
+	let compactedAt: number | undefined;
+	let reads = 0;
+	const connection = link(async () => {}, {
+		context: () => {
+			reads++;
+			return context;
+		},
+		compactedAt: () => compactedAt,
+	});
+	try {
+		const { state: initial } = await connection.next("state");
+		expect(initial.context).toEqual({ tokens: 900, window: 1024 });
+		expect(initial.compactedAt).toBeUndefined();
+
+		compactedAt = 100;
+		connection.bridge.changed();
+		const { state: compacted } = await connection.next("state");
+		expect(compacted.compactedAt).toBe(100);
+		expect(compacted.context).toEqual(initial.context);
+		expect(compacted.revision).toBe(initial.revision);
+
+		context = { tokens: 0, window: 2048 };
+		connection.session.contextUsageRevision++;
+		connection.bridge.changed();
+		const { state: refreshed } = await connection.next("state");
+		expect(refreshed.context).toEqual({ tokens: 0, window: 2048 });
+		expect(refreshed.compactedAt).toBe(100);
+		expect(refreshed.revision).toBe(initial.revision);
+
+		const readsBeforeDeltas = reads;
+		const text = { type: "text" as const, text: "" };
+		const message = assistantMessage([text]);
+		connection.session.partial = message;
+		for (const delta of ["reply ", "in progress"]) {
+			text.text += delta;
+			connection.bridge.onSessionEvent({
+				type: "message_update",
+				message,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta, partial: message },
+			});
+			expect((await connection.next("stream")).stream).toBe(text.text);
+		}
+		expect(reads).toBe(readsBeforeDeltas);
+
+		context = undefined;
+		connection.session.contextUsageRevision++;
+		connection.bridge.changed();
+		const { state: unavailable } = await connection.next("state");
+		expect(unavailable.context).toBeUndefined();
+		expect(unavailable.revision).toBe(initial.revision);
+	} finally {
+		connection.close();
+	}
+});
+
+it("keeps one dismissal identity per compaction notice through reconnects and clears it on send", async () => {
+	const connection = link(async () => {}, { compactedAt: () => 100 });
+	const text = "Context compacted";
+	const publish = () => connection.bridge.notice(text, undefined, true);
+	try {
+		const { state: initial } = await connection.next("state");
+		expect(initial.compactedAt).toBe(100);
+		expect(initial.compactionNotice).toBeUndefined();
+
+		publish();
+		const { state: first } = await connection.next("state");
+		expect(first.notice).toBe(text);
+		expect(first.compactionNotice).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+		expect(first.revision).toBe(initial.revision);
+
+		connection.reconnect();
+		const { state: reconnected } = await connection.next("state");
+		expect(reconnected.compactionNotice).toBe(first.compactionNotice);
+
+		publish();
+		const { state: second } = await connection.next("state");
+		expect(second.notice).toBe(text);
+		expect(second.compactionNotice).toEqual(expect.any(String));
+		expect(second.compactionNotice).not.toBe(first.compactionNotice);
+		expect(second.revision).toBe(first.revision);
+
+		connection.session.terminalOnly = true;
+		connection.bridge.changed();
+		const { state: blocked } = await connection.next("state");
+		expect(blocked.notice).toMatch(/terminal/i);
+		expect(blocked.compactionNotice).toBeUndefined();
+
+		connection.session.terminalOnly = false;
+		connection.bridge.changed();
+		const { state: unblocked } = await connection.next("state");
+		expect(unblocked.compactionNotice).toBe(second.compactionNotice);
+
+		connection.bridge.notice(text);
+		const { state: ordinary } = await connection.next("state");
+		expect(ordinary.notice).toBe(text);
+		expect(ordinary.compactionNotice).toBeUndefined();
+
+		publish();
+		const { state: ready } = await connection.next("state");
+		connection.send({ type: "submit", id: "first", revision: ready.revision, request: "send", text: "Continue" });
+		expect((await connection.next("result", frame => frame.request === "send")).error).toBeUndefined();
+		const { state: cleared } = await connection.next("state", frame => frame.state.notice === undefined);
+		expect(cleared.compactionNotice).toBeUndefined();
+		expect(cleared.compactedAt).toBe(100);
+	} finally {
+		connection.close();
+	}
+});
+
+it("reports the latest persisted compaction on the active branch without replaying its notice on restart", async () => {
+	using dir = TempDir.createSync("companion-compaction-");
+	const file = dir.join("session.jsonl");
+	const timestamp = (ms: number) => new Date(ms).toISOString();
+	const entries = [
+		{
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "fixture-session",
+			timestamp: timestamp(0),
+			cwd: dir.path(),
+		},
+		{
+			type: "message",
+			id: "root",
+			parentId: null,
+			timestamp: timestamp(0),
+			message: { role: "user", content: "Prompt", timestamp: 0 },
+		},
+		{
+			type: "message",
+			id: "reply",
+			parentId: "root",
+			timestamp: timestamp(0),
+			message: assistantMessage([
+				{ type: "thinking", thinking: "reasoning" },
+				{ type: "text", text: "Reply" },
+			]),
+		},
+		{
+			type: "compaction",
+			id: "other-branch",
+			parentId: "reply",
+			timestamp: timestamp(3000),
+			summary: "Later wall time, different branch.",
+			firstKeptEntryId: "root",
+			tokensBefore: 120,
+		},
+		{
+			type: "compaction",
+			id: "summary",
+			parentId: "reply",
+			timestamp: timestamp(0),
+			summary: "Earlier compaction on the active branch.",
+			firstKeptEntryId: "root",
+			tokensBefore: 110,
+		},
+		{
+			type: "custom",
+			id: "shake",
+			parentId: "summary",
+			timestamp: timestamp(2000),
+			customType: SHAKE_DELTA_TYPE,
+			data: {
+				at: 2000,
+				ops: [{ kind: "thinking", entryId: "reply" }],
+				marker: { method: "shake", trigger: "shake", tokensBefore: 100, tokensFreed: 10 },
+			},
+		},
+	];
+	await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const manager = await SessionManager.open(file, dir.path(), undefined, {
+		suppressBreadcrumb: true,
+		throwIfMissing: true,
+	});
+	const connection = link(async () => {}, { compactedAt: () => manager.getLatestCompactionTime() });
+	const select = async (id: string) => {
+		manager.branch(id);
+		connection.session.navigation = manager.branchNavigationRevision;
+		connection.bridge.changed();
+		return (await connection.next("state")).state;
+	};
+	try {
+		const { state: resumed } = await connection.next("state");
+		expect(resumed.compactedAt).toBe(2000);
+		expect(resumed.notice).toBeUndefined();
+		expect(resumed.compactionNotice).toBeUndefined();
+		expect((await select("summary")).compactedAt).toBe(0);
+		expect((await select("root")).compactedAt).toBeUndefined();
+		expect((await select("other-branch")).compactedAt).toBe(3000);
+	} finally {
+		connection.close();
+		await manager.close();
 	}
 });
 
