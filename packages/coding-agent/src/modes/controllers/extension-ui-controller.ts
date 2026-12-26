@@ -18,6 +18,7 @@ import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import { type CompanionBridge, type CompanionDialog, MAX_COMPANION_DECISION_OPTIONS } from "../companion-bridge";
+import { companionOverlayScope } from "../companion-overlay";
 import type {
 	CompactOptions,
 	ExtensionActions,
@@ -1940,8 +1941,9 @@ export class ExtensionUiController {
 							},
 						}) ?? [],
 					);
+				const managedDialog = presentation && !options?.humanWait ? companionOverlayScope(this.ctx) : undefined;
 				if (!options?.overlay) {
-					handle = this.#showEditorAreaDialog(view, { onClose: release });
+					handle = this.#showEditorAreaDialog(view, { onClose: release, managedDialog });
 					if (closed) handle.close();
 					else surface?.mount(handle.node, !!onPaint);
 					return;
@@ -1954,6 +1956,7 @@ export class ExtensionUiController {
 					focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
 					blockUnderlyingFocus: fullscreen && !native,
 					mouse: options.mouse,
+					managedDialog,
 					onClose: release,
 				});
 				if (closed) {
@@ -2237,7 +2240,7 @@ export class ExtensionUiController {
 					});
 				}
 				hide = present(settle, companion && kind !== "user" ? publish : undefined);
-				if (!settled && companion) releaseCompanion = companion.presentDialog(pending);
+				if (!settled && companion) releaseCompanion = companion.presentDialog(pending, onAbort);
 			} catch (error) {
 				settled = true;
 				signal?.removeEventListener("abort", onAbort);

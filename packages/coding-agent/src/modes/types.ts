@@ -389,6 +389,8 @@ export interface InteractiveModeInitOptions {
 	companionReady?: () => void;
 	/** Only the exact session initialized by the managed launch can be closed from Companion. */
 	companionManaged?: () => boolean;
+	/** Arm a restart of the exact managed journal before shutting down. Throws if it cannot be armed. */
+	companionRestart?: () => void;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
 	/** Host-owned work that can wait until the live composer has had time to handle input. */

@@ -35,7 +35,7 @@ interface StateFrame {
 		branch: string;
 		history: { before: [number, number]; positions: [number, number][] };
 		decision?: { id: string; options: string[]; wait?: string };
-		dialog?: { id: string; cols: number; lines: string[] };
+		dialog?: { id: string; cols: number; lines: string[]; fallback?: "interactive" | "recovery" };
 		notice?: string;
 		compactionNotice?: string;
 		compactedAt?: number;
@@ -90,6 +90,8 @@ function link(
 		context?: () => StateFrame["state"]["context"];
 		compactedAt?: () => number | undefined;
 		overlay?: () => OverlayProjection | undefined;
+		managedDialog?: () => { owner: object; focus: object | null; projection?: OverlayProjection; cancel(): boolean };
+		restart?: () => void;
 		turns?: CompanionTurns;
 		shutdown?: (receipt: () => boolean) => void;
 	} = {},
@@ -1853,6 +1855,85 @@ it("persists only final errors and qualifying completions, including time before
 	alerts.resolve(id);
 	expect(records().some(record => record.id === id)).toBe(false);
 	expect(errors).toEqual([]);
+});
+
+it("binds managed recovery to the current dialog, never exposes masked rows or overrides decisions", async () => {
+	let owner = {};
+	let restarts = 0;
+	let cancelled = 0;
+	const events: string[] = [];
+	const projection: OverlayProjection = {
+		columns: 32,
+		rows: 1,
+		lines: ["Private material"],
+		dispatch(event) {
+			if (event.type === "key") events.push(event.key.raw);
+			return true;
+		},
+	};
+	const connection = link(async () => {}, {
+		controls: {
+			snapshot: () => ({ running: false, queue: [], agents: [] }),
+			async execute() {
+				throw new Error("Unexpected session action");
+			},
+			dispose() {},
+		},
+		managedDialog: () => ({
+			owner,
+			focus: null,
+			projection,
+			cancel() {
+				cancelled++;
+				return true;
+			},
+		}),
+		mask: text => text.replaceAll("Private", "***"),
+		restart: () => {
+			restarts++;
+		},
+	});
+	const { session, bridge, next } = connection;
+	async function key(state: StateFrame["state"], key: string) {
+		const request = crypto.randomUUID();
+		connection.send({
+			type: "control",
+			id: session.id,
+			revision: state.revision,
+			request,
+			action: { op: "dialog", target: state.dialog!.id, key, x: 0, y: 0 },
+		});
+		return (await next("result", result => result.request === request)).error;
+	}
+	try {
+		session.terminalOnly = true;
+		expect((await next("state")).state.dialog).toBeUndefined();
+		session.managed = true;
+		bridge.changed();
+		const first = (await next("state", f => f.state.dialog?.fallback === "recovery")).state;
+		expect(JSON.stringify(first)).not.toContain("material");
+		expect(await key(first, "enter")).toBeDefined();
+		expect(await key(first, "text:hello")).toBeDefined();
+		owner = {};
+		expect(await key(first, "restart")).toBeDefined();
+		expect(await key(first, "escape")).toBeDefined();
+		expect(restarts).toBe(0);
+		expect(cancelled).toBe(0);
+		const second = (await next("state", f => !!f.state.dialog && f.state.dialog.id !== first.dialog!.id)).state;
+		expect(await key(second, "escape")).toBeUndefined();
+		expect(cancelled).toBe(1);
+		const release = bridge.presentDialog({ title: "Permission", options: ["Deny"], answer() {} });
+		const question = (await next("state", f => !!f.state.decision)).state;
+		expect(question.dialog).toBeUndefined();
+		expect(await key(second, "restart")).toBeDefined();
+		release();
+		const current = (await next("state", f => !!f.state.dialog && f.state.dialog.id !== second.dialog!.id)).state;
+		expect(await key(current, "restart")).toBeUndefined();
+		expect(restarts).toBe(1);
+		expect(events).toEqual([]);
+	} finally {
+		connection.close();
+	}
 });
 
 it("forwards only current overlay cells and scoped input while a submit is pending", async () => {

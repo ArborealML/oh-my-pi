@@ -7,6 +7,7 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { findNode } from "@oh-my-pi/pi-coding-agent/ui/node-tree";
 import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { nativeShell } from "../../helpers/native-shell";
 
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
@@ -313,6 +314,198 @@ describe("Shell", () => {
 		};
 		return { driver, flush };
 	}
+
+	it("projects only the current canvas and delivers keyboard, paste, click, wheel and Escape within it", async () => {
+		const shell = new Shell();
+		const term = memoryTerminal({ columns: 64, rows: 16 });
+		const status = signal("Ready");
+		const globalKeys = vi.fn(() => true);
+		await shell.start({ theme: currentTheme, native: false, driver: term.options });
+		shell.transcript.append(() => <text text="Unrelated transcript" />);
+		shell.addGlobalKeyHandler(globalKeys);
+		const handle = shell.overlays.show(
+			() => (
+				<overlay>
+					<canvas
+						paint={() => [`Dialog: ${status()}`]}
+						onKey={key => {
+							if (key.id === "escape") handle.close();
+							else if (key.id === "enter") status.set("Entered");
+							else return false;
+							return true;
+						}}
+						onPaste={paste => {
+							status.set(paste.text);
+							return true;
+						}}
+						onMouse={mouse => {
+							if (mouse.button === "wheel-down") status.set("Scrolled");
+							else if (mouse.button === "left" && mouse.col === 0 && mouse.row === 0) status.set("Clicked");
+							else return false;
+							return true;
+						}}
+					/>
+				</overlay>
+			),
+			{ focus: root => root.children()[0]!, managedDialog: () => true },
+		);
+		try {
+			const first = shell.projectManagedDialog(handle.node, 80, 24)!;
+			expect(first.lines.join("\n")).toContain("Dialog: Ready");
+			expect(first.lines.join("\n")).not.toContain("Unrelated transcript");
+			expect(shell.projectOverlay(80, 24)).toBeUndefined();
+			shell.host!.presentNow();
+			expect(shell.projectManagedDialog(handle.node, 80, 24)).toBe(first);
+
+			const globalsBefore = globalKeys.mock.calls.length;
+			const enter = { type: "key", key: { id: "enter", raw: "\r", kind: "press" } } as const;
+			expect(first.dispatch(enter)).toBe(true);
+			expect(status()).toBe("Entered");
+			expect(first.dispatch(enter)).toBe(false);
+
+			const current = shell.projectManagedDialog(handle.node, 80, 24)!;
+			expect(current.dispatch({ type: "paste", paste: { text: "Pasted" } })).toBe(true);
+			expect(status()).toBe("Pasted");
+			for (const [button, expected] of [
+				["left", "Clicked"],
+				["wheel-down", "Scrolled"],
+			] as const) {
+				const frame = shell.projectManagedDialog(handle.node, 80, 24)!;
+				const row = frame.lines.findIndex(line => line.includes("Dialog:"));
+				expect(frame.dispatch({ type: "mouse", mouse: { row, col: 2, button, action: "press", mods: [] } })).toBe(
+					true,
+				);
+				expect(status()).toBe(expected);
+			}
+
+			expect(shell.cancelManagedDialog(handle.node)).toBe(true);
+			expect(shell.overlays.open()).toBe(false);
+			expect(shell.cancelManagedDialog(handle.node)).toBe(false);
+			expect(globalKeys.mock.calls).toHaveLength(globalsBefore);
+		} finally {
+			shell.overlays.closeAll();
+			shell.transcript.clear();
+			await shell.stop();
+		}
+	});
+
+	it("only projects an opted-in editor-area owner in Tern and stops typing when focus moves", async () => {
+		await using ui = await nativeShell();
+		const { shell } = ui;
+		const text = signal("");
+		const type = (key: tui.KeyEvent): boolean => {
+			if (!key.text) return false;
+			text.set(text() + key.text);
+			if (key.text === "界") {
+				shell.overlays.show(() => <overlay head="Next dialog" onKey={() => true} />);
+			}
+			return true;
+		};
+		const editorArea = (
+			<col onKey={type}>
+				<text text={() => `Dialog: ${text()}`} />
+			</col>
+		) as UiNode;
+		shell.setHome(editorArea, undefined, () => true);
+		expect(shell.projectManagedDialog(editorArea, 80, 24)).toBeUndefined();
+		shell.dock.slot("composer").set(() => (
+			<col>
+				<text text="Unrelated composer chrome" />
+				{editorArea}
+			</col>
+		));
+		try {
+			const frame = shell.projectManagedDialog(editorArea, 80, 24)!;
+			expect(frame.lines.join("\n")).toContain("Dialog:");
+			expect(frame.lines.join("\n")).not.toContain("Unrelated composer chrome");
+			expect(frame.dispatch({ type: "paste", paste: { text: "a界z" } })).toBe(true);
+			expect(text()).toBe("a界");
+			expect(shell.projectManagedDialog(editorArea, 80, 24)).toBeUndefined();
+			expect(shell.cancelManagedDialog(editorArea)).toBe(false);
+		} finally {
+			shell.overlays.closeAll();
+			shell.dock.slot("composer").clear();
+		}
+	});
+
+	it("rejects a stale click when identical cells move under a different action handler", async () => {
+		const shell = new Shell();
+		const term = memoryTerminal({ columns: 64, rows: 16 });
+		await shell.start({ theme: currentTheme, native: false, driver: term.options });
+		const retarget = signal(false);
+		const answers: string[] = [];
+		const dialog = shell.overlays.show(
+			() => {
+				const button = <button text="Accept" />;
+				const first = <col onAction={() => answers.push("first")}>{button}</col>;
+				const second = <col onAction={() => answers.push("second")}>{button}</col>;
+				return <overlay>{() => (retarget() ? second : first)}</overlay>;
+			},
+			{ managedDialog: () => true },
+		);
+		try {
+			const old = shell.projectManagedDialog(dialog.node, 80, 24)!;
+			const row = old.lines.findIndex(line => line.includes("Accept"));
+			const click = { type: "mouse", mouse: { row, col: 2, button: "left", action: "press", mods: [] } } as const;
+			retarget.set(true);
+			expect(old.dispatch(click)).toBe(false);
+			expect(answers).toEqual([]);
+
+			const current = shell.projectManagedDialog(dialog.node, 80, 24)!;
+			expect(current.lines).toEqual(old.lines);
+			expect(current.dispatch(click)).toBe(true);
+			expect(answers).toEqual(["second"]);
+		} finally {
+			shell.overlays.closeAll();
+			await shell.stop();
+		}
+	});
+
+	it("withholds unclassified dialogs and opted-in editors and gives normal projection priority", async () => {
+		const shell = new Shell();
+		const term = memoryTerminal({ columns: 64, rows: 16 });
+		await shell.start({ theme: currentTheme, native: false, driver: term.options });
+		try {
+			const unknown = shell.overlays.show(() => <overlay head="Local-only dialog" />);
+			expect(shell.projectManagedDialog(unknown.node, 80, 24)).toBeUndefined();
+			unknown.close();
+			const editor = shell.overlays.show(
+				() => (
+					<overlay>
+						<input text="Private draft" />
+					</overlay>
+				),
+				{ managedDialog: () => true },
+			);
+			expect(shell.projectManagedDialog(editor.node, 80, 24)).toBeUndefined();
+			editor.close();
+			const protectedDialog = shell.overlays.show(
+				() => (
+					<col role="omp.secret-paste.line">
+						<text text="Credential preview" />
+					</col>
+				),
+				{ managedDialog: () => true },
+			);
+			expect(shell.projectManagedDialog(protectedDialog.node, 80, 24)).toBeUndefined();
+			protectedDialog.close();
+			const report = shell.overlays.show(
+				() => (
+					<overlay size="full">
+						<text text="Opted-in report" />
+					</overlay>
+				),
+				{ companion: () => true, managedDialog: () => true },
+			);
+			const frame = shell.projectOverlay(80, 24)!;
+			expect(frame.lines.join("\n")).toContain("Opted-in report");
+			expect(shell.projectManagedDialog(report.node, 80, 24)).toBeUndefined();
+			expect(shell.projectOverlay(80, 24)).toBe(frame);
+		} finally {
+			shell.overlays.closeAll();
+			await shell.stop();
+		}
+	});
 
 	it("a stop issued while a start waits on the previous hand-back stops the new host", async () => {
 		const { driver, flush } = heldTerminal();

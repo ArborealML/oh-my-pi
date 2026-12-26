@@ -25,6 +25,7 @@ import {
 	type Host,
 	type HostOptions,
 	type KeyEvent,
+	type PasteEvent,
 	type Reactive,
 	type Signal,
 	type Surface,
@@ -34,11 +35,14 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { bubbleKey, bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, painterFor, type StaticEnvironment, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { PREFS_SEARCH_ROLE } from "@oh-my-pi/pi-tui/term/painters/prefs";
+import { findPrefsRow } from "@oh-my-pi/pi-tui/term/painters/prefs-model";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { dispatchHit, widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 
@@ -104,7 +108,7 @@ export interface TerminalSize {
 	readonly rows: number;
 }
 
-export type OverlayInput = Extract<InputEvent, { type: "key" | "mouse" }>;
+export type OverlayInput = Extract<InputEvent, { type: "key" | "mouse" | "paste" }>;
 
 /** A particular painted overlay and the only input path that can act on it. */
 export interface OverlayProjection extends TerminalSize {
@@ -121,8 +125,60 @@ interface ProjectedOverlay {
 	readonly projection: OverlayProjection;
 }
 
+interface ManagedDialogTarget {
+	readonly host: Host;
+	readonly layers: readonly UiNode[];
+	readonly path: readonly UiNode[];
+	readonly size: TerminalSize;
+}
+
+type DialogTree = (readonly UiNode[])[];
+
+interface ProjectedManagedDialog extends ManagedDialogTarget {
+	readonly tree: DialogTree;
+	readonly block: Block;
+	readonly projection: OverlayProjection;
+}
+
+/** These built-in dialogs stay local even if an ancestor has opted in. */
+const PROTECTED_DIALOG_ROLES = {
+	"omp.approval": true,
+	"omp.ask.card": true,
+	"omp.overlay.login": true,
+	"omp.overlay.mcpAdd": true,
+	"omp.secret-paste.line": true,
+};
+
+function visiblePath(path: readonly UiNode[]): boolean {
+	return path.length > 0 && path.every(node => !node.disposed && !node.props().hidden);
+}
+
+function sameManagedTarget(a: ManagedDialogTarget, b: ManagedDialogTarget | undefined): boolean {
+	return (
+		b !== undefined &&
+		a.host === b.host &&
+		a.layers === b.layers &&
+		a.size === b.size &&
+		a.path.length === b.path.length &&
+		a.path.every((node, i) => node === b.path[i])
+	);
+}
+
+/** Unchanged cells can still have a different action path when a node moves to a new parent. */
+function sameDialogTree(a: DialogTree, b: DialogTree): boolean {
+	return a.length === b.length && a.every((children, i) => children === b[i]);
+}
+
+const ESCAPE_KEY: KeyEvent = { id: "escape", raw: "\x1b", kind: "press" };
+
+function wheelKey(mouse: MouseEvent): KeyEvent | undefined {
+	if (mouse.button === "wheel-up") return { id: "up", raw: "\x1b[A", kind: "press" };
+	if (mouse.button === "wheel-down") return { id: "down", raw: "\x1b[B", kind: "press" };
+	return undefined;
+}
+
 /** An opted-in screen must not acquire text editing, typed approvals or a nested dialog. */
-function navigationTree(root: UiNode, offscreen: boolean): boolean {
+function navigationTree(root: UiNode, offscreen: boolean, managed = false, tree?: DialogTree): boolean {
 	const pending = [root];
 	let count = 1;
 	while (pending.length) {
@@ -134,13 +190,29 @@ function navigationTree(root: UiNode, offscreen: boolean): boolean {
 			node.kind === "editor" ||
 			node.handlers.onEdit ||
 			node.handlers.onSend ||
-			(offscreen && !painterFor(node))
+			(offscreen && !painterFor(node)) ||
+			(managed && Object.hasOwn(PROTECTED_DIALOG_ROLES, node.props().role ?? ""))
 		)
 			return false;
 		const children = node.children();
 		count += children.length;
 		if (count > 8192) return false;
-		for (const child of children) pending.push(child);
+		if (children.length) tree?.push(children);
+		if (managed && node.kind === "prefs") {
+			const props = (node as UiNode<"prefs">).props();
+			if (props.editing) {
+				const row = findPrefsRow(props, props.editing.row);
+				if (!row || (row.control.k === "text" && row.control.secret)) return false;
+			}
+			// The terminal prefs painter draws this query itself. It is not an editor draft.
+			for (const child of children) {
+				if (child.kind === "input" && child.props().role === PREFS_SEARCH_ROLE && !child.children().length)
+					continue;
+				pending.push(child);
+			}
+		} else {
+			for (const child of children) pending.push(child);
+		}
 	}
 	return true;
 }
@@ -165,6 +237,7 @@ export class Shell {
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
 	#homeCompanion: (() => boolean) | undefined;
+	#homeManagedDialog: (() => boolean) | undefined;
 	#host: Host | undefined;
 	/** Bumped by every start and stop; a start whose generation moved on was cancelled by a later stop. */
 	#generation = 0;
@@ -173,9 +246,10 @@ export class Shell {
 	#stopping: Promise<void> | undefined;
 	#theme: Accessor<Theme> | undefined;
 	#overlayProjection: ProjectedOverlay | undefined;
+	#managedDialogProjection: ProjectedManagedDialog | undefined;
 	#companionInput = false;
 
-	/** True only while dispatching a key or click from the projected dialog. */
+	/** True only while dispatching Companion input to a dialog. */
 	get companionInput(): boolean {
 		return this.#companionInput;
 	}
@@ -361,6 +435,7 @@ export class Shell {
 		const host = this.#host;
 		this.#host = undefined;
 		this.#overlayProjection = undefined;
+		this.#managedDialogProjection = undefined;
 		this.#overlayPaint = undefined;
 		this.#unwatchResize?.();
 		this.#unwatchResize = undefined;
@@ -428,7 +503,7 @@ export class Shell {
 		const block = host.native
 			? this.#paintOverlay(root, focused, columns, rows, untrack(theme))
 			: picker
-				? host.focusedPicker(root, columns, rows)
+				? host.focusedDialog(root, columns, rows)
 				: host.fullscreenOverlay(root);
 		const height = picker ? block?.rows.length : rows;
 		if (
@@ -460,55 +535,201 @@ export class Shell {
 			rows: height,
 			lines: block.rows,
 			dispatch: event => {
-				if (this.#companionInput || this.projectOverlay(maxColumns, maxRows) !== projection) return false;
-				this.#companionInput = true;
-				try {
+				if (
+					event.type === "paste" ||
+					this.#companionInput ||
+					this.projectOverlay(maxColumns, maxRows) !== projection
+				)
+					return false;
+				return this.#withCompanionInput(host, () =>
 					batch(() => {
-						const roots = [root];
-						const context = (path: readonly UiNode[]) =>
-							widgetContext(path, {
-								focus: node => {
-									if (node && (node === root || within(node, root))) this.focus(node);
-								},
-								pageRows: Math.max(1, rows - 2),
-							});
+						const pageRows = Math.max(1, rows - 2);
 						if (event.type === "key") {
-							const path = pathTo(roots, focused);
-							if (!bubbleKey(path, event.key)) widgetFor(focused)?.key?.(focused, event.key, context(path));
+							this.#dispatchDialogKey(pathTo([root], focused), event.key, pageRows);
 						} else {
 							const mouse = event.mouse;
-							if (mouse.row < 0 || mouse.col < 0 || mouse.row >= height || mouse.col >= columns) return;
-							const hits = block.hits;
-							for (let i = (hits?.length ?? 0) - 1; i >= 0; i--) {
-								const hit = hits![i]!;
-								const row = mouse.row - hit.row;
-								const col = mouse.col - hit.col;
-								if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
-								const path = pathTo(roots, hit.node);
-								if (path.length && dispatchHit(path, hit, mouse, { row, col }, () => context(path))) return;
-							}
-							// Some read-only pages rely on the terminal translating wheel
-							// notches to arrows. Stay inside this layer's focus path.
-							if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
-								const down = mouse.button === "wheel-down";
-								const key: KeyEvent = {
-									id: down ? "down" : "up",
-									raw: down ? "\x1b[B" : "\x1b[A",
-									kind: "press",
-								};
-								bubbleKey(pathTo(roots, focused), key);
-							}
+							if (mouse.row < 0 || mouse.col < 0 || mouse.row >= height || mouse.col >= columns) return true;
+							if (this.#dispatchDialogMouse(root, block, mouse, pageRows)) return true;
+							// Some read-only pages rely on the terminal translating wheel notches to arrows.
+							const key = wheelKey(mouse);
+							if (key) bubbleKey(pathTo([root], focused), key);
 						}
-					});
-				} finally {
-					this.#companionInput = false;
-				}
-				host.requestFrame();
-				return true;
+						return true;
+					}),
+				);
 			},
 		};
 		this.#overlayProjection = { host, root, focused, layers, block, projection };
 		return projection;
+	}
+
+	/**
+	 * Paint only the top overlay or the exact editor-area dialog that owns focus. The owner must opt in
+	 * for its current contents: a custom painter can draw sensitive text without any input node.
+	 */
+	projectManagedDialog(owner: UiNode, maxColumns: number, maxRows: number): OverlayProjection | undefined {
+		const previous = this.#managedDialogProjection;
+		this.#managedDialogProjection = undefined;
+		if (this.#companionRoot() === owner && this.projectOverlay(maxColumns, maxRows)) return undefined;
+		const tree: DialogTree = [];
+		const target = this.#managedDialogTarget(owner, true, tree);
+		const theme = this.#theme;
+		if (!target || !theme) return undefined;
+		const { host, path, size } = target;
+		const focused = path[path.length - 1]!;
+		const columns = Math.min(size.columns, maxColumns);
+		const rows = Math.min(size.rows, maxRows);
+		if (columns < 1 || rows < 1) return undefined;
+		// Use the terminal's own cache when possible. A second environment for these same nodes
+		// would evict that cache and replace the projected hit targets on every local frame.
+		const block = host.native
+			? this.#paintOverlay(owner, focused, columns, rows, untrack(theme))
+			: host.focusedDialog(owner, columns, rows);
+		const height = block?.rows.length;
+		if (!block || !height || height > rows || block.cursor) return undefined;
+		const paintedTree: DialogTree = [];
+		if (
+			!sameManagedTarget(target, this.#managedDialogTarget(owner, true, paintedTree)) ||
+			!sameDialogTree(tree, paintedTree)
+		)
+			return undefined;
+		if (
+			previous?.block === block &&
+			sameManagedTarget(previous, target) &&
+			sameDialogTree(previous.tree, tree) &&
+			previous.projection.columns === columns &&
+			previous.projection.rows === height
+		) {
+			this.#managedDialogProjection = previous;
+			return previous.projection;
+		}
+
+		const pageRows = Math.max(1, rows - 2);
+		const projection: OverlayProjection = {
+			columns,
+			rows: height,
+			lines: block.rows,
+			dispatch: event => {
+				if (this.#companionInput || this.projectManagedDialog(owner, maxColumns, maxRows) !== projection)
+					return false;
+				return this.#withCompanionInput(host, () => {
+					if (event.type === "paste") return this.#dispatchManagedPaste(owner, target, event.paste, pageRows);
+					return batch(() => {
+						if (event.type === "key") return this.#dispatchDialogKey(path, event.key, pageRows);
+						const mouse = event.mouse;
+						if (mouse.row < 0 || mouse.col < 0 || mouse.row >= height || mouse.col >= columns) return false;
+						if (this.#dispatchDialogMouse(owner, block, mouse, pageRows)) return true;
+						const key = wheelKey(mouse);
+						return key !== undefined && this.#dispatchDialogKey(path, key, pageRows);
+					});
+				});
+			},
+		};
+		this.#managedDialogProjection = { ...target, tree, block, projection };
+		return projection;
+	}
+
+	/** Offer Escape to the mounted dialog only. Never dispatch a global shortcut or forcibly close the view. */
+	cancelManagedDialog(owner: UiNode): boolean {
+		if (this.#companionInput) return false;
+		const target = this.#managedDialogTarget(owner, false);
+		return (
+			target !== undefined &&
+			this.#withCompanionInput(target.host, () =>
+				batch(() => this.#dispatchDialogKey(target.path, ESCAPE_KEY, Math.max(1, target.size.rows - 2))),
+			)
+		);
+	}
+
+	#managedDialogTarget(owner: UiNode, project: boolean, tree?: DialogTree): ManagedDialogTarget | undefined {
+		const host = this.#host;
+		const focused = this.focused();
+		const layers = this.surface.layer();
+		if (!host?.inputAvailable || !focused) return undefined;
+		if (layers.length > 0) {
+			if (layers.at(-1) !== owner || (project && this.overlays.top()?.managedDialog?.() !== true)) return undefined;
+		} else if (
+			this.#home !== owner ||
+			(project && this.#homeManagedDialog?.() !== true) ||
+			!visiblePath(pathTo(this.surface.dock(), owner))
+		) {
+			return undefined;
+		}
+		if (project) {
+			ensureTerminalStylesLoaded();
+			if (!navigationTree(owner, true, true, tree)) return undefined;
+		}
+		const path = pathTo([owner], focused);
+		return visiblePath(path) ? { host, layers, path, size: this.size() } : undefined;
+	}
+
+	#withCompanionInput(host: Host, deliver: () => boolean): boolean {
+		this.#companionInput = true;
+		try {
+			return deliver();
+		} finally {
+			this.#companionInput = false;
+			host.requestFrame();
+		}
+	}
+
+	#dialogWidgetContext(path: readonly UiNode[], pageRows: number) {
+		const root = path[0]!;
+		return widgetContext(path, {
+			focus: node => {
+				if (node && (node === root || within(node, root))) this.focus(node);
+			},
+			pageRows,
+		});
+	}
+
+	#dispatchDialogKey(path: readonly UiNode[], key: KeyEvent, pageRows: number): boolean {
+		const focused = path[path.length - 1];
+		return (
+			!!focused &&
+			(bubbleKey(path, key) ||
+				widgetFor(focused)?.key?.(focused, key, this.#dialogWidgetContext(path, pageRows)) === true)
+		);
+	}
+
+	#dispatchDialogMouse(root: UiNode, block: Block, mouse: MouseEvent, pageRows: number): boolean {
+		const hits = block.hits;
+		if (!hits) return false;
+		for (let i = hits.length - 1; i >= 0; i--) {
+			const hit = hits[i]!;
+			const row = mouse.row - hit.row;
+			const col = mouse.col - hit.col;
+			if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
+			const path = pathTo([root], hit.node);
+			if (
+				visiblePath(path) &&
+				dispatchHit(path, hit, mouse, { row, col }, () => this.#dialogWidgetContext(path, pageRows))
+			)
+				return true;
+		}
+		return false;
+	}
+
+	#dispatchManagedPaste(owner: UiNode, target: ManagedDialogTarget, paste: PasteEvent, pageRows: number): boolean {
+		const { path } = target;
+		const focused = path[path.length - 1]!;
+		if (
+			batch(
+				() =>
+					bubblePaste(path, paste) ||
+					widgetFor(focused)?.paste?.(focused, paste, this.#dialogWidgetContext(path, pageRows)),
+			)
+		)
+			return true;
+		let handled = false;
+		for (const text of paste.text) {
+			// One key can replace the dialog or move focus. Don't send the rest to its successor.
+			if (!sameManagedTarget(target, this.#managedDialogTarget(owner, true))) break;
+			const key: KeyEvent = { id: text === " " ? "space" : text, raw: text, text, kind: "press" };
+			if (!batch(() => this.#dispatchDialogKey(path, key, pageRows))) break;
+			handled = true;
+		}
+		return handled;
 	}
 
 	#paintOverlay(root: UiNode, focused: UiNode, columns: number, rows: number, theme: Theme): Block {
@@ -622,10 +843,11 @@ export class Shell {
 	}
 
 	/** Where focus rests when nothing else holds it (the composer's editor). */
-	setHome(node: UiNode | null, companion?: () => boolean): void {
+	setHome(node: UiNode | null, companion?: () => boolean, managedDialog?: () => boolean): void {
 		const wasHome = this.surface.focused() === this.#home;
 		this.#home = node;
 		this.#homeCompanion = companion;
+		this.#homeManagedDialog = managedDialog;
 		if (wasHome || this.surface.focused() === null) this.focus(node);
 	}
 }

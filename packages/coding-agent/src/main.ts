@@ -777,6 +777,7 @@ async function runInteractiveMode(
 				companion,
 				companionReady: managed && (() => managed.ready(session.sessionManager)),
 				companionManaged: managed && (() => managed.matches(session.sessionManager)),
+				companionRestart: managed && (() => managed.restart(session.sessionManager)),
 				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
 				// Setup scenes, the startup worktree question and the foreign-config offer wait on
 				// the user before any prompt runs, so they keep the boot `idle`.
@@ -1738,6 +1739,7 @@ export interface RunRootCommandDependencies {
 		bridge: { token: string; port: string | undefined };
 		matches: (manager: SessionManager) => boolean;
 		ready: (manager: SessionManager) => void;
+		restart: (manager: SessionManager) => void;
 	};
 	createAgentSession?: typeof createAgentSession;
 	discoverAuthStorage?: typeof discoverAuthStorage;

@@ -104,6 +104,10 @@ interface CompanionHost {
 	imageRoot?(): string;
 	controls?: CompanionControls;
 	overlay?(): OverlayProjection | undefined;
+	managedDialog?():
+		| { owner: object; focus: object | null; projection?: OverlayProjection; cancel(): boolean }
+		| undefined;
+	restart?(): void;
 	turns?: CompanionTurns;
 	complete?(text: string, signal: AbortSignal): Promise<string[]>;
 	view(): SessionView;
@@ -150,6 +154,8 @@ export class CompanionAnswerRejected extends Error {}
 interface Dialog {
 	sessionId: string;
 	navigation: number;
+	cancel?: () => void;
+	interactiveSurface?: boolean;
 	remote?: { decision: Decision; answer: CompanionDialog["answer"]; claimed: boolean };
 	wait?: string;
 }
@@ -190,7 +196,10 @@ interface History {
 interface ActiveOverlay {
 	sessionId: string;
 	branch: string;
-	source: OverlayProjection;
+	source?: OverlayProjection;
+	owner?: object;
+	focus?: object | null;
+	cancel?: () => boolean;
 	dialog: ProjectedDialog;
 	redacted: Set<number>;
 }
@@ -389,9 +398,12 @@ export class CompanionBridge {
 	}
 
 	/** The release is called by the same settlement that hides the terminal dialog. */
-	presentDialog(remote?: CompanionDialog): (() => void) & { update(remote?: CompanionDialog): void } {
+	presentDialog(
+		remote?: CompanionDialog,
+		cancel?: () => void,
+	): (() => void) & { update(remote?: CompanionDialog): void } {
 		const view = this.host.view();
-		const dialog: Dialog = { sessionId: view.id, navigation: view.navigation };
+		const dialog: Dialog = { sessionId: view.id, navigation: view.navigation, cancel };
 		this.#dialogs.add(dialog);
 		const clearWait = () => {
 			if (dialog.wait) this.#alerts.resolve(dialog.wait);
@@ -407,6 +419,7 @@ export class CompanionBridge {
 			if (!this.#dialogs.has(dialog)) return;
 			dialog.remote = undefined;
 			const human = presentation && (!presentation.surface || presentation.humanWait === true);
+			dialog.interactiveSurface = false;
 			if (
 				presentation &&
 				presentation.options.length &&
@@ -418,6 +431,13 @@ export class CompanionBridge {
 				const safe =
 					!input || (Buffer.byteLength(input.value) <= 65536 && this.#masked(input.value) === input.value);
 				if (title && safe && options.every(option => option !== undefined)) {
+					// Only upgrade a custom view already eligible for Companion's
+					// six-key surface. Explicit human waits stay typed decisions.
+					if (!human && view.managed && this.host.managedDialog && this.host.restart) {
+						dialog.interactiveSurface = true;
+						this.changed();
+						return;
+					}
 					const id = crypto.randomUUID();
 					if (human && !dialog.wait) {
 						dialog.wait = id;
@@ -516,15 +536,30 @@ export class CompanionBridge {
 	#observeOverlay(view: SessionView): ActiveOverlay | undefined {
 		const previous = this.#overlay;
 		this.#overlay = undefined;
-		if (this.#starting || !this.#controls || !view.terminalOnly || view.transitioning || this.#dialogs.size)
-			return undefined;
-		const source = this.host.overlay?.();
-		if (!source) return undefined;
-		const output = overlayRows(source, text => this.#masked(text));
+		if (!this.#controls || view.transitioning || (!view.terminalOnly && !this.#dialogs.size)) return undefined;
+		const explicit = this.#activeDialog(view.id);
+		if (explicit?.remote) return undefined;
+		const native = !this.#starting && !this.#dialogs.size ? this.host.overlay?.() : undefined;
+		// A typed question that failed masking can only be cancelled, never reinterpreted as a terminal.
+		const dismiss = view.managed && this.host.restart ? explicit?.cancel : undefined;
+		const managed =
+			!native && !dismiss && view.managed && this.host.restart ? this.host.managedDialog?.() : undefined;
+		const owner = dismiss ? explicit : managed?.owner;
+		const focus = managed?.focus;
+		let source = native ?? (!this.#dialogs.size || explicit?.interactiveSurface ? managed?.projection : undefined);
+		let output = source && overlayRows(source, text => this.#masked(text));
+		if (owner && (!output || output.redacted.size)) {
+			source = undefined;
+			output = { lines: ["This dialog cannot be shown safely."], redacted: new Set<number>() };
+		}
 		if (!output) return undefined;
+		const fallback = owner ? (source ? "interactive" : "recovery") : undefined;
 		const branch = this.#branch(view);
 		return (this.#overlay =
-			previous?.source === source &&
+			previous &&
+			previous.source === source &&
+			previous.owner === owner &&
+			previous.focus === focus &&
 			previous.sessionId === view.id &&
 			previous.branch === branch &&
 			Bun.deepEquals(previous.dialog.lines, output.lines) &&
@@ -534,7 +569,15 @@ export class CompanionBridge {
 						sessionId: view.id,
 						branch,
 						source,
-						dialog: { id: crypto.randomUUID(), cols: source.columns, lines: output.lines },
+						owner,
+						focus,
+						cancel: dismiss
+							? () => {
+									dismiss();
+									return true;
+								}
+							: managed?.cancel,
+						dialog: { id: crypto.randomUUID(), cols: source?.columns ?? 36, lines: output.lines, fallback },
 						redacted: output.redacted,
 					});
 	}
@@ -645,7 +688,11 @@ export class CompanionBridge {
 		view: SessionView,
 	): Promise<boolean> {
 		const controls = this.host.controls;
-		if (!controls || this.#starting) throw new Error("Session controls are not ready.");
+		if (
+			!controls ||
+			(this.#starting && !(view.managed && command.type === "control" && command.action.op === "dialog"))
+		)
+			throw new Error("Session controls are not ready.");
 		this.#observeControls(view);
 		const verify = () => {
 			const current = this.host.view();
@@ -701,11 +748,25 @@ export class CompanionBridge {
 			const published = this.#last?.dialog;
 			if (published?.id !== command.action.target)
 				throw new Error("The dialog changed. Review it before trying again.");
-			const event = overlayEvent(command.action, published);
-			if (!event) throw new Error("That dialog input is not available.");
 			const overlay = this.#observeOverlay(view);
 			if (!overlay || overlay.dialog !== published)
 				throw new Error("The dialog changed. Review it before trying again.");
+			if (published.fallback && verify().managed) {
+				if (command.action.key === "restart" && this.host.restart) {
+					this.host.restart();
+					this.#overlay = undefined;
+					this.#generation++;
+					this.#send(socket, { type: "result", request: command.request, id: view.id });
+					return true;
+				}
+				if (command.action.key === "escape") {
+					if (!overlay.cancel?.())
+						throw new Error("The dialog did not accept Escape. You can restart this session.");
+					return false;
+				}
+			}
+			const event = overlayEvent(command.action, published);
+			if (!event || !overlay.source) throw new Error("That dialog input is not available.");
 			if (command.action.key === "click" && overlay.redacted.has(command.action.y))
 				throw new Error("That dialog input is not available.");
 			verify();
@@ -1093,8 +1154,7 @@ export class CompanionBridge {
 		const remote = this.#activeDialog(view.id)?.remote;
 		const decision = remote?.claimed ? undefined : remote?.decision;
 		const dialog = this.#observeOverlay(view)?.dialog;
-		const explicitTerminalDialog = this.#dialogs.size > 0 && !decision;
-		const terminalOnly = explicitTerminalDialog || (view.terminalOnly && !decision && !dialog);
+		const terminalOnly = (this.#dialogs.size > 0 || view.terminalOnly) && !decision && !dialog;
 		const turns = this.#observeTurns(view) || undefined;
 		const notice = terminalOnly ? TERMINAL_DIALOG_NOTICE : this.#notice?.text;
 		const compactionNotice = terminalOnly ? undefined : this.#notice?.compactionNotice;

@@ -44,6 +44,8 @@ export interface OverlayOptions {
 	readonly mouse?: MouseTracking;
 	/** Explicit opt-in for a display/navigation-only overlay, valid only while its owning session remains current. */
 	readonly companion?: () => boolean;
+	/** The owner permits interactive fallback while this view contains no protected content. */
+	readonly managedDialog?: () => boolean;
 	/** Runs once when the overlay closes, however it closes. */
 	readonly onClose?: () => void;
 }
@@ -52,6 +54,7 @@ export interface OverlayOptions {
 export interface OverlayHandle {
 	readonly node: UiNode;
 	readonly closed: boolean;
+	readonly managedDialog?: OverlayOptions["managedDialog"];
 	/** Close it (idempotent). */
 	close(): void;
 }
@@ -116,6 +119,7 @@ export class Overlays {
 		let stopFocus: (() => void) | undefined;
 		const handle: OverlayHandle = {
 			node: view.node,
+			managedDialog: options?.managedDialog,
 			get closed() {
 				return closed;
 			},

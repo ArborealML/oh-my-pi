@@ -20,6 +20,7 @@
 - See current context use and the last compaction time in OMP Companion. Dismiss the compaction notice without sending a message.
 - Start and close idle managed sessions from OMP Companion without tmux. Managed sessions can use your usual OMP extensions and settings with a separate session store.
 - Open a separate chat for each subagent in OMP Companion. Read live replies and tool results, send messages, and stop or revive the subagent.
+- Use the live dialog view in Companion for managed sessions. Cancel a dialog or restart the session from saved history if it stops responding.
 
 ### Fixed
 

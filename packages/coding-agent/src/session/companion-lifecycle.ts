@@ -13,14 +13,16 @@ import {
 	setProjectDir,
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
-import { ownershipRoot } from "./companion-ownership";
+import { peekFileSync } from "@oh-my-pi/pi-utils/peek-file";
+import { ownerBusy, ownershipRoot } from "./companion-ownership";
 import type { SessionHeader } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import type { FileSessionStorage } from "./session-storage";
 
 const CONTROL = "--companion-lifecycle";
 const LAUNCH_TIMEOUT = 15_000;
-const STARTUP_STOP_GRACE = 1_000;
+const STOP_GRACE = 1_000;
+const RESTART_GRACE = 5_000;
 const POLL_MS = 50;
 const STARTUP_FAILED = "Managed OMP startup failed. Check the host configuration.";
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -29,6 +31,8 @@ const OWNER_DIR = ".companion-owners";
 
 type Request = { op: "new" } | { op: "resume" | "fork" | "archive" | "delete"; id: string; revision: string };
 type LaunchRequest = Extract<Request, { op: "new" }> | (Extract<Request, { id: string }> & { op: "resume" | "fork" });
+type RestartRequest = { op: "restart"; id: string; file: string; timestamp: string };
+type TerminalRequest = LaunchRequest | RestartRequest;
 type Result = { result: string } | { error: string };
 type Decision = "accepted" | "cancelled";
 
@@ -60,7 +64,7 @@ class LifecycleRefused extends Error {}
 
 interface Handoff {
 	config: Config;
-	request: LaunchRequest;
+	request: TerminalRequest;
 	bridgeToken: string;
 	hubPort: string | undefined;
 }
@@ -204,16 +208,33 @@ interface Target {
 	header: SessionHeader;
 }
 
-function requireRevision(ctx: SelectionContext, req: Extract<Request, { id: string }>, file: string): void {
-	const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-	if (
-		!stat?.isFile() ||
-		stat.nlink !== 1n ||
-		path.dirname(file) !== ctx.bucket ||
-		fs.realpathSync(file) !== file ||
-		fileRevision(stat) !== req.revision
-	) {
+function savedRevision(ctx: SelectionContext, file: string): string {
+	const stat =
+		path.dirname(file) === ctx.bucket ? fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }) : undefined;
+	if (!stat?.isFile() || stat.nlink !== 1n || fs.realpathSync(file) !== file) {
 		throw new LifecycleRefused("The saved session changed; refresh before retrying");
+	}
+	return fileRevision(stat);
+}
+
+function requireRevision(ctx: SelectionContext, req: { revision: string }, file: string): void {
+	if (savedRevision(ctx, file) !== req.revision) {
+		throw new LifecycleRefused("The saved session changed; refresh before retrying");
+	}
+}
+
+function requireRestartHeader(ctx: SelectionContext, req: RestartRequest, header: SessionHeader | undefined): void {
+	if (
+		!header ||
+		!ID.test(req.id) ||
+		!req.file.endsWith(".jsonl") ||
+		header.id !== req.id ||
+		header.timestamp !== req.timestamp ||
+		header.cwd !== ctx.cwd ||
+		(header.additionalDirectories !== undefined &&
+			(!Array.isArray(header.additionalDirectories) || header.additionalDirectories.length !== 0))
+	) {
+		throw new LifecycleRefused("The saved managed session identity changed");
 	}
 }
 
@@ -354,7 +375,7 @@ interface Prepared {
 /** Prepare a launch in the approved profile before starting the interactive terminal. */
 export async function prepareCompanionLaunch(
 	ctx: Context,
-	req: LaunchRequest,
+	req: TerminalRequest,
 	storage: FileSessionStorage,
 ): Promise<Prepared> {
 	// The manager imports profile-scoped settings. Bind before loading it.
@@ -368,34 +389,57 @@ export async function prepareCompanionLaunch(
 		return { manager, initialRevision: fileRevision(fs.lstatSync(manager.getSessionFile()!, { bigint: true })) };
 	}
 
-	const source = ctx.source ?? ctx;
-	const initial = await resolveTarget(source, req);
-	const release = ctx.source
-		? undefined
-		: storage.claimSession(req.id, initial.file, {
-				draftCwd: ctx.cwd,
-				draftDirectories: [],
-				requireExisting: true,
-			});
-	if (!ctx.source && !release) throw new LifecycleRefused("The managed session is in use; open its terminal instead");
+	const source = req.op === "restart" ? ctx : (ctx.source ?? ctx);
+	const readOnlySource = source !== ctx;
+	const file = req.op === "restart" ? req.file : (await resolveTarget(source, req)).file;
+	// Shutdown may append or atomically rewrite the journal. Pin its new revision
+	// only in the replacement terminal, after the supervisor reaped the old one.
+	const revision = req.op === "restart" ? savedRevision(ctx, file) : req.revision;
+	const claim = () =>
+		storage.claimSession(req.id, file, { draftCwd: ctx.cwd, draftDirectories: [], requireExisting: true });
+	let release = readOnlySource ? undefined : claim();
+	if (!release && req.op === "restart") {
+		// After a forced exit the lease daemon can still be handling the old
+		// connection's close. Allow it to catch up, but do not wait out a writer.
+		const deadline = performance.now() + STOP_GRACE;
+		while (!release && performance.now() < deadline && !ownerBusy(ctx.owners, req.id)) {
+			await Bun.sleep(POLL_MS);
+			requireRevision(ctx, { revision }, file);
+			release = claim();
+		}
+	}
+	if (!readOnlySource && !release)
+		throw new LifecycleRefused("The managed session is in use; open its terminal instead");
 	try {
 		validateContext(ctx);
-		const target = await resolveTarget(source, req);
-		if (target.file !== initial.file)
+		if (req.op === "restart") {
+			// The header reader imports environment handling; load it only after profile binding.
+			const { readSessionHeaderPrefix } = await import("./session-header-id");
+			requireRevision(ctx, { revision }, file);
+			requireRestartHeader(ctx, req, (await readSessionHeaderPrefix(file))?.header);
+		} else if ((await resolveTarget(source, req)).file !== file) {
 			throw new LifecycleRefused("The saved session changed; refresh before retrying");
+		}
 		// Transfer imports session settings, which must see the bound profile.
 		const { appendTransferNotice, lastSessionTransfer } = await import("./session-transfer");
-		if (req.op === "resume") {
-			const manager = await SessionManager.open(target.file, ctx.bucket, storage, {
+		if (req.op === "resume" || req.op === "restart") {
+			const manager = await SessionManager.open(file, ctx.bucket, storage, {
 				initialCwd: ctx.cwd,
 				throwIfMissing: true,
 				suppressBreadcrumb: true,
 			});
 			try {
-				if (manager.getSessionId() !== req.id || manager.getCwd() !== ctx.cwd || manager.isOwnedElsewhere()) {
+				if (
+					manager.getSessionId() !== req.id ||
+					manager.getSessionFile() !== file ||
+					manager.getCwd() !== ctx.cwd ||
+					manager.getAdditionalDirectories().length !== 0 ||
+					manager.isOwnedElsewhere()
+				) {
 					throw new Error("Could not acquire the exact managed session");
 				}
-				requireRevision(ctx, req, target.file);
+				requireRevision(ctx, { revision }, file);
+				if (req.op === "restart") requireRestartHeader(ctx, req, manager.getHeader() ?? undefined);
 				if (lastSessionTransfer(manager.getEntries())?.kind === "departed") {
 					throw new LifecycleRefused("This session moved away. Choose Fork to continue in a new session.");
 				}
@@ -410,43 +454,43 @@ export async function prepareCompanionLaunch(
 		canonicalDirectory(ctx.bucket);
 		const id = mintSessionId();
 		const timestamp = new Date().toISOString().replaceAll(/[:.]/g, "-");
-		const file = path.join(ctx.bucket, `${timestamp}_${id}.jsonl`);
-		const releaseFork = storage.claimSession(id, file, { draftCwd: ctx.cwd, draftDirectories: [] });
+		const forkFile = path.join(ctx.bucket, `${timestamp}_${id}.jsonl`);
+		const releaseFork = storage.claimSession(id, forkFile, { draftCwd: ctx.cwd, draftDirectories: [] });
 		if (!releaseFork) throw new Error("Could not reserve the fork identity");
 		try {
 			if (
-				fs.lstatSync(file, { throwIfNoEntry: false }) ||
-				fs.lstatSync(file.slice(0, -6), { throwIfNoEntry: false })
+				fs.lstatSync(forkFile, { throwIfNoEntry: false }) ||
+				fs.lstatSync(forkFile.slice(0, -6), { throwIfNoEntry: false })
 			) {
 				throw new Error("The fork destination already exists");
 			}
 			try {
-				copyArtifacts(target.file, file, !!ctx.source);
-				requireRevision(source, req, target.file);
-				const manager = await SessionManager.forkFrom(target.file, ctx.cwd, ctx.bucket, storage, {
+				copyArtifacts(file, forkFile, readOnlySource);
+				requireRevision(source, req, file);
+				const manager = await SessionManager.forkFrom(file, ctx.cwd, ctx.bucket, storage, {
 					copyArtifacts: false,
-					sessionFile: file,
+					sessionFile: forkFile,
 					sessionId: id,
 					suppressBreadcrumb: true,
 					repairInterruptedTail: true,
 					verifySource: () => {
 						validateContext(ctx);
-						requireRevision(source, req, target.file);
+						requireRevision(source, req, file);
 					},
 				});
 				try {
 					const marker = lastSessionTransfer(manager.getEntries());
 					if (marker?.kind === "departed") {
-						await appendTransferNotice(manager, { kind: "forked", source: target.file, to: marker.to });
+						await appendTransferNotice(manager, { kind: "forked", source: file, to: marker.to });
 					}
-					return { manager, initialRevision: fileRevision(fs.lstatSync(file, { bigint: true })) };
+					return { manager, initialRevision: fileRevision(fs.lstatSync(forkFile, { bigint: true })) };
 				} catch (error) {
 					await manager.close();
 					throw error;
 				}
 			} catch (error) {
-				if (!fs.lstatSync(file, { throwIfNoEntry: false }))
-					fs.rmSync(file.slice(0, -6), { recursive: true, force: true });
+				if (!fs.lstatSync(forkFile, { throwIfNoEntry: false }))
+					fs.rmSync(forkFile.slice(0, -6), { recursive: true, force: true });
 				throw error;
 			}
 		} finally {
@@ -457,11 +501,15 @@ export async function prepareCompanionLaunch(
 	}
 }
 
+function publishNotice(dir: string, name: "report" | "restart", value: Result | RestartRequest): void {
+	const staged = path.join(dir, `${name}-${process.pid}.tmp`);
+	fs.writeFileSync(staged, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+	fs.renameSync(staged, path.join(dir, name));
+}
+
 function reportToLauncher(dir: string, result: Result): void {
-	const staged = path.join(dir, `report-${process.pid}.tmp`);
 	try {
-		fs.writeFileSync(staged, JSON.stringify(result), { mode: 0o600, flag: "wx" });
-		fs.renameSync(staged, path.join(dir, "report"));
+		publishNotice(dir, "report", result);
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
@@ -480,9 +528,8 @@ function requireLaunchDirectory(config: BoundConfig, dir: string): void {
 	canonicalDirectory(dir, true);
 }
 
-async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Promise<void> {
-	const dir = path.dirname(handoffPath);
-	canonicalDirectory(dir, true);
+function readHandoff(handoffPath: string): Handoff {
+	canonicalDirectory(path.dirname(handoffPath), true);
 	const file = fs.lstatSync(handoffPath);
 	if (
 		path.basename(handoffPath) !== "request" ||
@@ -493,7 +540,16 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 	) {
 		throw new Error("Invalid managed launch request");
 	}
-	const handoff = JSON.parse(fs.readFileSync(handoffPath, "utf8")) as Handoff;
+	return JSON.parse(fs.readFileSync(handoffPath, "utf8")) as Handoff;
+}
+
+function writeHandoff(dir: string, handoff: Handoff): void {
+	fs.writeFileSync(path.join(dir, "request"), JSON.stringify(handoff), { mode: 0o600, flag: "wx" });
+}
+
+async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Promise<void> {
+	const dir = path.dirname(handoffPath);
+	const handoff = readHandoff(handoffPath);
 	let prepared: Prepared | undefined;
 	let ready = false;
 	const { request } = handoff;
@@ -505,13 +561,21 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 		if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("OMP did not start in the approved terminal");
 		fs.unlinkSync(handoffPath);
 		setProjectDir(config.cwd);
-		// Storage and CLI modules load the active profile's settings.
-		const [ctx, { FileSessionStorage }] = await Promise.all([sessionContext(config), import("./session-storage")]);
+		// Storage, lease and header modules can load the profile's environment;
+		// only import them after approving and activating the profile.
+		const [ctx, { FileSessionStorage }, { localLeaseHeld }, { sessionHeaderFromPrefix }] = await Promise.all([
+			sessionContext(config),
+			import("./session-storage"),
+			import("./lease-client"),
+			import("./session-header-id"),
+		]);
 		storage = new FileSessionStorage(ctx.root);
 		prepared = await prepareCompanionLaunch(ctx, request, storage);
 		const { manager } = prepared;
 		const sessionId = manager.getSessionId();
 		const sessionFile = manager.getSessionFile();
+		const timestamp = manager.getHeader()?.timestamp;
+		let restartArmed = false;
 		const matches = (actual: SessionManager) =>
 			actual === manager &&
 			actual.getSessionId() === sessionId &&
@@ -541,6 +605,27 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 					if (!matches(actual)) throw new Error("OMP did not start the exact approved session");
 					reportToLauncher(dir, { result: sessionId });
 					ready = true;
+				},
+				restart: actual => {
+					// A launched fork is independent of its original, possibly live, source store.
+					requireLaunchDirectory(validateContext({ ...config, forkSource: undefined }), dir);
+					if (
+						!ready ||
+						!sessionFile ||
+						!timestamp ||
+						!matches(actual) ||
+						!localLeaseHeld(ctx.root, `session:${sessionId}`)
+					) {
+						throw new LifecycleRefused("OMP no longer owns the exact managed session");
+					}
+					if (restartArmed) return;
+					const restart = { op: "restart", id: sessionId, file: sessionFile, timestamp } satisfies RestartRequest;
+					const revision = savedRevision(ctx, sessionFile);
+					const header = peekFileSync(sessionFile, 1024 * 1024, sessionHeaderFromPrefix)?.header;
+					requireRestartHeader(ctx, restart, header);
+					requireRevision(ctx, { revision }, sessionFile);
+					publishNotice(dir, "restart", restart);
+					restartArmed = true;
 				},
 			},
 		});
@@ -594,27 +679,88 @@ function readDecision(dir: string): Decision | undefined {
 	}
 }
 
+async function waitForNotice(
+	dir: string,
+	name: "restart" | "report",
+	child: Bun.Subprocess,
+	timeoutMs?: number,
+): Promise<void> {
+	const file = path.join(dir, name);
+	if (fs.existsSync(file)) return;
+	// Notices persist until consumed. Poll the one path rather than reserving
+	// a file watcher per session: exhausting the host's watcher limit (EMFILE)
+	// must never terminate a healthy terminal.
+	const { promise, resolve } = Promise.withResolvers<void>();
+	const poll = setInterval(
+		() => {
+			if (fs.existsSync(file)) resolve();
+		},
+		name === "report" ? POLL_MS : 500,
+	);
+	const timer = timeoutMs === undefined ? undefined : setTimeout(resolve, timeoutMs);
+	try {
+		await Promise.race([promise, child.exited]);
+	} finally {
+		clearInterval(poll);
+		clearTimeout(timer);
+	}
+}
+
+async function exitWithin(child: Bun.Subprocess, timeoutMs: number): Promise<boolean> {
+	const { promise, resolve } = Promise.withResolvers<false>();
+	const timer = setTimeout(() => resolve(false), timeoutMs);
+	try {
+		return (await Promise.race([child.exited, promise])) !== false;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function stopChild(child: Bun.Subprocess): Promise<void> {
+	if (child.exitCode !== null || child.signalCode !== null) return;
+	child.kill("SIGTERM");
+	if (!(await exitWithin(child, STOP_GRACE))) {
+		child.kill("SIGKILL");
+		await child.exited;
+	}
+}
+
+function readNotice<T>(file: string): T | undefined {
+	try {
+		return JSON.parse(fs.readFileSync(file, "utf8")) as T;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+}
+
 async function supervise(dir: string): Promise<void> {
 	requireLaunchDirectory(validateContext(configFromEnv(), true), dir);
 	const deadline = performance.now() + LAUNCH_TIMEOUT;
+	const requestPath = path.join(dir, "request");
+	const report = path.join(dir, "report");
+	const restartPath = path.join(dir, "restart");
 	let pty: Bun.Terminal | undefined;
 	let child: Bun.Subprocess | undefined;
+	const startTerminal = () => {
+		// This terminal has no viewer. Drain its output without keeping a transcript.
+		pty = new Bun.Terminal({ cols: 100, rows: 30, data() {} });
+		return Bun.spawn([process.execPath, CONTROL, "terminal", requestPath], { terminal: pty });
+	};
 	try {
+		const handoff = readHandoff(requestPath);
+		const restartConfig = { ...handoff.config, forkSource: undefined };
 		try {
-			// This terminal has no viewer. Drain its output without keeping a transcript.
-			pty = new Bun.Terminal({ cols: 100, rows: 30, data() {} });
-			child = Bun.spawn([process.execPath, CONTROL, "terminal", path.join(dir, "request")], { terminal: pty });
+			child = startTerminal();
 		} catch {
 			reportToLauncher(dir, { error: "OMP could not open a pseudo-terminal on the host." });
 		}
 		let decision = readDecision(dir);
-		const report = path.join(dir, "report");
 		while (!decision && performance.now() < deadline) {
 			if (child && (child.exitCode !== null || child.signalCode !== null)) {
 				child = undefined;
 				// Preserve a precise refusal already written by the child. Replace a ready
 				// report if the terminal died before the launcher had accepted it.
-				const result = fs.existsSync(report) ? (JSON.parse(fs.readFileSync(report, "utf8")) as Result) : undefined;
+				const result = readNotice<Result>(report);
 				if (!result || "result" in result) reportToLauncher(dir, { error: STARTUP_FAILED });
 			}
 			await Bun.sleep(POLL_MS);
@@ -626,16 +772,30 @@ async function supervise(dir: string): Promise<void> {
 			decide(dir, "cancelled");
 			decision = readDecision(dir);
 		}
-		if (decision === "accepted") await child?.exited;
+		if (decision !== "accepted") return;
+		while (child) {
+			await waitForNotice(dir, "restart", child);
+			const restart = readNotice<RestartRequest>(restartPath);
+			if (!restart) return; // Ordinary terminal exit.
+			// Give shutdown time to flush. If a dialog wedges teardown, stop
+			// exactly this child, and never start the replacement before it exits.
+			if (!(await exitWithin(child, RESTART_GRACE))) await stopChild(child);
+			await child.exited;
+			child = undefined;
+			pty?.close();
+			pty = undefined;
+			requireLaunchDirectory(validateContext(restartConfig), dir);
+			fs.unlinkSync(restartPath);
+			fs.unlinkSync(report);
+			writeHandoff(dir, { ...handoff, config: restartConfig, request: restart });
+			child = startTerminal();
+			await waitForNotice(dir, "report", child, LAUNCH_TIMEOUT);
+			const replacement = readNotice<Result>(report);
+			if (!replacement || !("result" in replacement) || replacement.result !== restart.id) return;
+		}
 	} finally {
 		try {
-			if (child && child.exitCode === null && child.signalCode === null) {
-				child.kill("SIGTERM");
-				if ((await Promise.race([child.exited, Bun.sleep(STARTUP_STOP_GRACE).then(() => null)])) === null) {
-					child.kill("SIGKILL");
-					await child.exited;
-				}
-			}
+			if (child) await stopChild(child);
 		} finally {
 			pty?.close();
 			fs.rmSync(dir, { recursive: true, force: true });
@@ -653,11 +813,7 @@ async function launch(ctx: Context, request: LaunchRequest): Promise<string> {
 	let accepted = false;
 	let exited = false;
 	try {
-		fs.writeFileSync(
-			path.join(dir, "request"),
-			JSON.stringify({ config: ctx, request, bridgeToken, hubPort: process.env.OMP_HUB_PORT } satisfies Handoff),
-			{ mode: 0o600, flag: "wx" },
-		);
+		writeHandoff(dir, { config: ctx, request, bridgeToken, hubPort: process.env.OMP_HUB_PORT });
 		const env: NodeJS.ProcessEnv = { ...process.env, TERM: "xterm-256color" };
 		for (const key of [
 			"OMP_BRIDGE_TOKEN",
@@ -707,7 +863,7 @@ async function launch(ctx: Context, request: LaunchRequest): Promise<string> {
 			else {
 				decide(dir, "cancelled");
 				const grace = Promise.withResolvers<void>();
-				const timer = setTimeout(grace.resolve, STARTUP_STOP_GRACE + 1_000).unref();
+				const timer = setTimeout(grace.resolve, STOP_GRACE + 1_000).unref();
 				try {
 					await Promise.race([supervisor.exited, grace.promise]);
 				} finally {

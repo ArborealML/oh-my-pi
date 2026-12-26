@@ -5,7 +5,7 @@
 ### Added
 
 - Hosts can display the active fullscreen overlay on a second device and route clicks and scrolling to that overlay.
-- Hosts can show a focused picker on a second device without including the surrounding terminal.
+- Hosts can show a focused picker or dialog on a second device without including the surrounding terminal.
 
 ## [19.7.1] - 2026-12-17
 

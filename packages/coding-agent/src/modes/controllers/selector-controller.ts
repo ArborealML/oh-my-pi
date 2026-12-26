@@ -376,6 +376,7 @@ export class SelectorController {
 		const sheet = kind === "settings" && this.ctx.shell.host?.feature("aside");
 		const handle = this.#showScreen(sheet ? view : () => fullscreenMenuView(kind, view(), options.onKey), {
 			companion: options.companion,
+			managedDialog: options.companion ? undefined : companionOverlayScope(this.ctx),
 			focus: root => {
 				const screen = sheet ? root : layerContent(root);
 				menu.focus = options.onKey ? root : (options.focus?.(screen) ?? screen);
@@ -787,7 +788,7 @@ export class SelectorController {
 						"advisor-config",
 						AdvisorConfigOverlay({ deps, scope: initialScope, doc: initialDoc, callbacks }),
 					),
-				{ focus: root => firstOfKind(root, "prefs") },
+				{ focus: root => firstOfKind(root, "prefs"), managedDialog: companionOverlayScope(this.ctx) },
 			);
 		})();
 	}
@@ -845,7 +846,7 @@ export class SelectorController {
 		// Fullscreen dashboard on the alternate screen (the /settings idiom): the transcript stays untouched underneath.
 		const overlay = this.#showScreen(
 			() => fullscreenMenuView("extensions", ExtensionDashboard({ model: dashboard })),
-			{ focus: layerContent, onClose: () => dashboard.dispose() },
+			{ focus: layerContent, onClose: () => dashboard.dispose(), managedDialog: companionOverlayScope(this.ctx) },
 		);
 	}
 

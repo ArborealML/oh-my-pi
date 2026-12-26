@@ -27,6 +27,7 @@ export interface ProjectedDialog {
 	id: string;
 	cols: number;
 	lines: string[];
+	fallback?: "interactive" | "recovery";
 }
 
 export interface DialogAction {
@@ -66,6 +67,17 @@ export function overlayEvent(action: DialogAction, frame: ProjectedDialog): Over
 		y >= frame.lines.length
 	)
 		return undefined;
+	if (frame.fallback === "recovery") return undefined;
+	if (frame.fallback === "interactive") {
+		if (key === "backspace") return { type: "key", key: { id: key, kind: "press", raw: "\x7f" } };
+		if (key.startsWith("text:")) {
+			const text = key.slice(5);
+			if (!text || Buffer.byteLength(text) > 256 || /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(text))
+				return undefined;
+			if (text.length !== 1) return { type: "paste", paste: { text } };
+			return { type: "key", key: { id: text, kind: "press", raw: text, text } };
+		}
+	}
 	if (key === "click" || key === "wheelUp" || key === "wheelDown") {
 		const button = key === "click" ? "left" : key === "wheelUp" ? "wheel-up" : "wheel-down";
 		return { type: "mouse", mouse: { col: x, row: y, button, action: "press", mods: [] } };

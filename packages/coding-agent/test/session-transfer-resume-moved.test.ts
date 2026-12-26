@@ -185,4 +185,68 @@ describe("resuming a session that moved away", () => {
 		}
 		expect(await Bun.file(file).bytes()).toEqual(staleBefore);
 	});
+
+	it("restarts the exact managed journal with its latest durable history, not a replacement with the same ID", async () => {
+		const root = getSessionsDir();
+		const owners = path.join(root, ".companion-owners");
+		fs.mkdirSync(owners, { recursive: true, mode: 0o700 });
+		const storage = new FileSessionStorage(root);
+		const ctx = {
+			omp: fs.realpathSync(process.execPath),
+			profile: dirs.dir,
+			profileName: undefined,
+			cwd: dirs.cwd,
+			root,
+			owners,
+			bucket: SessionManager.getDefaultSessionDir(dirs.cwd),
+			context: [dirs.dir, dirs.cwd, root, owners]
+				.map(dir => {
+					const stat = fs.statSync(dir, { bigint: true });
+					return `${stat.dev}:${stat.ino}`;
+				})
+				.join(":"),
+		};
+
+		let { manager } = await prepareCompanionLaunch(ctx, { op: "new" }, storage);
+		const restart = {
+			op: "restart" as const,
+			id: manager.getSessionId(),
+			file: manager.getSessionFile()!,
+			timestamp: manager.getHeader()!.timestamp,
+		};
+		const history: string[] = [];
+		try {
+			for (const content of ["before the first restart", "before the second restart"]) {
+				history.push(content);
+				manager.appendMessage({ role: "user", content, timestamp: history.length });
+				await manager.flush();
+				await manager.close();
+				// A forced restart may leave the final record incomplete.
+				if (history.length === 1) fs.appendFileSync(restart.file, '{"type":"message"');
+				({ manager } = await prepareCompanionLaunch(ctx, restart, storage));
+
+				expect(manager.getSessionFile()).toBe(restart.file);
+				expect(manager.getSessionId()).toBe(restart.id);
+				expect(
+					manager
+						.getEntries()
+						.flatMap(entry =>
+							entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+						),
+				).toEqual(history);
+			}
+		} finally {
+			await manager.close();
+		}
+
+		const replacement = (await Bun.file(restart.file).text()).replaceAll(
+			JSON.stringify(restart.timestamp),
+			JSON.stringify("2000-01-01T00:00:00.000Z"),
+		);
+		await Bun.write(restart.file, replacement);
+		await expect(
+			prepareCompanionLaunch(ctx, restart, storage).then(({ manager }) => manager.close()),
+		).rejects.toThrow(/managed session identity changed/i);
+		expect(await Bun.file(restart.file).text()).toBe(replacement);
+	});
 });

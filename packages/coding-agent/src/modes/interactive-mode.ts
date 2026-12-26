@@ -2707,7 +2707,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Host before extension hooks run so a `session_start` dialog is retained for the first writer to join.
 		if (options.autoStartCollab === true) this.collabController.autoStart();
 		if (options.companion) {
-			this.#startCompanionBridge(options.companion.token, options.companion.port, options.companionManaged);
+			this.#startCompanionBridge(
+				options.companion.token,
+				options.companion.port,
+				options.companionManaged,
+				options.companionRestart,
+			);
 		}
 		if (options.companionReady) {
 			if (!this.#companion) throw new Error("The managed terminal could not start its Companion bridge.");
@@ -6244,7 +6249,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#companion?.ready();
 	}
 
-	#startCompanionBridge(token: string, port: string | undefined, managed?: () => boolean): void {
+	#startCompanionBridge(token: string, port: string | undefined, managed?: () => boolean, restart?: () => void): void {
 		const submit = this.#companionSubmit;
 		if (!submit || this.#companion) return;
 		try {
@@ -6318,6 +6323,35 @@ export class InteractiveMode implements InteractiveModeContext {
 						return undefined;
 					return this.shell.projectOverlay(DIALOG_MAX_COLUMNS, DIALOG_MAX_ROWS);
 				},
+				managedDialog: () => {
+					if (
+						this.#isShuttingDown ||
+						this.collabGuest ||
+						this.viewSession !== this.session ||
+						this.approvalOwnsComposer ||
+						this.#extensionUiController.composerAsk()
+					)
+						return undefined;
+					const handle = this.shell.overlays.top() ?? this.#editorAreaDialog;
+					if (!handle || handle.closed) return undefined;
+					return {
+						owner: handle,
+						focus: this.shell.focused(),
+						projection: handle.managedDialog?.()
+							? this.shell.projectManagedDialog(handle.node, DIALOG_MAX_COLUMNS, DIALOG_MAX_ROWS)
+							: undefined,
+						cancel: () => this.shell.cancelManagedDialog(handle.node),
+					};
+				},
+				restart:
+					restart &&
+					(() => {
+						if (this.#isShuttingDown || !managed?.()) throw new Error("This session is no longer available.");
+						restart();
+						void this.shutdown({ cancellable: false }).catch(error =>
+							logger.warn("Could not close the managed terminal for restart", { error: errorMessage(error) }),
+						);
+					}),
 				controls: createCompanionControls(this, {
 					bridgeToken: token,
 					imageInput: true,
@@ -7387,6 +7421,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		let stopFocus: (() => void) | undefined;
 		const handle: OverlayHandle = {
 			node: view.node,
+			managedDialog: options?.managedDialog,
 			get closed() {
 				return closed;
 			},
@@ -7408,7 +7443,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		};
 		this.#editorAreaDialog = handle;
 		frame.editorArea.set(view.node);
-		this.shell.setHome(view.node, options?.companion);
+		this.shell.setHome(view.node, options?.companion, options?.managedDialog);
 		const focus = options?.focus ?? true;
 		if (focus === true) this.shell.focus(view.node);
 		else if (focus) stopFocus = followFocus(view.node, focus, this.shell);
