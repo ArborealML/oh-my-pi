@@ -418,7 +418,7 @@ export class CompanionBridge {
 		const update = (presentation?: CompanionDialog) => {
 			if (!this.#dialogs.has(dialog)) return;
 			dialog.remote = undefined;
-			const human = presentation && (!presentation.surface || presentation.humanWait === true);
+			const human = presentation && (presentation.humanWait ?? !presentation.surface);
 			dialog.interactiveSurface = false;
 			if (
 				presentation &&
@@ -433,7 +433,7 @@ export class CompanionBridge {
 				if (title && safe && options.every(option => option !== undefined)) {
 					// Only upgrade a custom view already eligible for Companion's
 					// six-key surface. Explicit human waits stay typed decisions.
-					if (!human && view.managed && this.host.managedDialog && this.host.restart) {
+					if (presentation.surface && !human && view.managed && this.host.managedDialog && this.host.restart) {
 						dialog.interactiveSurface = true;
 						this.changed();
 						return;

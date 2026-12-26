@@ -25,6 +25,7 @@
 ### Fixed
 
 - OMP Companion no longer cuts off long prompts and replies at 8 KiB when a turn finishes. Scroll up to read earlier parts of a reply that spans multiple pages.
+- Open `/goal` in OMP Companion to enter an objective or manage an existing goal without switching to the terminal.
 - Subagents can start even when an extension lists a configured model without specifying its reasoning effort levels.
 
 ## [19.8.2] - 2026-12-18

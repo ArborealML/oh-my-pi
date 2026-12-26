@@ -6041,38 +6041,42 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
-	async #promptGoalObjective(): Promise<string | undefined> {
-		return (
-			await this.showHookEditor("Goal objective", undefined, undefined, { promptStyle: true, kind: "user" })
-		)?.trim();
-	}
-
 	async handleGoalModeCommand(rest?: string, input?: ModePromptInput): Promise<boolean> {
+		const remote = input?.source === "companion";
+		const kind = remote ? "companion" : "user";
+		// A menu action or dismissal consumes the remote command without sending a prompt.
+		// Locally, false gives any unsent attachments back to the composer.
 		if (this.#goalCommandBlocked()) return false;
 		const { sub, rest: subRest } = parseGoalSubcommand(rest ?? "");
-		if (sub) {
-			return await this.#dispatchGoalSubcommand(
-				sub,
-				subRest,
-				input ? { ...input, richText: stripDraftPrefix(input.richText, sub.length) } : undefined,
-			);
+		if (sub && sub !== "set") {
+			if (sub === "budget" && subRest && this.goalModeEnabled) await this.#handleGoalBudgetCommand(subRest);
+			else await this.#goalActions[sub](kind);
+			return remote;
 		}
-		if (this.goalModeEnabled) {
+		if (!sub && this.goalModeEnabled) {
 			if (subRest) this.showStatus(GOAL_ALREADY_ACTIVE);
-			else await this.#openGoalMenu("active");
-			return false;
+			else await this.#openGoalMenu("active", kind);
+			return remote && !subRest;
 		}
 		if (this.#getPausedGoalState()) {
-			if (subRest) this.showWarning(GOAL_RESUME_FIRST);
-			else await this.#openGoalMenu("paused");
-			return false;
+			if (sub || subRest) this.showWarning(GOAL_RESUME_FIRST);
+			else await this.#openGoalMenu("paused", kind);
+			return remote && !sub && !subRest;
 		}
-		const objective = subRest || (await this.#promptGoalObjective());
-		if (!objective) return false;
-		return await this.#startGoalFromObjective(
-			objective,
-			subRest || !input ? input : { ...input, richText: undefined },
-		);
+		let objective = subRest;
+		let draft = input;
+		if (!objective) {
+			const goal = this.session.getGoalModeState()?.goal;
+			const answer = await this.showHookEditor("Goal objective", undefined, undefined, { promptStyle: true, kind });
+			if (!answer?.trim()) return remote;
+			if (!this.#sameGoal(goal?.id)) return false;
+			objective = answer.trim();
+			if (input) draft = { ...input, richText: undefined };
+		} else if (sub && input) {
+			draft = { ...input, richText: stripDraftPrefix(input.richText, sub.length) };
+		}
+		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft);
+		return await this.#startGoalFromObjective(objective, draft);
 	}
 
 	async handleGuidedGoalCommand(rest?: string, input?: ModePromptInput): Promise<boolean> {
@@ -6126,27 +6130,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #dispatchGoalSubcommand(sub: GoalSubcommand, rest: string, input?: ModePromptInput): Promise<boolean> {
-		if (sub === "set") return await this.#handleGoalSetSubcommand(rest, input);
-		if (sub !== "budget") await this.#goalActions[sub]();
-		else if (!this.goalModeEnabled) {
-			this.showWarning(
-				this.#getPausedGoalState() ? "Resume the goal before adjusting the budget." : "No active goal.",
-			);
-		} else if (rest) await this.#handleGoalBudgetCommand(rest);
-		else await this.#promptGoalBudgetEdit();
+	// An in-flight turn can finish or replace the goal while a dialog is open.
+	#sameGoal(id: string | undefined): boolean {
+		if (this.session.getGoalModeState()?.goal.id === id) return true;
+		this.showWarning("The goal changed. Run /goal again to review it.");
 		return false;
 	}
 
 	readonly #goalActions = {
 		show: () => this.#showGoalDetails(),
-		budget: () => this.#promptGoalBudgetEdit(),
+		budget: (kind: DialogKind) => this.#promptGoalBudgetEdit(kind),
 		pause: () => this.#pauseGoalAction(),
 		resume: () => this.#resumeGoalAction(),
-		drop: () => this.#confirmAndDropGoal(),
+		drop: (kind: DialogKind) => this.#confirmAndDropGoal(kind),
 	};
 
-	async #openGoalMenu(state: "active" | "paused"): Promise<void> {
+	async #openGoalMenu(state: "active" | "paused", kind: DialogKind): Promise<void> {
 		const goal = this.session.getGoalModeState()?.goal;
 		if (!goal) return;
 		const summary = goal.objective.length > 48 ? `${goal.objective.slice(0, 47)}…` : goal.objective;
@@ -6159,11 +6158,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			Drop: "drop",
 		} as const;
 		const items: (keyof typeof menu)[] =
-			state === "active"
-				? ["Show details", "Adjust budget…", "Pause", "Drop"]
-				: ["Resume", "Show details", "Adjust budget…", "Drop"];
-		const choice = await this.showHookSelector(title, items, undefined, { kind: "user" });
-		if (choice && Object.hasOwn(menu, choice)) await this.#goalActions[menu[choice as keyof typeof menu]]();
+			state === "active" ? ["Show details", "Adjust budget…", "Pause", "Drop"] : ["Resume", "Show details", "Drop"];
+		const choice = await this.showHookSelector(title, items, undefined, { kind });
+		if (choice && Object.hasOwn(menu, choice) && this.#sameGoal(goal.id)) {
+			await this.#goalActions[menu[choice as keyof typeof menu]](kind);
+		}
 	}
 
 	#showGoalDetails(): void {
@@ -6187,16 +6186,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showStatus(lines.join("\n"));
 	}
 
-	async #promptGoalBudgetEdit(): Promise<void> {
+	async #promptGoalBudgetEdit(kind: DialogKind): Promise<void> {
+		if (!this.goalModeEnabled) {
+			this.showWarning(
+				this.#getPausedGoalState() ? "Resume the goal before adjusting the budget." : "No active goal.",
+			);
+			return;
+		}
 		const goal = this.session.getGoalModeState()?.goal;
 		const prefill = goal?.tokenBudget !== undefined ? String(goal.tokenBudget) : "";
 		const input = (
 			await this.showHookEditor("Goal budget (number, `off`, or empty to cancel)", prefill, undefined, {
 				promptStyle: true,
-				kind: "user",
+				kind,
 			})
 		)?.trim();
-		if (input) await this.#handleGoalBudgetCommand(input);
+		if (input && this.#sameGoal(goal?.id)) await this.#handleGoalBudgetCommand(input);
 	}
 
 	async #pauseGoalAction(): Promise<void> {
@@ -6219,18 +6224,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#scheduleGoalContinuation();
 	}
 
-	async #confirmAndDropGoal(): Promise<void> {
+	async #confirmAndDropGoal(kind: DialogKind): Promise<void> {
 		if (!this.goalModeEnabled && !this.#getPausedGoalState()) {
 			this.showWarning("No goal to drop.");
 			return;
 		}
+		const goal = this.session.getGoalModeState()?.goal;
 		const confirmed = await this.showHookConfirm(
 			"Drop goal?",
 			"This removes the goal record. Accumulated usage stays in the session log.",
 			undefined,
-			{ kind: "user" },
+			{ kind },
 		);
-		if (!confirmed) return;
+		if (!confirmed || !this.#sameGoal(goal?.id)) return;
 		await this.session.goalRuntime.dropGoal();
 		await this.#exitGoalMode({ reason: "dropped" });
 	}
@@ -6411,6 +6417,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async #startGoalFromObjective(objective: string, input?: ModePromptInput): Promise<boolean> {
 		await this.#enterGoalMode({ objective, silent: true });
+		if (!this.goalModeEnabled) return false;
 		this.#resetGoalContinuationSuppression();
 		return this.#dispatchModePrompt(objective, input);
 	}
@@ -6426,19 +6433,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.session.sendGoalModeContext({ deliverAs: "steer" });
 		await this.#steerPrompt(objective, input);
 		return true;
-	}
-
-	async #handleGoalSetSubcommand(rest: string, input?: ModePromptInput): Promise<boolean> {
-		if (!this.goalModeEnabled && this.#getPausedGoalState()) {
-			this.showWarning(GOAL_RESUME_FIRST);
-			return false;
-		}
-		const inline = rest.trim();
-		const objective = inline || (await this.#promptGoalObjective());
-		if (!objective) return false;
-		const draft = inline || !input ? input : { ...input, richText: undefined };
-		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft);
-		return await this.#startGoalFromObjective(objective, draft);
 	}
 
 	/**

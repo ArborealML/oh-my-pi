@@ -2159,7 +2159,7 @@ export class ExtensionUiController {
 	 * Present a modal dialog in the composer's place: `present` shows it, given the `settle` its view
 	 * fires, and returns its hide. A second dialog would orphan the first, so they queue (FIFO); a
 	 * request aborted before its turn resolves `undefined` unshown. While presented, the run reports
-	 * `blocked` on `prompt` (OSC 7501 and the title), unless the user opened it (`user`).
+	 * `blocked` on `prompt` (OSC 7501 and the title), unless the user opened it locally or in Companion.
 	 */
 	#presentDialog<T = string>(
 		prompt: { readonly kind: DialogKind; readonly msg?: string },
@@ -2210,7 +2210,7 @@ export class ExtensionUiController {
 			this.#dialogActive = true;
 			// Held before `present` so a synchronous settle still releases it.
 			const { kind, msg } = prompt;
-			if (kind !== "user") release = holdBlockedStatus({ state: "blocked", kind, msg });
+			if (kind !== "user" && kind !== "companion") release = holdBlockedStatus({ state: "blocked", kind, msg });
 			try {
 				const companion = this.companion?.();
 				let pending: CompanionDialog | undefined;
@@ -2218,6 +2218,7 @@ export class ExtensionUiController {
 					if (settled) return;
 					pending = dialog && {
 						...dialog,
+						humanWait: kind === "companion" ? false : dialog.humanWait,
 						answer: (index, text) => {
 							if (settled || signal?.aborted || this.ctx.shell.host?.inputAvailable === false) {
 								throw new Error("This dialog is no longer available.");

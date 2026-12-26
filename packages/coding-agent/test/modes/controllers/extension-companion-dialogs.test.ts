@@ -82,6 +82,26 @@ it("accepts multiline edits and does not offer a secret text input", async () =>
 	expect(await secret).toBeUndefined();
 });
 
+it("shares only opted-in command dialogs and does not request a wait notification", async () => {
+	const h = harness();
+	attachTerminal(h.ctx);
+	const local = h.controller.showHookEditor("Local draft", "private", undefined, { kind: "user" });
+	expect(h.page()).toBeUndefined();
+	h.controller.hideHookEditor();
+	expect(await local).toBeUndefined();
+	const command = h.controller.showHookEditor("Objective", undefined, undefined, {
+		promptStyle: true,
+		kind: "companion",
+	});
+	expect(h.page()?.humanWait).toBe(false);
+	h.choose("Submit", "First line\nSecond line");
+	expect(await command).toBe("First line\nSecond line");
+	const confirm = h.controller.showHookConfirm("Drop?", "Confirm", undefined, { kind: "companion" });
+	expect(h.page()?.humanWait).toBe(false);
+	h.page()!.answer(null);
+	expect(await confirm).toBe(false);
+});
+
 it("returns to the ask options when the custom-answer editor is cancelled", async () => {
 	const h = harness();
 	attachTerminal(h.ctx);
