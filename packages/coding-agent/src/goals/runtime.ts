@@ -119,6 +119,12 @@ function isBudgetExhausted(goal: Goal): boolean {
 	return goal.tokenBudget !== undefined && goal.tokensUsed >= goal.tokenBudget;
 }
 
+/** Check a remotely requested mutation after entering the accounting lock and before writing. */
+export interface GoalMutationAdmission {
+	verify(): void;
+	verifyScope(): void;
+}
+
 export class GoalRuntime {
 	readonly #host: GoalRuntimeHost;
 	#turnSnapshot: GoalTurnSnapshot | undefined;
@@ -294,11 +300,16 @@ export class GoalRuntime {
 		return state;
 	}
 
-	async onBudgetMutated(newBudget: number | undefined): Promise<GoalModeState | undefined> {
+	async onBudgetMutated(
+		newBudget: number | undefined,
+		admission?: GoalMutationAdmission,
+	): Promise<GoalModeState | undefined> {
 		validateTokenBudget(newBudget);
 		return await this.#withAccounting(async () => {
+			admission?.verify();
 			this.#budgetReportedFor = undefined;
 			await this.#flushUsageLocked("suppressed");
+			admission?.verifyScope();
 			const state = this.#getStateClone();
 			if (!state?.goal) return undefined;
 			state.goal.tokenBudget = newBudget;
@@ -391,11 +402,15 @@ export class GoalRuntime {
 		return { enabled: true, mode: "active", goal };
 	}
 
-	async createGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {
+	async createGoal(
+		input: { objective: string; tokenBudget?: number },
+		admission?: GoalMutationAdmission,
+	): Promise<GoalModeState> {
 		const objective = input.objective.trim();
 		if (!objective) throw new Error("objective is required when op=create");
 		validateTokenBudget(input.tokenBudget);
 		return await this.#withAccounting(async () => {
+			admission?.verify();
 			const existing = this.#host.getState();
 			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
 				throw new Error("cannot create a new goal because this session already has a goal");
@@ -408,16 +423,21 @@ export class GoalRuntime {
 		});
 	}
 
-	async replaceGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {
+	async replaceGoal(
+		input: { objective: string; tokenBudget?: number },
+		admission?: GoalMutationAdmission,
+	): Promise<GoalModeState> {
 		const objective = input.objective.trim();
 		if (!objective) throw new Error("objective is required when op=replace");
 		validateTokenBudget(input.tokenBudget);
 		return await this.#withAccounting(async () => {
+			admission?.verify();
 			const existing = this.#host.getState();
 			if (!existing?.enabled || !isAccountingStatus(existing.goal)) {
 				throw new Error("cannot replace goal because no goal is active");
 			}
 			await this.#flushUsageLocked("suppressed");
+			admission?.verifyScope();
 			const state = this.#createGoalState(objective, input.tokenBudget);
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
@@ -426,8 +446,9 @@ export class GoalRuntime {
 		});
 	}
 
-	async resumeGoal(): Promise<GoalModeState> {
+	async resumeGoal(admission?: GoalMutationAdmission): Promise<GoalModeState> {
 		return await this.#withAccounting(async () => {
+			admission?.verify();
 			const state = this.#getStateClone();
 			if (!state?.goal) throw new Error("No paused goal.");
 			if (state.goal.status === "complete") throw new Error("Goal is already complete.");
@@ -444,9 +465,11 @@ export class GoalRuntime {
 		});
 	}
 
-	async pauseGoal(): Promise<GoalModeState | undefined> {
+	async pauseGoal(admission?: GoalMutationAdmission): Promise<GoalModeState | undefined> {
 		return await this.#withAccounting(async () => {
+			admission?.verify();
 			await this.#flushUsageLocked("suppressed");
+			admission?.verifyScope();
 			const state = this.#getStateClone();
 			if (!state?.goal) return undefined;
 			state.enabled = false;
@@ -463,20 +486,22 @@ export class GoalRuntime {
 		});
 	}
 
-	async dropGoal(): Promise<Goal | undefined> {
+	async dropGoal(admission?: GoalMutationAdmission): Promise<Goal | undefined> {
 		return await this.#withAccounting(async () => {
+			admission?.verify();
 			await this.#flushUsageLocked("suppressed");
+			admission?.verifyScope();
 			const state = this.#getStateClone();
 			if (!state?.goal) return undefined;
 			const dropped = { ...state.goal, status: "dropped" as const, updatedAt: this.#now() };
 			this.#clearActiveAccounting();
 			this.#budgetReportedFor = undefined;
+			await this.#commitState(undefined, { persist: "none", emit: false });
 			await this.#host.emit({
 				type: "goal_updated",
 				goal: dropped,
 				state: { ...state, enabled: false, goal: dropped },
 			});
-			await this.#commitState(undefined, { persist: "none", emit: false });
 			return dropped;
 		});
 	}

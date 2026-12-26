@@ -8,6 +8,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
+import type { GoalControlAction, GoalControlState } from "@oh-my-pi/pi-coding-agent/modes/companion-controls";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -24,6 +25,22 @@ import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
+
+interface GoalBridgeState {
+	revision: string;
+	session: { busy: boolean };
+	controls?: { goal?: GoalControlState; running: boolean };
+	decision?: {
+		id: string;
+		title: string;
+		options: string[];
+		input?: { value: string; multiline: boolean };
+		wait?: string;
+	};
+	notice?: string;
+}
+
+type GoalBridgeFrame = { type: "state"; state: GoalBridgeState } | { type: "result"; request: string; error?: string };
 
 interface InputWaiter {
 	done: Promise<void>;
@@ -47,6 +64,7 @@ describe("InteractiveMode goal mode integration", () => {
 	let session: AgentSession;
 	let mode: InteractiveMode;
 	let toolSession: ToolSession;
+	let stopGoalBridge: (() => void) | undefined;
 
 	beforeAll(() => {
 		initTheme();
@@ -102,6 +120,8 @@ describe("InteractiveMode goal mode integration", () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		mode.stop();
+		stopGoalBridge?.();
+		stopGoalBridge = undefined;
 		await session.dispose();
 		tempDir.removeSync();
 		resetSettingsForTest();
@@ -112,10 +132,105 @@ describe("InteractiveMode goal mode integration", () => {
 	}
 
 	/** Start the mode so it subscribes to session events. */
-	async function initMode(): Promise<void> {
+	async function initMode(companion?: { token: string; port: string }): Promise<void> {
 		vi.spyOn(vcs, "repo").mockReturnValue(null);
 		vi.spyOn(vcs, "git").mockReturnValue(null);
-		await mode.init({ suppressWelcomeIntro: true });
+		await mode.init({ suppressWelcomeIntro: true, companion });
+	}
+
+	async function linkGoalBridge() {
+		const token = "TestCompanionGoalBearerToken0123456789";
+		let peer: Bun.ServerWebSocket<undefined> | undefined;
+		let state: GoalBridgeState | undefined;
+		const results = new Map<string, Extract<GoalBridgeFrame, { type: "result" }>>();
+		let arrived = Promise.withResolvers<void>();
+		const server = Bun.serve<undefined>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, server) {
+				if (request.headers.get("authorization") !== `Bearer ${token}`) {
+					return new Response(null, { status: 403 });
+				}
+				if (!server.upgrade(request)) return new Response(null, { status: 400 });
+			},
+			websocket: {
+				open(socket) {
+					peer = socket;
+				},
+				message(_socket, message) {
+					if (typeof message !== "string") return;
+					const frame = JSON.parse(message) as GoalBridgeFrame;
+					if (frame.type === "state") state = frame.state;
+					if (frame.type === "result") results.set(frame.request, frame);
+					arrived.resolve();
+					arrived = Promise.withResolvers<void>();
+				},
+			},
+		});
+		stopGoalBridge = () => server.stop(true);
+		await initMode({ token, port: String(server.port) });
+		mode.settleStartupRun();
+
+		let sequence = 0;
+		const send = (action: object): string => {
+			const request = `goal-test-${++sequence}`;
+			peer!.send(JSON.stringify({ id: session.sessionManager.getSessionId(), request, ...action }));
+			return request;
+		};
+		return {
+			token,
+			async stateWhen(predicate: (state: GoalBridgeState) => boolean): Promise<GoalBridgeState> {
+				while (!state || !predicate(state)) await arrived.promise;
+				return state;
+			},
+			async result(request: string): Promise<string | undefined> {
+				while (!results.has(request)) await arrived.promise;
+				return results.get(request)?.error;
+			},
+			goal(view: GoalBridgeState, verb: GoalControlAction["verb"]): string {
+				return send({
+					type: "control",
+					revision: view.revision,
+					action: { op: "goal", target: view.controls?.goal?.target, verb },
+				});
+			},
+			answer(view: GoalBridgeState, choice: number | null, text?: string): string {
+				return send({ type: "answer", decision: view.decision?.id, choice, text });
+			},
+			interrupt(view: GoalBridgeState): string {
+				return send({ type: "control", revision: view.revision, action: { op: "interrupt" } });
+			},
+		};
+	}
+
+	async function holdGoalRun() {
+		const started = Promise.withResolvers<void>();
+		const stream = new AssistantMessageEventStream();
+		const message = createAssistantMessage("Work in progress");
+		let opened = false;
+		session.agent.streamFn = (_model, _context, options) => {
+			if (opened) {
+				const followUp = new AssistantMessageEventStream();
+				followUp.push({ type: "start", partial: message });
+				followUp.push({ type: "done", reason: "stop", message });
+				return followUp;
+			}
+			opened = true;
+			options?.signal?.addEventListener(
+				"abort",
+				() => stream.push({ type: "error", reason: "aborted", error: { ...message, stopReason: "aborted" } }),
+				{ once: true },
+			);
+			stream.push({ type: "start", partial: message });
+			started.resolve();
+			return stream;
+		};
+		const run = session.prompt("Continue the release");
+		await started.promise;
+		return {
+			run,
+			finish: () => stream.push({ type: "done", reason: "stop", message }),
+		};
 	}
 
 	function startGoal(): Promise<boolean> {
@@ -686,6 +801,147 @@ describe("InteractiveMode goal mode integration", () => {
 		);
 		submitInput("next turn");
 		await nextTurn;
+	});
+
+	it("uses typed goal decisions without consuming drafts or turning objective text into a command", async () => {
+		const bridge = await linkGoalBridge();
+		const initial = await bridge.stateWhen(state => !state.session.busy && !!state.controls?.goal);
+		expect(initial.controls?.goal?.current).toBeUndefined();
+		mode.composer.setDraft("Unsent terminal draft");
+		const pendingImage = image();
+		setDraftAttachments([pendingImage], ["test-image"]);
+		const message = createAssistantMessage("Acknowledged");
+		session.agent.streamFn = () => {
+			const stream = new AssistantMessageEventStream();
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "done", reason: "stop", message });
+			return stream;
+		};
+
+		const cancelled = bridge.goal(initial, "set");
+		const opened = await bridge.stateWhen(state => state.decision?.title === "Goal objective");
+		expect(opened.decision?.input).toEqual({ value: "", multiline: true });
+		expect(opened.decision?.wait).toBeUndefined();
+		expect(await bridge.result(bridge.answer(opened, null))).toBeUndefined();
+		expect(await bridge.result(cancelled)).toBeUndefined();
+		const empty = await bridge.stateWhen(
+			state => !state.decision && !!state.controls?.goal && !state.controls.goal.current,
+		);
+		expect(empty.controls?.goal?.target).toBe(initial.controls?.goal?.target);
+
+		const set = bridge.goal(empty, "set");
+		const objective = await bridge.stateWhen(state => state.decision?.title === "Goal objective");
+		const text = "/goal budget 100";
+		expect(await bridge.result(bridge.answer(objective, 0, text))).toBeUndefined();
+		expect(await bridge.result(set)).toBeUndefined();
+		await session.waitForIdle();
+		const active = await bridge.stateWhen(
+			state => state.controls?.goal?.current?.status === "active" && !state.session.busy,
+		);
+		expect(active.controls?.goal?.current).toMatchObject({ objective: text, tokensUsed: 0 });
+		const submitted = session.messages.find(message => message.role === "user");
+		expect(submitted?.content).toEqual([{ type: "text", text }]);
+		expectDraftAttachments([pendingImage], ["test-image"]);
+		expect(mode.composer.text()).toBe("Unsent terminal draft");
+
+		const replace = bridge.goal(active, "set");
+		const replacement = await bridge.stateWhen(state => state.decision?.title === "Goal objective");
+		expect(replacement.decision?.input?.value).toBe(text);
+		expect(await bridge.result(bridge.answer(replacement, 0, "Ship the revised release"))).toBeUndefined();
+		expect(await bridge.result(replace)).toBeUndefined();
+		await session.waitForIdle();
+		const next = await bridge.stateWhen(
+			state => !state.session.busy && state.controls?.goal?.current?.objective === "Ship the revised release",
+		);
+		expect(next.controls?.goal?.current?.id).not.toBe(active.controls?.goal?.current?.id);
+
+		const budget = bridge.goal(next, "budget");
+		const editor = await bridge.stateWhen(state => state.decision?.title.startsWith("Goal budget") === true);
+		expect(await bridge.result(bridge.answer(editor, 0, "40"))).toBeUndefined();
+		expect(await bridge.result(budget)).toBeUndefined();
+		const limited = await bridge.stateWhen(state => state.controls?.goal?.current?.tokenBudget === 40);
+		expect(limited.controls?.goal?.target).not.toBe(next.controls?.goal?.target);
+		expect(limited.notice).toBeUndefined();
+
+		expect(await bridge.result(bridge.goal(limited, "pause"))).toBeUndefined();
+		const paused = await bridge.stateWhen(state => state.controls?.goal?.current?.status === "paused");
+		expect(await bridge.result(bridge.goal(paused, "set"))).toContain("goal changed");
+		expect(await bridge.result(bridge.goal(paused, "resume"))).toBeUndefined();
+		const resumed = await bridge.stateWhen(state => state.controls?.goal?.current?.status === "active");
+
+		const drop = bridge.goal(resumed, "drop");
+		const confirm = await bridge.stateWhen(state => state.decision?.title.startsWith("Drop goal?") === true);
+		expect(confirm.decision?.wait).toBeUndefined();
+		expect(await bridge.result(bridge.answer(confirm, confirm.decision!.options.indexOf("Yes")))).toBeUndefined();
+		expect(await bridge.result(drop)).toBeUndefined();
+		const cleared = await bridge.stateWhen(state => !!state.controls?.goal && !state.controls.goal.current);
+		expect(cleared.controls?.goal?.target).not.toBe(initial.controls?.goal?.target);
+		expect(cleared.notice).toBeUndefined();
+	});
+
+	it("publishes masked live accounting, rejects changed goals, and retains completion only on its branch", async () => {
+		const bridge = await linkGoalBridge();
+		const entry = session.sessionManager.appendCustomEntry("goal-test-origin");
+		await mode.handleGoalModeCommand(`Ship ${bridge.token}`);
+		const { run, finish } = await holdGoalRun();
+		const active = await bridge.stateWhen(state => !!state.controls?.running && !!state.controls.goal?.current);
+		expect(active.controls?.goal?.current?.objective).toBe("Ship [redacted]");
+
+		const set = bridge.goal(active, "set");
+		const opened = await bridge.stateWhen(state => state.decision?.title === "Goal objective");
+		expect(opened.decision?.input?.value).toBe("");
+		await session.goalRuntime.flushUsage("suppressed", { input: 17, output: 0, cacheRead: 0, cacheWrite: 0 });
+		const accounting = await bridge.stateWhen(state => state.controls?.goal?.current?.tokensUsed === 17);
+		expect(accounting.controls?.goal?.target).toBe(active.controls?.goal?.target);
+		expect(accounting.revision).toBe(opened.revision);
+		expect(accounting.decision?.id).toBe(opened.decision?.id);
+
+		await session.goalRuntime.onBudgetMutated(10);
+		const revised = await bridge.stateWhen(state => state.controls?.goal?.current?.status === "budget-limited");
+		expect(revised.controls?.goal?.current?.tokenBudget).toBe(10);
+		expect(revised.controls?.goal?.target).not.toBe(active.controls?.goal?.target);
+		expect(revised.decision?.id).toBe(opened.decision?.id);
+		expect(await bridge.result(bridge.answer(revised, 0, "Do not replace the changed goal"))).toBeUndefined();
+		expect(await bridge.result(set)).toContain("goal changed");
+
+		await session.goalRuntime.completeGoalFromTool();
+		const complete = await bridge.stateWhen(state => state.controls?.goal?.current?.status === "complete");
+		finish();
+		await run;
+		const waiter = await armInputWaiter();
+		const retained = await bridge.stateWhen(
+			state => !state.session.busy && state.controls?.goal?.current?.status === "complete",
+		);
+		expect(session.getGoalModeState()).toBeUndefined();
+		expect(retained.controls?.goal).toEqual(complete.controls?.goal);
+
+		// The same session ID on another branch must not inherit the hidden completion record.
+		session.sessionManager.branch(entry);
+		const other = await bridge.stateWhen(state => !!state.controls?.goal && !state.controls.goal.current);
+		expect(other.controls?.goal?.target).not.toBe(retained.controls?.goal?.target);
+		submitInput("next turn");
+		await waiter.done;
+		if (waiter.input()) mode.finishPendingSubmission(waiter.input()!);
+	});
+
+	it("allows Stop during the goal editor and does not submit the cancelled objective", async () => {
+		const bridge = await linkGoalBridge();
+		await startGoal();
+		const { run } = await holdGoalRun();
+		const active = await bridge.stateWhen(state => !!state.controls?.running && !!state.controls.goal?.current);
+		const set = bridge.goal(active, "set");
+		const opened = await bridge.stateWhen(state => state.decision?.title === "Goal objective");
+		expect(opened.decision?.input?.value).toBe("Ship the release");
+
+		const interrupt = bridge.interrupt(opened);
+		expect(await bridge.result(interrupt)).toBeUndefined();
+		expect(await bridge.result(set)).toBeUndefined();
+		await run;
+		const paused = await bridge.stateWhen(
+			state => !state.decision && state.controls?.goal?.current?.status === "paused",
+		);
+		expect(paused.controls?.goal?.current?.objective).toBe("Ship the release");
+		expect(await bridge.result(bridge.answer(opened, 0, "Do not send"))).toContain("no longer open");
 	});
 
 	/**

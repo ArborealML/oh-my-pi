@@ -76,6 +76,13 @@ export class WorkingRows {
 		return true;
 	}
 
+	/** The extension's live phase, without the terminal's generic idle label. */
+	get phase(): string | undefined {
+		if (this.#kind !== "turn") return undefined;
+		const label = typeof this.#message === "function" ? this.#message() : this.#message;
+		return label === DEFAULT_WORKING_MESSAGE ? undefined : label;
+	}
+
 	/** The turn's row, unless a row already shows. */
 	ensureTurn(): void {
 		if (this.#kind === undefined) {

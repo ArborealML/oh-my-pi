@@ -4,6 +4,7 @@ import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { richTextToPlainCopy } from "../atoms";
 import type { CollabGuestLink } from "../collab/guest";
 import { formatModelString } from "../config/model-resolver";
+import type { GoalMutationAdmission } from "../goals/runtime";
 import { IrcBus } from "../irc/bus";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
@@ -29,6 +30,7 @@ import {
 	parseSessionEntries,
 } from "../session/session-loader";
 import { FileSessionStorage, type SessionStorageStat } from "../session/session-storage";
+import type { Goal, GoalStatus } from "../tools/details/goal";
 import { truncateHeadBytes } from "../tools/streaming-output";
 import type { CommandOutput } from "./command-output";
 import type { AgentChatTranscript, RemoteAgentChatTranscript } from "./companion-bridge";
@@ -39,10 +41,12 @@ import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 
 export interface ControlState {
 	running: boolean;
+	activity?: string;
 	model?: string;
 	images?: true;
 	files?: true;
 	runningInput?: true;
+	goal?: GoalControlState;
 	output?: CommandOutput;
 	queue: string[];
 	queueTargets?: (null | { id: string; text?: string })[];
@@ -52,7 +56,23 @@ export interface ControlState {
 	inspection?: { id: string; text: string };
 }
 
-export interface ControlAction {
+export interface GoalControlState {
+	target: string;
+	current?: Pick<Goal, "id" | "objective" | "tokensUsed" | "timeUsedSeconds" | "tokenBudget"> & {
+		status: Exclude<GoalStatus, "dropped">;
+	};
+}
+
+export type GoalControlAction = { op: "goal"; target: string; verb: "set" | "budget" | "pause" | "resume" | "drop" };
+
+export interface GoalControlAdmission extends GoalMutationAdmission {
+	signal?: AbortSignal;
+	prefill?: string;
+}
+
+export type ControlAction = GoalControlAction | GeneralControlAction;
+
+interface GeneralControlAction {
 	op:
 		| "interrupt"
 		| "steer"
@@ -83,7 +103,7 @@ export interface CompanionControls {
 	snapshot(): ControlState;
 	models?(): Iterable<readonly [id: string, contextWindow: number]>;
 	agentChat?(target: string, verify: () => void): Promise<AgentChatTranscript | RemoteAgentChatTranscript>;
-	execute(action: ControlAction, verify?: () => void): Promise<void>;
+	execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void>;
 	dispose(): void;
 }
 
@@ -97,6 +117,10 @@ interface ControlOptions {
 	bridgeToken?: string;
 	imageInput?: boolean;
 	fileInput?: boolean;
+	goal?: {
+		current(): Goal | null | undefined;
+		execute(verb: GoalControlAction["verb"], admission: GoalControlAdmission): Promise<void>;
+	};
 	submitRunning?: (text: string, id: string, run: RunningInput) => Promise<void>;
 	isCompactionDispatching?: (item: CompactionQueuedMessage | AgentMessage) => boolean;
 }
@@ -120,6 +144,8 @@ interface Scope extends ScopeKey {
 	transcripts: Map<Target, AgentTranscript>;
 	queueIdentities: WeakMap<AgentMessage | CompactionQueuedMessage, QueueTarget>;
 	queueTargets: Map<string, { target: QueueTarget; editable: boolean }>;
+	goalTarget?: { token: string; id?: string; status?: GoalStatus; budget?: number };
+	goalText?: { raw: string; maskKey?: object; text: string };
 	unsubscribe: () => void;
 	scanned: boolean;
 	inspection?: ControlState["inspection"];
@@ -189,7 +215,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 		const identities = new WeakMap<AgentRef, Target>();
 		const transcripts = new Map<Target, AgentTranscript>();
 		// Parked → live → parked can happen between snapshots without a new registry ref.
-		const unsubscribe = registry.onChange(({ type, ref }) => {
+		const unsubscribeRegistry = registry.onChange(({ type, ref }) => {
 			const chat = chats.get(ref.id);
 			if (chat?.ref === ref) {
 				if (type === "removed") chats.delete(ref.id);
@@ -201,6 +227,14 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				transcripts.delete(target);
 			}
 		});
+		const unsubscribeGoal =
+			options.goal &&
+			!key.guest &&
+			key.session.subscribe(event => {
+				if (event.type === "goal_updated" && scope && sameScope(scope, key) && !sameGoalTarget(scope, event.goal)) {
+					scope.goalTarget = undefined;
+				}
+			});
 		return (scope = {
 			...key,
 			registry,
@@ -211,7 +245,10 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			transcripts,
 			queueIdentities: new WeakMap(),
 			queueTargets: new Map(),
-			unsubscribe,
+			unsubscribe: () => {
+				unsubscribeRegistry();
+				if (unsubscribeGoal) unsubscribeGoal();
+			},
 			scanned: false,
 		});
 	};
@@ -301,10 +338,12 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			}
 			if (current.inspection && !current.targets.has(current.inspection.id)) current.inspection = undefined;
 			const model = !current.guest && current.session.model;
+			const goal = !current.guest ? options.goal?.current() : undefined;
 			return {
 				running: running(current),
 				model: model && !model.provider.includes("/") ? formatModelString(model) : undefined,
 				runningInput: options.submitRunning && !current.guest ? true : undefined,
+				goal: goal !== undefined ? goalDisplay(current, goal) : undefined,
 				images:
 					options.imageInput && !current.guest && current.session.model?.input.includes("image")
 						? true
@@ -400,7 +439,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			for (const [id, window] of identifiers) if (window !== undefined) yield [id, window];
 		},
 
-		async execute(action: ControlAction, verify?: () => void): Promise<void> {
+		async execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void> {
 			if (disposed) throw new Error("The Companion link is closed.");
 			const current = currentScope();
 			const verifyScope = () => {
@@ -425,6 +464,43 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 
 			const { session } = current;
 			switch (action.op) {
+				case "goal": {
+					const handler = options.goal;
+					if (!handler) throw new Error("Goal controls are not available for this session.");
+					const verifyGoalScope = () => {
+						verifyScope();
+						if (signal?.aborted || session.isAborting) throw new Error("The goal action was cancelled.");
+					};
+					const verifyGoal = () => {
+						verifyGoalScope();
+						const goal = handler.current();
+						if (
+							goal === undefined ||
+							current.goalTarget?.token !== action.target ||
+							!sameGoalTarget(current, goal) ||
+							!goalActionAllowed(goal?.status, action.verb)
+						) {
+							throw new Error("The goal changed. Review it before trying again.");
+						}
+						return goal;
+					};
+					const goal = verifyGoal();
+					// The editor only receives a prefill when its value can be shared as written.
+					const objective = goal?.status !== "complete" ? goal?.objective : undefined;
+					const prefill =
+						action.verb === "set" &&
+						objective !== undefined &&
+						maskGoalObjective(current, objective) === objective
+							? objective
+							: undefined;
+					await handler.execute(action.verb, {
+						signal,
+						verify: verifyGoal,
+						verifyScope: verifyGoalScope,
+						prefill,
+					});
+					return;
+				}
 				case "model": {
 					verifyModelIdle(current);
 					const target = action.target;
@@ -675,6 +751,66 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					if (!allowed.canRevive) throw new Error("This agent cannot be revived in its current state.");
 					await lifecycle.ensureLive(ref.id);
 			}
+		},
+	};
+}
+
+function sameGoalTarget(scope: Scope, goal: Goal | null): boolean {
+	const target = scope.goalTarget;
+	return (
+		target !== undefined &&
+		target.id === goal?.id &&
+		target.status === goal?.status &&
+		target.budget === goal?.tokenBudget
+	);
+}
+
+function goalActionAllowed(status: GoalStatus | undefined, verb: GoalControlAction["verb"]): boolean {
+	switch (status) {
+		case undefined:
+		case "complete":
+			return verb === "set";
+		case "active":
+		case "budget-limited":
+			return verb !== "resume";
+		case "paused":
+			return verb === "resume" || verb === "drop";
+		case "dropped":
+			return false;
+	}
+}
+
+function maskGoalObjective(scope: Scope, objective: string): string {
+	const mask = scope.session.obfuscator;
+	const maskKey = outputMaskKey(mask);
+	if (scope.goalText?.raw === objective && scope.goalText.maskKey === maskKey) return scope.goalText.text;
+	const safe = sanitizeText(outputMask(mask, objective));
+	const { text } = truncateHeadBytes(
+		scope.token ? safe.replaceAll(scope.token, "[redacted]") : safe,
+		QUEUE_EDIT_BYTES,
+	);
+	scope.goalText = { raw: objective, maskKey, text };
+	return text;
+}
+
+function goalDisplay(scope: Scope, goal: Goal | null): GoalControlState {
+	if (!sameGoalTarget(scope, goal)) {
+		scope.goalTarget = { token: crypto.randomUUID(), id: goal?.id, status: goal?.status, budget: goal?.tokenBudget };
+	}
+	const target = scope.goalTarget!.token;
+	if (!goal || goal.status === "dropped") {
+		scope.goalText = undefined;
+		return { target };
+	}
+	return {
+		target,
+		current: {
+			id: goal.id,
+			objective: maskGoalObjective(scope, goal.objective),
+			status: goal.status,
+			tokensUsed: goal.tokensUsed,
+			timeUsedSeconds: goal.timeUsedSeconds,
+			tokenBudget: goal.tokenBudget,
 		},
 	};
 }

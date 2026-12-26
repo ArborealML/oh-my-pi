@@ -272,7 +272,13 @@ import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-over
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
 import { CompanionBridge, companionOptions } from "./companion-bridge";
-import { createCompanionControls, type RunningInput } from "./companion-controls";
+import {
+	createCompanionControls,
+	type GoalControlAction,
+	type GoalControlAdmission,
+	outputMask,
+	type RunningInput,
+} from "./companion-controls";
 import type { CompanionFile } from "./companion-files";
 import { DIALOG_MAX_COLUMNS, DIALOG_MAX_ROWS } from "./companion-overlay";
 import { createCompanionTurns } from "./companion-turns";
@@ -455,6 +461,7 @@ import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
+import type { Goal } from "../tools/details/goal";
 import { meterValue, voiceEnergy } from "../ui/apps/live-visualizer";
 import { presentRawSseViewer } from "../ui/apps/raw-sse";
 import { combine, type SettingValueOf } from "../config/registry";
@@ -1490,6 +1497,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#planModePreviousToolPresentation: { enabled: string[]; mounted: string[]; registered: string[] } | undefined;
 	/** Goal mode owns the `goal` tool in the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
+	#goalCompletionExit?: Promise<void>;
+	#completedGoal?: { goal: Goal; sessionId: string; navigation: number; epoch: number };
 	// From `/guided-goal` kickoff until the interview ends; while set, short replies like "c" are answers.
 	#guidedGoalInterviewActive = false;
 	#vibeModePreviousTools: string[] | undefined;
@@ -3076,8 +3085,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async getUserInput(): Promise<SubmittedUserInput> {
-		if (this.session.getGoalModeState()?.mode === "exiting") {
-			await this.#exitGoalMode({ reason: "completed", silent: true });
+		if (this.#goalCompletionExit || this.session.getGoalModeState()?.mode === "exiting") {
+			await this.#finishCompletedGoal();
 		}
 		const { promise, resolve } = Promise.withResolvers<SubmittedUserInput>();
 		this.onInputCallback = input => {
@@ -4655,6 +4664,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (event.type === "goal_updated") {
 			if (event.state) this.#guidedGoalInterviewActive = false;
+			if (event.goal?.status !== "complete") this.#completedGoal = undefined;
+			this.#companion?.changed();
 			// Before clearing goalModeEnabled, so #exitGoalMode can still restore the previous tools.
 			if (event.state?.goal?.status === "dropped") {
 				await this.#exitGoalMode({ reason: "dropped", silent: true });
@@ -4680,7 +4691,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#resetGoalContinuationSuppression();
 		}
 		if (this.session.getGoalModeState()?.mode === "exiting") {
-			await this.#exitGoalMode({ reason: "completed", silent: true });
+			await this.#finishCompletedGoal();
 			return;
 		}
 		this.#scheduleGoalContinuation();
@@ -4773,7 +4784,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (options?.restorePlanModel) await this.#restorePlanPreviousModel(previousModel ?? {});
 		}
 
-		if (this.goalModeEnabled || this.goalModePaused) {
+		if (this.goalModeEnabled || this.goalModePaused || this.session.getGoalModeState()?.mode === "exiting") {
 			await this.#removeGoalToolPreservingRoster();
 			this.session.setGoalModeState(undefined);
 			this.#resetGoalMode(false);
@@ -4808,6 +4819,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#vibeScopeSuspendedForSwitch = false;
 		this.#guidedGoalInterviewActive = false;
 		const sessionContext = this.sessionManager.buildSessionContext();
+		this.#completedGoal = undefined;
+		if (sessionContext.mode !== "goal" && sessionContext.mode !== "goal_paused") {
+			// Later mode changes may leave the completed goal as the last goal record on this branch.
+			const record = this.sessionManager
+				.getBranchView()
+				.findLast(
+					entry =>
+						entry.type === "mode_change" &&
+						(entry.mode === "goal" ||
+							entry.mode === "goal_paused" ||
+							(entry.mode === "none" && (entry.data?.goal || entry.data?.goalDropped === true))),
+				);
+			const completed =
+				record?.type === "mode_change" && record.mode === "none" ? goalFromModeData(record.data) : undefined;
+			if (completed?.status === "complete") this.#rememberCompletedGoal(completed);
+		}
 		const vibeSession = this.#vibeParentSession();
 		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
 		const preserveVibe =
@@ -4834,6 +4861,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			const goal = goalFromModeData(sessionContext.modeData);
 			if (!goal) {
 				this.sessionManager.appendModeChange("none");
+				return;
+			}
+			if (goal.status === "complete") {
+				this.#recordCompletedGoal(goal);
 				return;
 			}
 			// A --no-tools session cannot run the goal; leave it journaled for a session that can.
@@ -5077,6 +5108,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		tokenBudget?: number;
 		resume?: boolean;
 		silent?: boolean;
+		admission?: GoalControlAdmission;
 	}): Promise<void> {
 		using _hold = this.#holdModeChanges();
 		if (this.goalModeEnabled) return;
@@ -5094,16 +5126,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		let state: GoalModeState | undefined;
 		try {
 			state = options.resume
-				? await this.session.goalRuntime.resumeGoal()
-				: await this.session.goalRuntime.createGoal({
-						objective: options.objective ?? "",
-						tokenBudget: options.tokenBudget,
-					});
+				? await this.session.goalRuntime.resumeGoal(options.admission)
+				: await this.session.goalRuntime.createGoal(
+						{ objective: options.objective ?? "", tokenBudget: options.tokenBudget },
+						options.admission,
+					);
+			if (this.session.getGoalModeState()?.goal.id !== state.goal.id) return;
 			await this.session.setActiveToolsByName(goalTools);
 		} catch (error) {
 			this.#goalToolAddedByMode = ownedGoalTool;
 			// The journaled goal must not stay active without its tool, or every later entry is refused.
-			if (state) {
+			if (state && this.session.getGoalModeState()?.goal.id === state.goal.id) {
 				const runtime = this.session.goalRuntime;
 				await (options.resume ? runtime.pauseGoal() : runtime.dropGoal()).catch((rollbackError: unknown) =>
 					logger.warn("Failed to roll back goal after tool activation failed", { error: String(rollbackError) }),
@@ -5111,11 +5144,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			throw error;
 		}
-		this.goalModePaused = false;
-		this.session.setGoalModeState(state);
-		this.goalModeEnabled = true;
+		const current = this.session.getGoalModeState();
+		if (!current || current.goal.id !== state.goal.id) return;
+		this.goalModePaused = current.goal.status === "paused";
+		this.goalModeEnabled = current.enabled;
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
+		options.admission?.verifyScope();
+		if (!current.enabled) return;
 		if (this.session.isStreaming) await this.session.sendGoalModeContext({ deliverAs: "steer" });
 		if (!options.silent)
 			this.showStatus(options.resume ? "Goal mode resumed." : "Goal mode enabled.", feedback.state);
@@ -5130,26 +5166,58 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	#rememberCompletedGoal(goal: Goal): void {
+		this.#completedGoal = {
+			goal,
+			sessionId: this.sessionManager.getSessionId(),
+			navigation: this.sessionManager.branchNavigationRevision,
+			epoch: this.session.transcriptEpoch,
+		};
+	}
+
+	#recordCompletedGoal(goal: Goal): void {
+		// Write to the completing branch before any asynchronous tool teardown can cross a switch.
+		this.#rememberCompletedGoal(goal);
+		this.session.setGoalModeState(undefined);
+		this.sessionManager.appendModeChange("none", { goal });
+		this.sessionManager.appendCustomEntry("goal-completed", {
+			objective: goal.objective,
+			tokensUsed: goal.tokensUsed,
+			tokenBudget: goal.tokenBudget,
+			timeUsedSeconds: goal.timeUsedSeconds,
+		});
+		this.#companion?.changed();
+	}
+
+	async #finishCompletedGoal(): Promise<void> {
+		if (this.#goalCompletionExit) return this.#goalCompletionExit;
+		if (this.session.getGoalModeState()?.mode !== "exiting") return;
+		const exit = this.#exitGoalMode({ reason: "completed", silent: true });
+		this.#goalCompletionExit = exit;
+		try {
+			await exit;
+		} finally {
+			this.#goalCompletionExit = undefined;
+		}
+	}
+
 	async #exitGoalMode(options?: {
 		silent?: boolean;
 		paused?: boolean;
 		reason?: "completed" | "paused" | "dropped";
 	}): Promise<void> {
 		using _hold = this.#holdModeChanges();
+		const completing = options?.reason === "completed" ? this.session.getGoalModeState() : undefined;
+		if (completing) this.#recordCompletedGoal(completing.goal);
 		// Not gated on goalModeEnabled: a pause's goal_updated clears that flag before this runs.
-		await this.#removeGoalToolPreservingRoster();
-		const currentState = this.session.getGoalModeState();
-		if (options?.reason === "completed") {
-			this.session.setGoalModeState(undefined);
-			this.sessionManager.appendModeChange("none");
-			this.sessionManager.appendCustomEntry("goal-completed", {
-				objective: currentState?.goal?.objective,
-				tokensUsed: currentState?.goal?.tokensUsed,
-				tokenBudget: currentState?.goal?.tokenBudget,
-				timeUsedSeconds: currentState?.goal?.timeUsedSeconds,
-			});
+		const teardown = this.#removeGoalToolPreservingRoster();
+		if (completing) {
+			this.#resetGoalMode(false);
+			await teardown;
+		} else {
+			await teardown;
+			this.#resetGoalMode(options?.paused ?? false);
 		}
-		this.#resetGoalMode(options?.paused ?? false);
 		if (options?.silent) return;
 		if (options?.reason === "completed") this.showStatus("Goal mode completed.", feedback.receipt);
 		else if (options?.reason === "dropped") this.showStatus("Goal dropped.", feedback.state);
@@ -6004,7 +6072,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showStatus("Precise mode disabled.", feedback.state);
 	}
 
-	async #handleGoalBudgetCommand(rawBudget: string): Promise<void> {
+	async #handleGoalBudgetCommand(rawBudget: string, admission?: GoalControlAdmission): Promise<void> {
+		admission?.verify();
 		const state = this.session.getGoalModeState();
 		if (!this.goalModeEnabled || !state?.enabled) {
 			this.showWarning("No active goal.");
@@ -6019,15 +6088,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (trimmed !== "off") {
 			const parsed = Number.parseInt(trimmed, 10);
 			if (!Number.isInteger(parsed) || parsed <= 0) {
-				this.showError("Goal budget must be a positive integer or `off`.");
+				const message = "Goal budget must be a positive integer or `off`.";
+				if (admission) throw new Error(message);
+				this.showError(message);
 				return;
 			}
 			nextBudget = parsed;
 		}
-		await this.session.goalRuntime.onBudgetMutated(nextBudget);
+		await this.session.goalRuntime.onBudgetMutated(nextBudget, admission);
 		this.#resetGoalContinuationSuppression();
 		this.#scheduleGoalContinuation();
-		this.showStatus(nextBudget === undefined ? "Goal budget cleared." : `Goal budget set to ${nextBudget}.`);
+		if (!admission) {
+			this.showStatus(nextBudget === undefined ? "Goal budget cleared." : `Goal budget set to ${nextBudget}.`);
+		}
 	}
 
 	/** Plan, vibe, or precise mode, or the setting, refuses `/goal` commands (warned). */
@@ -6067,7 +6140,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		let draft = input;
 		if (!objective) {
 			const goal = this.session.getGoalModeState()?.goal;
-			const answer = await this.showHookEditor("Goal objective", undefined, undefined, { promptStyle: true, kind });
+			const answer = await this.#promptGoalObjective(kind);
 			if (!answer?.trim()) return remote;
 			if (!this.#sameGoal(goal?.id)) return false;
 			objective = answer.trim();
@@ -6077,6 +6150,62 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft);
 		return await this.#startGoalFromObjective(objective, draft);
+	}
+
+	#promptGoalObjective(kind: DialogKind, prefill?: string, signal?: AbortSignal): Promise<string | undefined> {
+		return this.showHookEditor("Goal objective", prefill, signal && { signal }, { promptStyle: true, kind });
+	}
+
+	#companionGoal(): Goal | null | undefined {
+		if (
+			!this.#modesRestored ||
+			this.planModeEnabled ||
+			this.vibeModeEnabled ||
+			this.preciseModeEnabled ||
+			this.session.restrictToolNames ||
+			!cfgGoalEnabled.get(this.session.settings)
+		) {
+			return undefined;
+		}
+		const current = this.session.getGoalModeState()?.goal;
+		if (current) return current.status === "dropped" ? null : current;
+		const completed = this.#completedGoal;
+		return completed &&
+			completed.sessionId === this.sessionManager.getSessionId() &&
+			completed.navigation === this.sessionManager.branchNavigationRevision &&
+			completed.epoch === this.session.transcriptEpoch
+			? completed.goal
+			: null;
+	}
+
+	async #handleCompanionGoalAction(verb: GoalControlAction["verb"], admission: GoalControlAdmission): Promise<void> {
+		if (this.#modeChangeHolds > 0 && !this.#goalCompletionExit) {
+			throw new Error("Another mode change is pending.");
+		}
+		switch (verb) {
+			case "set": {
+				const objective = (
+					await this.#promptGoalObjective("companion", admission.prefill, admission.signal)
+				)?.trim();
+				if (!objective) return;
+				admission.verify();
+				if (this.#goalCompletionExit || this.session.getGoalModeState()?.mode === "exiting") {
+					await this.#finishCompletedGoal();
+					admission.verify();
+				}
+				if (this.goalModeEnabled) await this.#replaceGoalFromObjective(objective, undefined, admission);
+				else await this.#startGoalFromObjective(objective, undefined, admission);
+				return;
+			}
+			case "budget":
+				return this.#promptGoalBudgetEdit("companion", admission);
+			case "pause":
+				return this.#pauseGoalAction(admission);
+			case "resume":
+				return this.#resumeGoalAction(admission);
+			case "drop":
+				return this.#confirmAndDropGoal("companion", admission);
+		}
 	}
 
 	async handleGuidedGoalCommand(rest?: string, input?: ModePromptInput): Promise<boolean> {
@@ -6186,7 +6315,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showStatus(lines.join("\n"));
 	}
 
-	async #promptGoalBudgetEdit(kind: DialogKind): Promise<void> {
+	async #promptGoalBudgetEdit(kind: DialogKind, admission?: GoalControlAdmission): Promise<void> {
 		if (!this.goalModeEnabled) {
 			this.showWarning(
 				this.#getPausedGoalState() ? "Resume the goal before adjusting the budget." : "No active goal.",
@@ -6196,35 +6325,39 @@ export class InteractiveMode implements InteractiveModeContext {
 		const goal = this.session.getGoalModeState()?.goal;
 		const prefill = goal?.tokenBudget !== undefined ? String(goal.tokenBudget) : "";
 		const input = (
-			await this.showHookEditor("Goal budget (number, `off`, or empty to cancel)", prefill, undefined, {
-				promptStyle: true,
-				kind,
-			})
+			await this.showHookEditor(
+				"Goal budget (number, `off`, or empty to cancel)",
+				prefill,
+				admission?.signal && { signal: admission.signal },
+				{ promptStyle: true, kind },
+			)
 		)?.trim();
-		if (input && this.#sameGoal(goal?.id)) await this.#handleGoalBudgetCommand(input);
+		if (input && (admission || this.#sameGoal(goal?.id))) await this.#handleGoalBudgetCommand(input, admission);
 	}
 
-	async #pauseGoalAction(): Promise<void> {
+	async #pauseGoalAction(admission?: GoalControlAdmission): Promise<void> {
 		using _hold = this.#holdModeChanges();
 		if (!this.goalModeEnabled) {
 			this.showWarning("No active goal to pause.");
 			return;
 		}
-		await this.session.goalRuntime.pauseGoal();
-		await this.#exitGoalMode({ paused: true, reason: "paused" });
+		const state = await this.session.goalRuntime.pauseGoal(admission);
+		if (state && this.#getPausedGoalState()?.goal.id === state.goal.id) {
+			await this.#exitGoalMode({ paused: true, reason: "paused", silent: !!admission });
+		}
 	}
 
-	async #resumeGoalAction(): Promise<void> {
+	async #resumeGoalAction(admission?: GoalControlAdmission): Promise<void> {
 		if (!this.#getPausedGoalState()) {
 			this.showWarning("No paused goal to resume.");
 			return;
 		}
-		await this.#enterGoalMode({ resume: true, silent: true });
-		this.showStatus("Goal mode resumed.", feedback.state);
+		await this.#enterGoalMode({ resume: true, silent: true, admission });
+		if (!admission) this.showStatus("Goal mode resumed.", feedback.state);
 		this.#scheduleGoalContinuation();
 	}
 
-	async #confirmAndDropGoal(kind: DialogKind): Promise<void> {
+	async #confirmAndDropGoal(kind: DialogKind, admission?: GoalControlAdmission): Promise<void> {
 		if (!this.goalModeEnabled && !this.#getPausedGoalState()) {
 			this.showWarning("No goal to drop.");
 			return;
@@ -6233,12 +6366,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		const confirmed = await this.showHookConfirm(
 			"Drop goal?",
 			"This removes the goal record. Accumulated usage stays in the session log.",
-			undefined,
+			admission?.signal && { signal: admission.signal },
 			{ kind },
 		);
-		if (!confirmed || !this.#sameGoal(goal?.id)) return;
-		await this.session.goalRuntime.dropGoal();
-		await this.#exitGoalMode({ reason: "dropped" });
+		if (!confirmed || (!admission && !this.#sameGoal(goal?.id))) return;
+		const dropped = await this.session.goalRuntime.dropGoal(admission);
+		if (dropped && !this.session.getGoalModeState()) {
+			await this.#exitGoalMode({ reason: "dropped", silent: !!admission });
+		}
 	}
 
 	/** Enter through the same goal activation path as `/goal set`, then start its first turn. */
@@ -6262,6 +6397,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			const options = companionOptions(token, port);
 			if (!options) return;
 			this.#companion = new CompanionBridge(options, {
+				activity: () => {
+					if (this.session.isAborting) return "Stopping";
+					if (this.session.isCompacting) return "Compacting context";
+					if (this.#working.kind === "retry") return "Retrying";
+					if (this.session.isBashRunning) return "Running command";
+					if (this.session.isEvalRunning) return "Evaluating";
+					if (this.session.agent.state.pendingToolCalls.size) return "Executing tool";
+					return this.#working.phase;
+				},
 				view: () => {
 					const { session, sessionManager } = this;
 					return {
@@ -6362,6 +6506,10 @@ export class InteractiveMode implements InteractiveModeContext {
 					bridgeToken: token,
 					imageInput: true,
 					fileInput: true,
+					goal: {
+						current: () => this.#companionGoal(),
+						execute: (verb, admission) => this.#handleCompanionGoalAction(verb, admission),
+					},
 					submitRunning: (text, id, run) => submit(text, id, undefined, undefined, run),
 					isCompactionDispatching: item => this.#uiHelpers.isCompactionDispatching(item),
 					terminalOnly: () =>
@@ -6384,6 +6532,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					return suggestions;
 				},
 				mask: text => this.session.obfuscator?.obfuscate(text) ?? text,
+				maskGoalInput: text => outputMask(this.session.obfuscator, text),
 				submit,
 				shutdown:
 					managed &&
@@ -6415,24 +6564,58 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const template of promptTemplates) yield template.name;
 	}
 
-	async #startGoalFromObjective(objective: string, input?: ModePromptInput): Promise<boolean> {
-		await this.#enterGoalMode({ objective, silent: true });
+	async #startGoalFromObjective(
+		objective: string,
+		input?: ModePromptInput,
+		admission?: GoalControlAdmission,
+	): Promise<boolean> {
+		await this.#enterGoalMode({ objective, silent: true, admission });
 		if (!this.goalModeEnabled) return false;
 		this.#resetGoalContinuationSuppression();
-		return this.#dispatchModePrompt(objective, input);
+		return admission
+			? this.#dispatchCompanionGoalPrompt(objective, admission)
+			: this.#dispatchModePrompt(objective, input);
 	}
 
-	async #replaceGoalFromObjective(objective: string, input?: ModePromptInput): Promise<boolean> {
-		const state = await this.session.goalRuntime.replaceGoal({ objective });
-		this.session.setGoalModeState(state);
+	async #replaceGoalFromObjective(
+		objective: string,
+		input?: ModePromptInput,
+		admission?: GoalControlAdmission,
+	): Promise<boolean> {
+		const replacement = await this.session.goalRuntime.replaceGoal({ objective }, admission);
+		admission?.verifyScope();
+		const current = this.session.getGoalModeState();
+		if (!current?.enabled || current.goal.id !== replacement.goal.id) return false;
 		this.goalModeEnabled = true;
 		this.goalModePaused = false;
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
-		if (!this.session.isStreaming) return this.#submitViaWaiter(objective, input);
+		if (!this.session.isStreaming) {
+			return admission
+				? this.#dispatchCompanionGoalPrompt(objective, admission)
+				: this.#submitViaWaiter(objective, input);
+		}
 		await this.session.sendGoalModeContext({ deliverAs: "steer" });
+		if (admission) return this.#dispatchCompanionGoalPrompt(objective, admission);
 		await this.#steerPrompt(objective, input);
 		return true;
+	}
+
+	async #dispatchCompanionGoalPrompt(objective: string, admission: GoalControlAdmission): Promise<boolean> {
+		const accepted = Promise.withResolvers<boolean>();
+		// Send only the objective. Do not use the command parser, terminal draft, or attachment list.
+		void this.withLocalSubmission(objective, () =>
+			this.session.prompt(objective, {
+				streamingBehavior: "steer",
+				expandPromptTemplates: false,
+				parseUserShortcuts: false,
+				notifyOnDrop: false,
+				throwOnDrop: true,
+				onPromptAdmitted: () => accepted.resolve(true),
+				verifyPromptAdmission: admission.verifyScope,
+			}),
+		).then(accepted.resolve, accepted.reject);
+		return accepted.promise;
 	}
 
 	/**
@@ -7728,6 +7911,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Set the working row's label (a function is re-read every frame); no argument restores the default. */
 	setWorkingMessage(message?: string | (() => string)): void {
 		this.#working.setMessage(message);
+		this.#companion?.changed();
 	}
 
 	applyPendingWorkingMessage(): void {

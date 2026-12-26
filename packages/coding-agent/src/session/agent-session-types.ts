@@ -518,6 +518,8 @@ export interface AgentSessionConfig {
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
+	/** Recheck a submission's owner or branch after preparation, whether idle or streaming. */
+	verifyPromptAdmission?: () => void;
 	/** Reject a running-session command whose original turn ended during expansion or preparation. */
 	verifyQueueAdmission?: () => void;
 	/** The submitted document. The string input is only its routing projection. */
@@ -526,6 +528,8 @@ export interface PromptOptions {
 	submittedAt?: number;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
+	/** Do not interpret plain text as mentions, attachment references, or magic keywords. */
+	parseUserShortcuts?: false;
 	/**
 	 * Whether a leading `/` may run an extension or custom TypeScript command
 	 * locally instead of prompting the agent (default: true). Headless task

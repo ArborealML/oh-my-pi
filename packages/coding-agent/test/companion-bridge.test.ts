@@ -73,7 +73,7 @@ type Frame =
 	| { type: "forked"; id: string; request: string; session: string }
 	| { type: "result"; id: string; request: string; error?: string }
 	| { type: "completions"; id: string; request: string; items: string[]; windows?: number[] }
-	| { type: "stream"; id: string; stream: string };
+	| { type: "stream"; id: string; stream: string; activity?: string };
 
 const pixel: ImageContent = {
 	type: "image",
@@ -85,6 +85,7 @@ function link(
 	submit: (text: string, id: string, images?: ImageContent[], files?: readonly CompanionFile[]) => Promise<void>,
 	options: {
 		todos?: () => TodoPhase[];
+		activity?: () => string | undefined;
 		controls?: CompanionControls;
 		mask?: (text: string) => string;
 		context?: () => StateFrame["state"]["context"];
@@ -1784,6 +1785,45 @@ it("marks a transcript truncated even when only part of the oldest message fits"
 		connection.session.navigation++;
 		connection.send({ ...page, request: "stale" });
 		expect((await connection.next("result", frame => frame.request === "stale")).error).toContain("history changed");
+	} finally {
+		connection.close();
+	}
+});
+
+it("updates phase without streaming private reasoning or changing the command revision", async () => {
+	let running = true;
+	let phase: string | undefined = "Reading Context (35.5%)";
+	const connection = link(async () => {}, {
+		activity: () => phase,
+		mask: text => text.replaceAll("private-word", "[masked]"),
+		controls: {
+			snapshot: () => ({ running, queue: [], agents: [] }),
+			async execute() {},
+			dispose() {},
+		},
+	});
+	try {
+		const { state } = await connection.next("state");
+		expect(state.controls?.activity).toBe(phase);
+		connection.session.partial = assistantMessage([{ type: "thinking", thinking: "private-word" }]);
+		for (const [label, expected] of [
+			["Reading Context (92.0%)", "Reading Context (92.0%)"],
+			["private-word", "Reasoning"],
+			[undefined, "Reasoning"],
+			["Preparing Tool", "Preparing Tool"],
+			["Executing Tool", "Executing Tool"],
+		] as const) {
+			phase = label;
+			connection.bridge.changed();
+			if (label !== undefined) expect((await connection.next("stream")).activity).toBe(expected);
+		}
+		connection.bridge.notice("Check");
+		expect((await connection.next("state")).state.revision).toBe(state.revision);
+		running = false;
+		connection.session.partial = null;
+		connection.bridge.changed();
+		expect((await connection.next("state")).state.controls?.activity).toBeUndefined();
+		expect(JSON.stringify(connection.received)).not.toContain("private-word");
 	} finally {
 		connection.close();
 	}

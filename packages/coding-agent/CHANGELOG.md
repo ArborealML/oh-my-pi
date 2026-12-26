@@ -21,6 +21,8 @@
 - Start and close idle managed sessions from OMP Companion without tmux. Managed sessions can use your usual OMP extensions and settings with a separate session store.
 - Open a separate chat for each subagent in OMP Companion. Read live replies and tool results, send messages, and stop or revive the subagent.
 - Use the live dialog view in Companion for managed sessions. Cancel a dialog or restart the session from saved history if it stops responding.
+- View goal progress in OMP Companion. Set a goal, change its budget, pause or resume it, or drop it from the session.
+- Follow live activity in OMP Companion, including context loading progress and tool execution when the provider reports them.
 
 ### Fixed
 

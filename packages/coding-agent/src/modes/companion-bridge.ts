@@ -98,6 +98,7 @@ interface SessionView {
 }
 
 interface CompanionHost {
+	activity?(): string | undefined;
 	history?(): readonly AgentMessage[];
 	context?(): Context | undefined;
 	compactedAt?(): number | undefined;
@@ -116,6 +117,7 @@ interface CompanionHost {
 	submit(text: string, sessionId: string, images?: ImageContent[], files?: readonly CompanionFile[]): Promise<void>;
 	shutdown?(receipt: () => boolean): void;
 	mask(text: string): string;
+	maskGoalInput?(text: string): string;
 }
 
 type Action = { id: string; request: string } & (
@@ -205,6 +207,7 @@ interface ActiveOverlay {
 }
 
 interface SentView {
+	activity?: string;
 	branch: string;
 	history: History;
 	controls?: ControlState;
@@ -257,6 +260,7 @@ export class CompanionBridge {
 	#closed = false;
 	#submitting = false;
 	#controlling = false;
+	#goalRequest?: { controller: AbortController; sessionId: string; branch: string };
 	#turnLeaf: string | null | undefined;
 	#controls?: ControlState;
 	#output?: {
@@ -314,6 +318,7 @@ export class CompanionBridge {
 
 	close(): void {
 		this.#closed = true;
+		this.#goalRequest?.controller.abort();
 		this.host.controls?.dispose();
 		this.#agentChats.clear();
 		clearTimeout(this.#retryTimer);
@@ -337,8 +342,11 @@ export class CompanionBridge {
 		}
 		switch (event.type) {
 			case "message_update":
-				if (event.assistantMessageEvent.type !== "text_delta") return;
-				this.#streamDirty = true;
+				if (event.assistantMessageEvent.type === "text_delta") this.#streamDirty = true;
+				else if (!event.assistantMessageEvent.type.endsWith("_start")) return;
+				break;
+			case "tool_execution_start":
+			case "tool_execution_end":
 				break;
 			case "message_start":
 				this.#streamDirty = true;
@@ -429,8 +437,13 @@ export class CompanionBridge {
 				const options = presentation.options.map(option => this.#decisionText(option, 2048));
 				const input = presentation.input;
 				const safe =
-					!input || (Buffer.byteLength(input.value) <= 65536 && this.#masked(input.value) === input.value);
-				if (title && safe && options.every(option => option !== undefined)) {
+					!input ||
+					(Buffer.byteLength(input.value) <= 65536 &&
+						this.#masked(input.value) === input.value &&
+						(!this.#goalRequest || (this.host.maskGoalInput?.(input.value) ?? input.value) === input.value));
+				// Keep a goal editor answerable if a terminal edit added content we cannot share.
+				const remoteInput = input && !safe && this.#goalRequest ? { ...input, value: "" } : input;
+				if (title && (safe || !!this.#goalRequest) && options.every(option => option !== undefined)) {
 					// Only upgrade a custom view already eligible for Companion's
 					// six-key surface. Explicit human waits stay typed decisions.
 					if (presentation.surface && !human && view.managed && this.host.managedDialog && this.host.restart) {
@@ -444,7 +457,13 @@ export class CompanionBridge {
 						this.#alerts.present(dialog.sessionId, id);
 					}
 					dialog.remote = {
-						decision: { id, title, options, input, wait: human && dialog.wait !== id ? dialog.wait : undefined },
+						decision: {
+							id,
+							title,
+							options,
+							input: remoteInput,
+							wait: human && dialog.wait !== id ? dialog.wait : undefined,
+						},
 						answer: presentation.answer,
 						claimed: false,
 					};
@@ -494,6 +513,7 @@ export class CompanionBridge {
 			clearInterval(this.#pollTimer);
 			this.#flushTimer = undefined;
 			this.#socket = undefined;
+			this.#goalRequest?.controller.abort();
 			this.#scheduleReconnect();
 		};
 	}
@@ -676,6 +696,7 @@ export class CompanionBridge {
 	#hasPendingManagedWork(controls: ControlState | undefined): boolean {
 		return (
 			this.#controlling ||
+			!!this.#goalRequest ||
 			!!controls?.running ||
 			!!controls?.queue.length ||
 			!!controls?.agents.some(agent => agent.status === "running")
@@ -774,6 +795,28 @@ export class CompanionBridge {
 			return false;
 		}
 		const action = command.action;
+		if (action.op === "goal") {
+			if (this.#dialogs.size || view.terminalOnly) throw new Error(TERMINAL_DIALOG_NOTICE);
+			if (this.#controlling || this.#submitting || this.#goalRequest)
+				throw new Error("Another control action is pending.");
+			if (
+				this.#last?.id !== view.id ||
+				this.#last.branch !== this.#branch(view) ||
+				this.#last.controls?.goal?.target !== action.target
+			) {
+				throw new Error("The goal changed. Review it before trying again.");
+			}
+			const controller = new AbortController();
+			// An editor or confirmation can outlive a turn. Do not hold the shared control lock.
+			this.#goalRequest = { controller, sessionId: view.id, branch: this.#branch(view) };
+			this.changed();
+			try {
+				await controls.execute(action, verify, controller.signal);
+			} finally {
+				this.#goalRequest = undefined;
+			}
+			return false;
+		}
 		if (action.op === "shutdown") {
 			const current = verify();
 			if (!current.managed || !this.#last?.managed || !this.host.shutdown)
@@ -793,6 +836,8 @@ export class CompanionBridge {
 		if ((input || queueAction || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
 			throw new Error(TERMINAL_DIALOG_NOTICE);
 		if (this.#controlling || (queueAction && this.#submitting)) throw new Error("Another control action is pending.");
+		// Stop is not an answer to the goal dialog. Cancel it without taking a choice, then stop the run.
+		if (action.op === "interrupt" && this.#controls?.running) this.#goalRequest?.controller.abort();
 		if (queueAction) {
 			const target = this.#last?.controls?.queueTargets?.find(item => item?.id === action.target);
 			if (!target || (action.op === "editQueued" && target.text === undefined))
@@ -1081,6 +1126,10 @@ export class CompanionBridge {
 		const socket = this.#socket;
 		if (socket?.readyState !== WebSocket.OPEN) return;
 		const view = this.host.view();
+		const goal = this.#goalRequest;
+		if (goal && (view.transitioning || view.id !== goal.sessionId || this.#branch(view) !== goal.branch)) {
+			goal.controller.abort();
+		}
 		// Transcript and ID may change in either order during a transition.
 		if (view.transitioning) {
 			this.#overlay = undefined;
@@ -1158,7 +1207,10 @@ export class CompanionBridge {
 		const turns = this.#observeTurns(view) || undefined;
 		const notice = terminalOnly ? TERMINAL_DIALOG_NOTICE : this.#notice?.text;
 		const compactionNotice = terminalOnly ? undefined : this.#notice?.compactionNotice;
+		// Display-only progress must not invalidate controls or resend the transcript.
+		const activity = controls && (controls.running || view.busy) ? this.#activity(view, controls.running) : undefined;
 		const next: SentView = {
+			activity,
 			revision: this.#revision(view),
 			branch,
 			controls: this.#controls,
@@ -1194,6 +1246,7 @@ export class CompanionBridge {
 			previous?.id !== next.id ||
 			previous.revision !== next.revision ||
 			previous.controls !== next.controls ||
+			(previous.activity !== undefined && activity === undefined) ||
 			previous.policy !== next.policy ||
 			previous.title !== next.title ||
 			previous.project !== next.project ||
@@ -1217,7 +1270,7 @@ export class CompanionBridge {
 				state: {
 					revision: next.revision,
 					branch: next.branch,
-					controls,
+					controls: activity ? { ...controls, activity } : controls,
 					policy: next.policy,
 					session: { id, title, project, busy, managed, live: true },
 					messages,
@@ -1235,8 +1288,29 @@ export class CompanionBridge {
 					stream,
 				},
 			});
-		} else if (previous.stream !== stream) {
-			this.#send(socket, { type: "stream", id: view.id, stream });
+		} else if (previous.stream !== stream || previous.activity !== activity) {
+			this.#send(socket, { type: "stream", id: view.id, stream, activity });
+		}
+	}
+
+	#activity(view: SessionView, running: boolean): string | undefined {
+		const label = this.host.activity?.()?.trim();
+		if (label) {
+			const safe = this.#decisionText(label, 160);
+			if (safe) return safe;
+		}
+		if (!running) return undefined;
+		const message = view.partial;
+		const block = message?.role === "assistant" ? message.content.at(-1) : undefined;
+		switch (block?.type) {
+			case "thinking":
+				return "Reasoning";
+			case "toolCall":
+				return "Preparing tool call";
+			case "text":
+				return "Responding";
+			default:
+				return "Working";
 		}
 	}
 
@@ -1788,6 +1862,19 @@ function parseAction(data: unknown): Action | undefined {
 			case "model":
 				if (typeof target === "string") return { type, id, request, revision, action: { op, target } };
 				break;
+			case "goal": {
+				const { verb } = value.action;
+				if (
+					typeof target === "string" &&
+					target.length > 0 &&
+					Buffer.byteLength(target) <= 128 &&
+					Object.keys(value.action).length === 3 &&
+					(verb === "set" || verb === "budget" || verb === "pause" || verb === "resume" || verb === "drop")
+				) {
+					return { type, id, request, revision, action: { op, target, verb } };
+				}
+				break;
+			}
 			case "reply":
 				if (typeof target === "string" && target.length > 0 && target.length <= 128 && typeof body === "string")
 					return { type, id, request, revision, action: { op, target, text: body } };

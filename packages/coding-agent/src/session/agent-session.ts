@@ -3612,7 +3612,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			persist: (mode, state) => {
 				if (mode === "none") {
-					this.sessionManager.appendModeChange("none");
+					this.sessionManager.appendModeChange("none", { goalDropped: true });
 				} else if (state) {
 					this.sessionManager.appendModeChange(mode, { goal: state.goal });
 				}
@@ -11301,7 +11301,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
-		options?.verifyQueueAdmission?.();
+		const verifyAdmission = options?.verifyQueueAdmission ?? options?.verifyPromptAdmission;
+		verifyAdmission?.();
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
@@ -11367,10 +11368,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		);
 		const preflightGeneration = this.#promptGeneration;
+		const parseUserShortcuts = options?.parseUserShortcuts !== false;
 		const input = await this.#prepareUserInput(
 			expanded.text,
 			expanded.richText,
-			!options?.synthetic && options?.attribution !== "agent",
+			parseUserShortcuts && !options?.synthetic && options?.attribution !== "agent",
 			{ images: options?.images, audios: options?.audios },
 		);
 		if (this.#promptGeneration !== preflightGeneration) {
@@ -11380,11 +11382,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const expandedText = input.model;
 
-		options?.verifyQueueAdmission?.();
+		verifyAdmission?.();
 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
 		// agent-initiated turns never trigger them.
-		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
+		const keywordNotices =
+			options?.synthetic || !parseUserShortcuts ? [] : this.#createMagicKeywordNotices(expandedText);
 
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
 		// does not make a prompt that asked for a turn of its own busy: it takes the next turn.
@@ -11398,7 +11401,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionAgentNotice = options?.synthetic
 			? undefined
 			: this.isStreaming
-				? this.#takeQueuedSessionAgentNotice(expandedText, options?.streamingBehavior)
+				? parseUserShortcuts
+					? this.#takeQueuedSessionAgentNotice(expandedText, options?.streamingBehavior)
+					: undefined
 				: this.#tools.takeSessionAgentNotice();
 		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 
@@ -11428,7 +11433,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				audios: options?.audios,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
-				verifyQueueAdmission: options?.verifyQueueAdmission,
+				verifyQueueAdmission: verifyAdmission,
 				preparedInput: input,
 				promptGeneration: queueGeneration,
 			});
@@ -11512,6 +11517,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				verifyQueueAdmission: verifyAdmission,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -11519,6 +11525,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 
+		options?.verifyPromptAdmission?.();
 		if (externalThinkingToolChoice) {
 			this.#toolChoiceQueue.pushOnce(externalThinkingToolChoice, {
 				label: "external-thinking",
