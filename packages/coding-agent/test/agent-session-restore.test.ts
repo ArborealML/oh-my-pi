@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -6,6 +7,8 @@ import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
+import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import * as sessionProcesses from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { ProcProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/proc-protocol";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -18,8 +21,11 @@ import {
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import * as natives from "@oh-my-pi/pi-natives";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 
@@ -45,6 +51,12 @@ const backgrounded = (toolCallId: string, jobId: string) =>
 		details: { async: { state: "running", jobId, type: "bash" } },
 	});
 const reply = (text: string): MockResponse => ({ content: [text], stopReason: "stop" });
+const probeBatch: MockResponse = {
+	content: [
+		{ type: "toolCall", id: "call_first", name: "probe", arguments: { value: "first" } },
+		{ type: "toolCall", id: "call_second", name: "probe", arguments: { value: "second" } },
+	],
+};
 
 /** A transcript step: a message to append, or a direct write to the manager. */
 type Step = Message | ((manager: SessionManager) => void);
@@ -424,6 +436,194 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(runs).toBe(1);
 		expect(executed).toEqual([]);
 		expect(mock.calls.length).toBe(1);
+	});
+
+	it("upgrades after the whole tool batch reaches disk and restores without rerunning either tool", async () => {
+		const manager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const executed: string[] = [];
+		const probe = probeTool(value => executed.push(value));
+		const { session, mock } = open(manager, [probe], [probeBatch, reply("should answer only after relaunch")]);
+		const file = manager.getSessionFile()!;
+		const originalId = manager.getSessionId();
+		let journalAtUpgrade: string | undefined;
+		session.setCooperativeRestartBoundary(() => () => {
+			journalAtUpgrade = fs.readFileSync(file, "utf8");
+			return true;
+		});
+
+		await session.prompt("run both probes");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(journalAtUpgrade).toContain("ok:first");
+		expect(journalAtUpgrade).toContain("ok:second");
+		await session.dispose({ reason: postmortem.Reason.EXIT });
+
+		const restored = await reopen(file, [probe], [reply("answered both results")]);
+		await restoreAndSettle(restored.session);
+		expect(restored.session.sessionManager.getSessionId()).toBe(originalId);
+		expect(restored.mock.calls).toHaveLength(1);
+		expect(executed.sort()).toEqual(["first", "second"]);
+	});
+
+	it("leaves an unmanaged background process alone at an active tool boundary", async () => {
+		const manager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const { session, mock } = open(manager, [probeTool(() => {})], [probeBatch, reply("answered in this process")]);
+		const sessionId = session.sessionId;
+		const scan = spyOn(sessionProcesses, "listLeftoverProcesses").mockImplementation(id =>
+			id === sessionId
+				? [{ pid: 2_147_483_647, command: "unregistered background task", startedAt: 1, kind: "nohup" }]
+				: [],
+		);
+		let armed = false;
+		session.setCooperativeRestartBoundary(() => () => {
+			armed = true;
+			return true;
+		});
+		try {
+			await session.prompt("run both probes");
+			await session.waitForIdle();
+			expect(armed).toBe(false);
+			expect(mock.calls).toHaveLength(2);
+		} finally {
+			scan.mockRestore();
+		}
+	});
+
+	it("does not restart while the shell holds a live child that native process scans cannot see", async () => {
+		const manager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const { session, mock } = open(manager, [probeTool(() => {})], [probeBatch, reply("answered in this process")]);
+		const mocks = [
+			spyOn(bashExecutor, "heldShellProcesses").mockImplementation(id =>
+				id === session.sessionId ? [{ pid: 2_147_483_647, detached: false }] : [],
+			),
+			spyOn(natives, "listProcessesWithEnvPrefix").mockReturnValue([]),
+			spyOn(natives, "processInfo").mockReturnValue([]),
+		];
+		let armed = false;
+		session.setCooperativeRestartBoundary(() => () => {
+			armed = true;
+			return true;
+		});
+		try {
+			await session.prompt("run both probes");
+			await session.waitForIdle();
+			expect(armed).toBe(false);
+			expect(mock.calls).toHaveLength(2);
+		} finally {
+			for (const mock of mocks) mock.mockRestore();
+		}
+	});
+
+	it("finishes the running turn when the managed restart cannot be armed", async () => {
+		const manager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const { session, mock } = open(manager, [probeTool(() => {})], [probeBatch, reply("answered in this process")]);
+		let refused = false;
+		session.setCooperativeRestartBoundary(() => () => {
+			refused = true;
+			return false;
+		});
+
+		await session.prompt("run both probes");
+		await session.waitForIdle();
+		expect(refused).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+		expect(hasRestorableTurn(manager.getBranch())).toBe(false);
+	});
+
+	it("does not upgrade while another admitted prompt is still preparing its attachment", async () => {
+		const manager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const toolStarted = Promise.withResolvers<void>();
+		const finishTools = Promise.withResolvers<void>();
+		const imageStarted = Promise.withResolvers<void>();
+		const finishImage = Promise.withResolvers<void>();
+		const continued = Promise.withResolvers<void>();
+		const normalization = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			if (images?.length) {
+				imageStarted.resolve();
+				await finishImage.promise;
+			}
+			return images;
+		});
+		const probe = probeTool(async value => {
+			if (value !== "first") return;
+			toolStarted.resolve();
+			await finishTools.promise;
+		});
+		const { session, mock } = open(
+			manager,
+			[probe],
+			[
+				probeBatch,
+				() => {
+					continued.resolve();
+					return reply("answered the tools");
+				},
+				reply("answered the attachment prompt"),
+			],
+		);
+		let armed = false;
+		session.setCooperativeRestartBoundary(() => () => {
+			armed = true;
+			return true;
+		});
+
+		const first = session.prompt("run both probes");
+		try {
+			await toolStarted.promise;
+			const second = session.prompt("review my attachment", {
+				images: [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+				streamingBehavior: "followUp",
+			});
+			await imageStarted.promise;
+			finishTools.resolve();
+			expect(await Promise.race([continued.promise.then(() => true), first.then(() => false)])).toBe(true);
+			finishImage.resolve();
+			await Promise.all([first, second]);
+			await session.waitForIdle();
+		} finally {
+			finishTools.resolve();
+			finishImage.resolve();
+			normalization.mockRestore();
+		}
+		expect(armed).toBe(false);
+		expect(mock.calls).toHaveLength(3);
+	});
+
+	it("does not arm a restart after the user cancels during the durable batch flush", async () => {
+		const manager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const { session, mock } = open(manager, [probeTool(() => {})], [probeBatch, reply("should not answer")]);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let armed = false;
+		const originalFlush = manager.flush.bind(manager);
+		const flush = spyOn(manager, "flush");
+		session.setCooperativeRestartBoundary(() => {
+			flush.mockImplementationOnce(async () => {
+				entered.resolve();
+				await release.promise;
+				await originalFlush();
+			});
+			return () => {
+				armed = true;
+				return true;
+			};
+		});
+
+		const running = session.prompt("run both probes");
+		try {
+			const atFlush = await Promise.race([entered.promise.then(() => true), running.then(() => false)]);
+			expect(atFlush).toBe(true);
+			const cancelled = session.abort({ reason: USER_INTERRUPT_LABEL });
+			release.resolve();
+			await cancelled;
+			await running;
+		} finally {
+			release.resolve();
+			flush.mockRestore();
+		}
+		expect(armed).toBe(false);
+		expect(mock.calls).toHaveLength(1);
+		expect(hasRestorableTurn(manager.getBranch())).toBe(false);
 	});
 
 	// An idle compaction persisted an eval snapshot after the finished turn, then omp got SIGHUP.

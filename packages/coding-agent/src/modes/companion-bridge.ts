@@ -15,6 +15,7 @@ import type { CompanionChanges } from "./companion-changes";
 import { type CompanionControls, type ControlAction, type ControlState, QUEUE_EDIT_BYTES } from "./companion-controls";
 import { COMPANION_MAX_ATTACHMENTS, type CompanionFile } from "./companion-files";
 import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
+import { bindProposals } from "./companion-proposals";
 import type { Admission, CompanionReceipts } from "./companion-receipts";
 import {
 	CompanionTodoHistory,
@@ -104,6 +105,7 @@ interface Todo {
 }
 
 interface Decision {
+	launch?: boolean;
 	id: string;
 	wait?: string;
 	input?: { value: string; multiline: boolean };
@@ -154,6 +156,7 @@ interface SessionView {
 }
 
 interface CompanionHost {
+	installation?(executable: string): void;
 	receipts?: CompanionReceipts;
 	journalRevision?(): Promise<string | undefined>;
 	activity?(): string | undefined;
@@ -194,6 +197,9 @@ type Action = { id: string; request: string; command?: string } & (
 	| { type: "turnControl"; revision: string; action?: CompanionTurnAction }
 	| { type: "submit"; text: string; revision: string; images?: unknown; files?: unknown }
 	| { type: "answer"; decision: string; choice: number | null; text?: string }
+	| { type: "launch"; decision: string; choice: number; text: string }
+	| { type: "installation"; executable: string; launch: boolean }
+	| { type: "launched"; session?: string; error?: string }
 	| {
 			type: "control";
 			revision: string;
@@ -210,6 +216,8 @@ type Action = { id: string; request: string; command?: string } & (
 );
 
 export interface CompanionDialog {
+	launch?: boolean;
+	onLaunch?(session?: string, error?: string): void;
 	title: string;
 	context?: string;
 	options: readonly string[];
@@ -228,7 +236,12 @@ interface Dialog {
 	navigation: number;
 	cancel?: () => void;
 	interactiveSurface?: boolean;
-	remote?: { decision: Decision; answer: CompanionDialog["answer"]; claimed: boolean };
+	remote?: {
+		decision: Decision;
+		answer: CompanionDialog["answer"];
+		claimed: boolean;
+		onLaunch?: CompanionDialog["onLaunch"];
+	};
 	wait?: string;
 }
 
@@ -399,6 +412,9 @@ export class CompanionBridge {
 	#todoHistory?: CompanionTodoHistory;
 	#todoJournalTail?: SessionEntry;
 	#readingChanges = false;
+	#proposals?: { id: string; project: string; release(): void };
+	#launch?: { request: string; id: string; finish: NonNullable<CompanionDialog["onLaunch"]> };
+	#launchAvailable = false;
 	#agentChats = new Map<string, CompanionAgentChat>();
 
 	constructor(
@@ -425,8 +441,32 @@ export class CompanionBridge {
 		return `${this.#incarnation}:${view.navigation}:${view.transcriptEpoch}`;
 	}
 
+	canUpgrade(): boolean {
+		// A running submit awaits the whole turn, including the safe tool boundary.
+		return (
+			!this.#closed &&
+			!this.#starting &&
+			!this.#dialogs.size &&
+			!this.#launch &&
+			!this.#controlling &&
+			!this.#goalRequest &&
+			!this.#readingChanges &&
+			(!this.#submitting || this.host.view().busy)
+		);
+	}
+
+	#lostInstallation(): void {
+		this.#launchAvailable = false;
+		const pending = this.#launch;
+		this.#launch = undefined;
+		pending?.finish();
+	}
+
 	close(): void {
 		this.#closed = true;
+		this.#lostInstallation();
+		this.#proposals?.release();
+		this.#proposals = undefined;
 		this.#goalRequest?.controller.abort();
 		this.host.controls?.dispose();
 		this.host.receipts?.close();
@@ -632,7 +672,11 @@ export class CompanionBridge {
 						(!this.#goalRequest || (this.host.maskGoalInput?.(input.value) ?? input.value) === input.value));
 				// Keep a goal editor answerable if a terminal edit added content we cannot share.
 				const remoteInput = input && !safe && this.#goalRequest ? { ...input, value: "" } : input;
-				if (heading && (safe || !!this.#goalRequest) && options.every(option => option !== undefined)) {
+				if (
+					heading &&
+					(safe || (!!this.#goalRequest && !presentation.launch)) &&
+					options.every(option => option !== undefined)
+				) {
 					// Only upgrade a custom view already eligible for Companion's
 					// six-key surface. Explicit human waits stay typed decisions.
 					if (presentation.surface && !human && view.managed && this.host.managedDialog && this.host.restart) {
@@ -674,9 +718,11 @@ export class CompanionBridge {
 							options,
 							input: remoteInput,
 							media,
+							launch: presentation.launch,
 							wait: human && dialog.wait !== id ? dialog.wait : undefined,
 						},
 						answer: presentation.answer,
+						onLaunch: presentation.onLaunch,
 						claimed: false,
 					};
 				}
@@ -686,6 +732,10 @@ export class CompanionBridge {
 			this.changed();
 		};
 		update(remote);
+		if (remote?.launch && !dialog.remote) {
+			release();
+			throw new Error("Companion cannot display this starting prompt. Remove private or unsupported content.");
+		}
 		return Object.assign(release, { update });
 	}
 
@@ -728,6 +778,7 @@ export class CompanionBridge {
 			this.#flushTimer = undefined;
 			this.#socket = undefined;
 			this.#goalRequest?.controller.abort();
+			this.#lostInstallation();
 			this.#scheduleReconnect();
 		};
 	}
@@ -1238,6 +1289,42 @@ export class CompanionBridge {
 		const view = this.host.view();
 		const { id, request, command } = action;
 		const receipts = this.host.receipts;
+		if (action.type === "installation") {
+			if (id !== view.id || view.transitioning) return;
+			this.#launchAvailable = action.launch;
+			if (!this.#proposals) {
+				this.#proposals = {
+					id,
+					project: view.project,
+					release: bindProposals(id, {
+						available: () => {
+							const current = this.host.view();
+							return (
+								this.#launchAvailable &&
+								!this.#starting &&
+								!this.#dialogs.size &&
+								!this.#launch &&
+								!current.terminalOnly &&
+								!current.transitioning &&
+								current.id === id &&
+								current.project === view.project
+							);
+						},
+						present: dialog => this.presentDialog(dialog),
+					}),
+				};
+			}
+			this.host.installation?.(action.executable);
+			return;
+		}
+		if (action.type === "launched") {
+			const pending = this.#launch;
+			if (pending && pending.id === id && pending.request === request) {
+				this.#launch = undefined;
+				pending.finish(action.session, action.error);
+			}
+			return;
+		}
 		if (action.type === "explorer") {
 			const current = () => {
 				const state = this.host.view();
@@ -1359,14 +1446,26 @@ export class CompanionBridge {
 				error = this.#text(cause instanceof Error ? cause.message : String(cause));
 			}
 			this.#flush();
-		} else if (action.type === "answer") {
+		} else if (action.type === "answer" || action.type === "launch") {
 			const dialog = this.#activeDialog(view.id);
 			const remote = dialog?.remote;
 			if (!dialog || !remote || remote.claimed || remote.decision.id !== action.decision) {
 				error = "This decision is no longer open.";
 			} else {
 				const { input, options } = remote.decision;
-				if (action.choice !== null && (action.choice < 0 || action.choice >= options.length)) {
+				const approval = !!remote.decision.launch && action.choice === options.length - 1;
+				if (
+					approval !== (action.type === "launch") ||
+					(approval &&
+						(!this.#launchAvailable ||
+							this.#launch ||
+							!remote.onLaunch ||
+							!action.text?.trim() ||
+							/^[!?/>]/u.test(action.text.trimStart()) ||
+							this.#masked(action.text) !== action.text))
+				) {
+					error = "Use an updated Companion client and a plain starting prompt without private values.";
+				} else if (action.choice !== null && (action.choice < 0 || action.choice >= options.length)) {
 					error = "This choice is not available.";
 				} else if (
 					(!!input && action.choice === options.length - 1) !== (action.text !== undefined) ||
@@ -1380,6 +1479,7 @@ export class CompanionBridge {
 					let rejected = false;
 					try {
 						remote.answer(action.choice, action.text);
+						if (approval && remote.onLaunch) this.#launch = { id, request, finish: remote.onLaunch };
 					} catch (cause) {
 						rejected = cause instanceof CompanionAnswerRejected;
 						error = this.#text(cause instanceof Error ? cause.message : String(cause));
@@ -1389,7 +1489,9 @@ export class CompanionBridge {
 							if (rejected) remote.claimed = false;
 							else dialog.remote = undefined;
 						}
-						this.changed();
+						// The hub must see the approval retire before it can act on the receipt.
+						if (approval && !error) this.#flush();
+						else this.changed();
 					}
 				}
 			}
@@ -1483,6 +1585,11 @@ export class CompanionBridge {
 			goal.controller.abort();
 		}
 		const previous = this.#last;
+		if (this.#proposals && (this.#proposals.id !== view.id || this.#proposals.project !== view.project)) {
+			this.#proposals.release();
+			this.#proposals = undefined;
+			this.#lostInstallation();
+		}
 		// Transcript and ID may change in either order during a transition.
 		if (view.transitioning) {
 			this.#journal = undefined;
@@ -1682,6 +1789,7 @@ export class CompanionBridge {
 					branch: next.branch,
 					journalRevision,
 					receipts: this.host.receipts?.scope,
+					installation: true,
 					controls: activity ? { ...controls, activity } : controls,
 					policy: next.policy,
 					session: { id, title, project, busy, managed, live: true },
@@ -2534,7 +2642,10 @@ function parseAction(data: unknown): Action | undefined {
 	} catch {
 		return undefined;
 	}
-	if (!isRecord(value) || typeof value.id !== "string" || typeof value.request !== "string") return undefined;
+	if (!isRecord(value) || typeof value.id !== "string") return undefined;
+	if (value.type === "installation" && typeof value.executable === "string" && typeof value.launch === "boolean")
+		return { type: "installation", id: value.id, request: "", executable: value.executable, launch: value.launch };
+	if (typeof value.request !== "string") return undefined;
 	const { id, request, command } = value;
 	if (value.type === "receipt" && typeof command === "string") return { type: "receipt", id, request, command };
 	const action = parseFields(value, id, request);
@@ -2544,6 +2655,22 @@ function parseAction(data: unknown): Action | undefined {
 
 function parseFields(value: Record<string, unknown>, id: string, request: string): Action | undefined {
 	const { type, decision, choice, text, revision } = value;
+	if (type === "launched")
+		return {
+			type,
+			id,
+			request,
+			session: typeof value.session === "string" ? value.session : undefined,
+			error: typeof value.error === "string" ? value.error : undefined,
+		};
+	if (
+		type === "launch" &&
+		typeof decision === "string" &&
+		typeof text === "string" &&
+		typeof choice === "number" &&
+		Number.isSafeInteger(choice)
+	)
+		return { type, id, request, decision, text, choice };
 	if (type === "agentchat") {
 		const { target, version, before } = value;
 		const cursor = transcriptCursor(before);

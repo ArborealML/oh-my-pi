@@ -119,6 +119,7 @@ import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { EditStore, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
 import {
 	$env,
+	errorMessage,
 	escapeXmlText,
 	formatDuration,
 	getAgentDbPath,
@@ -163,6 +164,7 @@ import {
 	type JobResultData,
 } from "./transcript/tool-execution";
 import { formatUsageResetWindow } from "./usage-display";
+import { isCooperativeRestartBoundary } from "./cooperative-restart";
 import { loadAdvisorTranscriptCosts } from "../advisor/transcript-costs";
 import {
 	CLOSED_ASYNC_DELIVERY,
@@ -1799,11 +1801,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#forcedQueuedMessageDeliveryCount = 0;
 	/** In-flight {@link abort} calls (and {@link resume} interrupt handoffs); each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
 	#abortUnwinds = new Set<Promise<void>>();
-	/** Submissions accepted by prompt()/promptCustomMessage()/sendCustomMessage() that have not
-	 *  yet dispatched a turn, queued, or bailed. Preprocessing (manual-compaction wait, slash
-	 *  commands, image normalization) runs before #promptInFlightCount is
-	 *  incremented, so `isStreaming` alone cannot tell a host that a submission is admitted. */
+	/** Calls accepted by prompt()/promptCustomMessage()/sendCustomMessage(), through completion.
+	 * Preprocessing can take place before #promptInFlightCount is incremented, so
+	 * `isStreaming` alone cannot tell a host that a submission is admitted. */
 	#admittedSubmissionCount = 0;
+	/** The core loop owned by one of those calls, if a submission reached dispatch. */
+	#runningAdmittedSubmission: Promise<void> | undefined;
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
@@ -3215,6 +3218,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
+			if (this.#prepareCooperativeRestart && isCooperativeRestartBoundary(context, signal)) {
+				const commit = this.#prepareCooperativeRestart();
+				if (commit) await this.#restartAtTurnBoundary(context, signal, commit);
+			}
 		});
 		this.yieldQueue = new YieldQueue({
 			// A transition swaps the transcript under the agent, and a scheduled
@@ -4747,7 +4754,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#preparingSteers.size > 0 || this.agent.peekSteeringQueue().length > 0;
 	}
 
-	/** True while a submission has been admitted but has not yet started a turn, queued, or bailed. */
+	/** True while an admitted submission is still dispatching or running its turn. */
 	get hasAdmittedSubmission(): boolean {
 		return this.#admittedSubmissionCount > 0;
 	}
@@ -5949,12 +5956,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean> {
+	async #persistTurnMessagesForMidRunCompaction(
+		context: AgentTurnEndContext | undefined,
+		stillCurrent?: () => boolean,
+	): Promise<boolean> {
 		if (!context) return true;
 		const turnMessages = [context.message, ...context.toolResults, ...(context.additionalMessages ?? [])];
 		for (const message of turnMessages) {
 			await this.#waitForSessionMessagePersistence(message);
 		}
+		if (stillCurrent && !stillCurrent()) return false;
 		// One branch snapshot + one persistence-key index drives the entire
 		// planning pass. Pre-#3629 this re-walked the branch and structurally
 		// JSON-compared every entry per turn message, which on long sessions
@@ -6056,8 +6067,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		event: AgentEvent,
 		eventPromptGeneration: number,
 	): CustomMessage<InterruptedThinkingDetails> | undefined {
-		if (event.type === "agent_end" && this.#activeAgentContinue) {
-			this.#activeAgentContinue.turnEnded = true;
+		if (event.type === "agent_end") {
+			this.#runningAdmittedSubmission = undefined;
+			if (this.#activeAgentContinue) this.#activeAgentContinue.turnEnded = true;
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
@@ -10509,6 +10521,114 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The interactive host may prepare a one-shot restart at a complete tool batch.
+	 * Its commit callback must be synchronous: teardown waits for the very loop
+	 * that invokes it, so the host must do that work outside this callback.
+	 */
+	#prepareCooperativeRestart?: () => (() => boolean) | undefined;
+
+	setCooperativeRestartBoundary(prepare?: () => (() => boolean) | undefined): void {
+		this.#prepareCooperativeRestart = prepare;
+	}
+
+	/** Work a restart could discard. At a tool batch, only the current model loop is exempt. */
+	isCooperativeRestartBlocked(atTurnBoundary: boolean, phase: "prepare" | "commit"): boolean {
+		// Ignore only the admission/task that owns this loop. A different submission may
+		// still be preparing input while an autonomous loop reaches its boundary.
+		const runningAdmission =
+			atTurnBoundary &&
+			this.#runningAdmittedSubmission !== undefined &&
+			this.#runningAdmittedSubmission === this.agent.waitForIdle()
+				? 1
+				: 0;
+		const runningContinuation = atTurnBoundary && this.#activeAgentContinue?.turnEnded === false ? 1 : 0;
+		if (
+			this.#isDisposed ||
+			this.#projectMoveInput ||
+			this.isSessionTransitioning ||
+			this.#abortInProgress ||
+			this.isAborting ||
+			this.#admittedSubmissionCount > runningAdmission ||
+			(!atTurnBoundary && (this.isStreaming || this.#runActive || this.#clientPromptInFlightCount > 0)) ||
+			this.isBashRunning ||
+			this.hasPendingBashMessages ||
+			this.isEvalRunning ||
+			this.hasPendingPythonMessages ||
+			this.isCompacting ||
+			this.isBackgroundCompacting ||
+			this.isRetrying ||
+			this.#commandAbortControllers.size ||
+			this.#branchSummaryAbortController ||
+			this.isGeneratingTitle ||
+			this.#autolearnCaptureAbortController ||
+			this.#deferredExtensionLoad ||
+			this.#userWaitCount ||
+			this.#settleCallbackFlushes ||
+			this.#inFlightAgentEndMaintenance.size ||
+			this.#postPromptTasks.size > runningContinuation ||
+			this.#pendingAgentContinueCount ||
+			this.#preparingSteers.size ||
+			this.#queueDrainPauseDepth ||
+			this.#pendingNextTurnMessages.length ||
+			this.agent.hasQueuedMessages() ||
+			this.agent.peekUndeliveredQueuedMessages().length ||
+			this.yieldQueue.has() ||
+			this.#irc.hasPending() ||
+			this.#ircWakesAwaitingCompaction ||
+			this.scheduledPrompts.prompts.length ||
+			(this.#evalToolSession && hasLiveOwnedService(this.#evalToolSession)) ||
+			this.#agentRegistry?.list().some(ref => ref.kind !== "main" && ref.status === "running") ||
+			this.#asyncJobManager?.getRunningJobs().length ||
+			this.#asyncJobManager?.hasPendingDeliveries()
+		) {
+			return true;
+		}
+		return phase === "commit" && this.#hasIndependentSessionWriters();
+	}
+
+	async #restartAtTurnBoundary(
+		context: AgentTurnEndContext,
+		signal: AbortSignal | undefined,
+		commit: () => boolean,
+	): Promise<void> {
+		const prepare = this.#prepareCooperativeRestart;
+		const generation = this.#promptGeneration;
+		const current = () =>
+			!signal?.aborted &&
+			!this.#isDisposed &&
+			!this.isSessionTransitioning &&
+			!this.#projectMoveInput &&
+			generation === this.#promptGeneration &&
+			this.#prepareCooperativeRestart === prepare;
+		// The first tool result often races the automatic session title. Give
+		// that writer a short chance to settle before flushing the batch. A slow
+		// title or any other pending work defers the upgrade to a later boundary.
+		if (this.isGeneratingTitle) {
+			const deadline = performance.now() + 500;
+			while (this.isGeneratingTitle && current() && performance.now() < deadline) await Bun.sleep(20);
+		}
+		if (!current() || this.isCooperativeRestartBlocked(true, "prepare")) return;
+		try {
+			if (!(await this.#persistTurnMessagesForMidRunCompaction(context, current)) || !current()) return;
+			await this.sessionManager.flush();
+			if (
+				!current() ||
+				this.isCooperativeRestartBlocked(true, "commit") ||
+				!this.sessionManager.isSessionConfirmedOnDisk() ||
+				this.sessionManager.isOwnedElsewhere()
+			) {
+				return;
+			}
+			// A refusal leaves the run untouched. On acceptance mark the unfinished
+			// continuation before returning to the core loop, which otherwise sends
+			// its next provider request immediately.
+			if (commit()) this.agent.abort(INTERRUPTED_TURN_ERROR);
+		} catch (error) {
+			logger.warn("Could not prepare a restart at the completed tool batch", { error: errorMessage(error) });
+		}
+	}
+
+	/**
 	 * True while a turn, user bash/eval, compaction, or retry could still write
 	 * into the transcript, so a snapshot of it would miss or split that work.
 	 */
@@ -11589,6 +11709,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
+				admittedSubmission: true,
 				followUpBatch: followUps,
 				images: normalizedImages,
 				prependMessages:
@@ -11829,6 +11950,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
+			admittedSubmission: true,
 			followUpBatch: followUps,
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
 		});
@@ -12115,6 +12237,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
+			admittedSubmission?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
 		},
@@ -12428,6 +12551,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
+					if (options?.admittedSubmission && this.agent.state.isStreaming) {
+						this.#runningAdmittedSubmission = this.agent.waitForIdle();
+					}
 					// `agent.prompt` claims streaming synchronously before its
 					// first await: this callback fires exactly when THIS
 					// client-owned run goes live (never on a busy-retry that
@@ -13535,7 +13661,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#workPoolYieldItems.length === 0
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
+			const wasStreaming = this.agent.state.isStreaming;
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
+			if (!wasStreaming && this.agent.state.isStreaming) {
+				this.#runningAdmittedSubmission = this.agent.waitForIdle();
+			}
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
 			// prompt must keep parking through it — waking on this claim
@@ -15876,19 +16006,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		const owner = this.#eval.getKernelOwnerId();
-		if (
-			this.hasPostPromptWork ||
-			livePythonKernelsOwnedBy(owner).length ||
-			hasVmContextOwnedBy(owner) ||
-			listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => []).length
-		) {
+		if (this.hasPostPromptWork || this.#hasIndependentSessionWriters()) {
 			throw new Error(`Cannot freeze session ${this.sessionId}: an independent writer is still running`);
 		}
 		if (this.#asyncJobManager && !this.#moveJobsHeld) {
 			this.#asyncJobManager.freezeProjectJobs(this.#agentId);
 			this.#moveJobsHeld = true;
 		}
+	}
+
+	/** A kernel or unmanaged bash descendant either teardown could stop outside the job manager. */
+	#hasIndependentSessionWriters(): boolean {
+		const owner = this.#eval.getKernelOwnerId();
+		const id = this.sessionId;
+		return (
+			livePythonKernelsOwnedBy(owner).length > 0 ||
+			hasVmContextOwnedBy(owner) ||
+			// Shells know their live children even when native process scans have no inventory.
+			heldShellProcesses(id).length > 0 ||
+			listLeftoverProcesses(id, [], [], () => []).length > 0
+		);
 	}
 
 	/** Task hosts bind their retained prompt/revival recipe to the same adoption as the live session. */

@@ -546,7 +546,12 @@ import {
 	ovnfsCommand,
 } from "./task/settings";
 
-const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
+const NON_DEOBFUSCATED_TOOLS: Record<string, true> = {
+	task: true,
+	ask: true,
+	propose_session: true,
+	report_issue: true,
+};
 
 /**
  * Security settings: each change applies at once, as a forced head fold, whatever the prompt cache
@@ -4463,7 +4468,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			args: Record<string, unknown>,
 			toolName: string,
 		): Record<string, unknown> {
-			if (!obfuscator?.hasSecrets() || NON_DEOBFUSCATED_TOOLS.has(toolName)) return args;
+			if (!obfuscator?.hasSecrets() || Object.hasOwn(NON_DEOBFUSCATED_TOOLS, toolName)) return args;
 			const prepared = deobfuscateToolArguments(obfuscator, args);
 			if (prepared !== args && toolName === "bash" && typeof args.name === "string") {
 				throw new Error(

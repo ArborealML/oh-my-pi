@@ -395,6 +395,34 @@ describe("resuming a session that moved away", () => {
 		expect(await Bun.file(file).bytes()).toEqual(staleBefore);
 	});
 
+	it("prepares an approved start as a fresh session without seeding its journal or touching the source", async () => {
+		const ctx = managedContext(dirs.dir, dirs.cwd);
+		const storage = new FileSessionStorage(ctx.root);
+		const { manager: source } = await prepareCompanionLaunch(ctx, { op: "new" }, storage);
+		try {
+			source.appendMessage({ role: "user", content: "Existing conversation", timestamp: 1 });
+			await source.flush();
+			const sourceFile = source.getSessionFile()!;
+			const original = await Bun.file(sourceFile).text();
+			const { manager: started } = await prepareCompanionLaunch(
+				ctx,
+				{ op: "start", prompt: "Start work in the same workspace" },
+				storage,
+			);
+			try {
+				expect(started.getSessionId()).not.toBe(source.getSessionId());
+				expect(path.dirname(started.getSessionFile()!)).toBe(path.dirname(sourceFile));
+				expect(started.getHeader()?.parentSession).toBeUndefined();
+				expect(started.buildSessionContext().messages).toEqual([]);
+				expect(await Bun.file(sourceFile).text()).toBe(original);
+			} finally {
+				await started.close();
+			}
+		} finally {
+			await source.close();
+		}
+	});
+
 	it("restarts the exact managed journal with its latest durable history, not a replacement with the same ID", async () => {
 		const ctx = managedContext(dirs.dir, dirs.cwd);
 		const storage = new FileSessionStorage(ctx.root);

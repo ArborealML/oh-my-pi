@@ -5,6 +5,8 @@
 ### Added
 
 - Connect interactive terminals to a local OMP Companion hub for remote prompts, slash commands and supported decisions. Set `OMP_BRIDGE_TOKEN` or put `OMP_BRIDGE_TOKEN=<token>` in the active profile’s private `companion/bridge.env` file for the default port.
+- Review a proposed session in Companion. Edit the starting prompt, ask the agent for a revision, or decline. Only **Approve and start** creates a session in the same workspace.
+- Compatible terminals can switch to an updated CLI when idle or after saving a completed batch of tool results. An open question, draft or queue delays the switch.
 - OMP Companion shows the active todo list, distinguishes steering from queued follow-ups, and displays tool targets and results. You can send and receive images in live sessions.
 - Scroll up in OMP Companion to read earlier turns. Open supported fullscreen reports, including `/usage`, and navigate them from the client.
 - Attach files to prompts in OMP Companion, even when the current model only accepts text.

@@ -12,9 +12,11 @@ import {
 	setProfile,
 	setProjectDir,
 } from "@oh-my-pi/pi-utils/dirs";
+import { isExecutable } from "@oh-my-pi/pi-utils/executable";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { peekFileEnds, peekFileSync } from "@oh-my-pi/pi-utils/peek-file";
-import { readJsonl } from "@oh-my-pi/pi-utils/stream";
+import { ConcatSink, readJsonl } from "@oh-my-pi/pi-utils/stream";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { ownerBusy, ownershipRoot } from "./companion-ownership";
 import {
 	type FileEntry,
@@ -33,22 +35,33 @@ const STOP_GRACE = 1_000;
 const RESTART_GRACE = 5_000;
 const POLL_MS = 50;
 const STARTUP_FAILED = "Managed OMP startup failed. Check the host configuration.";
+const MAX_START_PROMPT_BYTES = 65_536;
+// A JSON string can use six bytes to encode a single byte of prompt text.
+const MAX_START_REQUEST_BYTES = MAX_START_PROMPT_BYTES * 6 + 1024;
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const REVISION = /^\d+:\d+:\d+:-?\d+:-?\d+$/;
 const OWNER_DIR = ".companion-owners";
 
 type CopyOperation = "fork" | "clone";
-type Request = { op: "new" } | { op: "resume" | CopyOperation | "archive" | "delete"; id: string; revision: string };
-type LaunchRequest =
-	| Extract<Request, { op: "new" }>
+type Request =
+	| { op: "new" }
+	| { op: "start" }
+	| { op: "resume" | CopyOperation | "archive" | "delete"; id: string; revision: string };
+type LaunchSelection =
+	| Extract<Request, { op: "new" | "start" }>
 	| (Extract<Request, { id: string }> & { op: "resume" | CopyOperation });
-type RestartRequest = { op: "restart"; id: string; file: string; timestamp: string };
+type LaunchRequest = Exclude<LaunchSelection, { op: "start" }> | { op: "start"; prompt: string };
+type RestartRequest = { op: "restart"; id: string; file: string; timestamp: string; restore?: boolean };
+type RestartNotice = RestartRequest & { upgrade?: string };
 type TerminalRequest = LaunchRequest | RestartRequest;
 type Result = { result: string } | { error: string };
+type LaunchResult = Result | { uncertain: true };
+type NoticeName = "report" | "admission" | "restart";
 type Decision = "accepted" | "cancelled";
 
 interface Config {
 	omp: string;
+	launcher?: string;
 	profile: string;
 	profileName: string | undefined;
 	cwd: string;
@@ -274,6 +287,7 @@ function configFromEnv(): Config {
 	}
 	return {
 		omp: required("OMP_COMPANION_MANAGED_OMP"),
+		launcher: process.env.OMP_COMPANION_LAUNCHER === undefined ? undefined : required("OMP_COMPANION_LAUNCHER"),
 		profile,
 		profileName: profileOwningPath(profile),
 		cwd: required("OMP_COMPANION_MANAGED_CWD"),
@@ -285,7 +299,10 @@ function configFromEnv(): Config {
 
 function validateContext(config: Config, activate = false): BoundConfig {
 	const { omp, profile, profileName, cwd, root, context, forkSource } = config;
-	if (fs.realpathSync(process.execPath) !== omp) throw new Error("Use the configured built OMP executable");
+	// Attest each process at startup. A later installation may remove its old
+	// executable from disk without changing the identity of the running process.
+	if (activate && fs.realpathSync(process.execPath) !== omp)
+		throw new Error("Use the configured built OMP executable");
 	if (!process.getuid) throw new Error("Managed OMP sessions are not supported on this host");
 	const uid = BigInt(process.getuid());
 	const owners = ownershipRoot(root);
@@ -351,7 +368,10 @@ function isCopy(op: string | undefined): op is CopyOperation {
 }
 
 function parseRequest(op: string | undefined, id: string | undefined, revision: string | undefined): Request {
-	if (op === "new" && id === "" && revision === "") return { op };
+	if (id === "" && revision === "") {
+		if (op === "new") return { op };
+		if (op === "start") return { op };
+	}
 	if (
 		(op === "resume" || isCopy(op) || op === "archive" || op === "delete") &&
 		id &&
@@ -365,8 +385,65 @@ function parseRequest(op: string | undefined, id: string | undefined, revision: 
 	throw new Error("Invalid managed session request");
 }
 
-function isLaunch(req: Request): req is LaunchRequest {
-	return req.op === "new" || req.op === "resume" || isCopy(req.op);
+function isLaunch(req: Request): req is LaunchSelection {
+	return req.op === "new" || req.op === "start" || req.op === "resume" || isCopy(req.op);
+}
+
+/** Read the approved start operation's private request body through EOF. */
+export async function readCompanionStartPrompt(input: ReadableStream<Uint8Array>): Promise<string> {
+	const sink = new ConcatSink();
+	let bytes = 0;
+	for await (const chunk of input) {
+		bytes += chunk.byteLength;
+		if (bytes > MAX_START_REQUEST_BYTES) throw new LifecycleRefused("The approved start request is too large");
+		sink.append(chunk);
+	}
+	let value: unknown;
+	try {
+		value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(sink.flush()));
+	} catch {
+		// JSON parse errors may quote the private prompt.
+		throw new LifecycleRefused("The approved start request is not valid JSON");
+	}
+	const prompt = isRecord(value) && Object.keys(value).length === 1 ? value.prompt : undefined;
+	if (typeof prompt !== "string") throw new LifecycleRefused("The approved start request needs a text prompt");
+	if (Buffer.byteLength(prompt) > MAX_START_PROMPT_BYTES)
+		throw new LifecycleRefused("The approved start prompt exceeds 65536 UTF-8 bytes");
+	const leading = prompt.trimStart();
+	if (!leading || /^(?:[!/]|\${1,2}(?:\s|$)|\?(?!\?))/u.test(leading)) {
+		throw new LifecycleRefused("The approved prompt must contain text and must not start with a command");
+	}
+	return prompt;
+}
+
+function canonicalExecutable(file: string | undefined): string | undefined {
+	if (!file || !path.isAbsolute(file)) return;
+	try {
+		const canonical = fs.realpathSync(file);
+		if (isExecutable(canonical)) return canonical;
+	} catch {
+		// A path that no longer resolves is not executable.
+	}
+}
+
+/** A hub installation notice may name only the current target of the locally configured launcher. */
+export function verifyCompanionUpgrade(launcher: string | undefined, executable: string): string {
+	if (canonicalExecutable(launcher) === executable) return executable;
+	throw new LifecycleRefused("The installed OMP executable does not match the approved launcher");
+}
+
+/** Reopen the journal even if the requested upgrade was superseded or removed. */
+export function companionRestartExecutable(running: string, launcher?: string, upgrade?: string): string {
+	if (upgrade === undefined && canonicalExecutable(running) === running) return running;
+	const current = canonicalExecutable(launcher);
+	if (upgrade !== undefined) {
+		if (current === upgrade) return current;
+		if (canonicalExecutable(running) === running) return running;
+	}
+	if (current !== undefined) return current;
+	throw new LifecycleRefused(
+		"OMP could not restart. The previous executable and the approved launcher are unavailable.",
+	);
 }
 
 interface Target {
@@ -551,7 +628,7 @@ export async function prepareCompanionLaunch(
 ): Promise<Prepared> {
 	// The manager imports profile-scoped settings. Bind before loading it.
 	const { mintSessionId, SessionManager } = await import("./session-manager");
-	if (req.op === "new") {
+	if (req.op === "new" || req.op === "start") {
 		fs.mkdirSync(ctx.bucket, { recursive: true });
 		canonicalDirectory(ctx.bucket);
 		const manager = SessionManager.create(ctx.cwd, ctx.bucket, storage);
@@ -673,15 +750,15 @@ export async function prepareCompanionLaunch(
 	}
 }
 
-function publishNotice(dir: string, name: "report" | "restart", value: Result | RestartRequest): void {
+function publishNotice(dir: string, name: NoticeName, value: Result | RestartNotice): void {
 	const staged = path.join(dir, `${name}-${process.pid}.tmp`);
 	fs.writeFileSync(staged, JSON.stringify(value), { mode: 0o600, flag: "wx" });
 	fs.renameSync(staged, path.join(dir, name));
 }
 
-function reportToLauncher(dir: string, result: Result): void {
+function reportToLauncher(dir: string, result: Result, name: "report" | "admission" = "report"): void {
 	try {
-		publishNotice(dir, "report", result);
+		publishNotice(dir, name, result);
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
@@ -724,6 +801,8 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 	const handoff = readHandoff(handoffPath);
 	let prepared: Prepared | undefined;
 	let ready = false;
+	let dispatched = false;
+	let admitted = false;
 	const { request } = handoff;
 	let storage: FileSessionStorage | undefined;
 	try {
@@ -761,15 +840,34 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 		const [{ runRootCommand }, { parseArgs }] = await Promise.all([import("../main"), import("../cli/args")]);
 		// An interactive restart or nested OMP must not replay or inherit the private launch.
 		process.argv.splice(2);
+		delete process.env.OMP_COMPANION_LAUNCHER;
 		for (const key of Object.keys(process.env)) {
 			if (key.startsWith("OMP_COMPANION_MANAGED_") || key === "OMP_BRIDGE_TOKEN" || key === "OMP_HUB_TOKEN") {
 				delete process.env[key];
 			}
 		}
+		const approvedStart =
+			request.op === "start"
+				? {
+						prompt: request.prompt,
+						waitForAcceptance: () => waitForCompanionStartAcceptance(dir),
+						dispatched: () => {
+							dispatched = true;
+						},
+						admit: () => {
+							admitted = true;
+							reportToLauncher(dir, { result: sessionId }, "admission");
+						},
+					}
+				: undefined;
+		const startup =
+			request.op === "new" || request.op === "start"
+				? { resumed: false as const, approvedStart }
+				: { resumed: true as const, restore: request.op === "restart" && request.restore === true };
 		await runRootCommand(parseArgs([]), [], {
 			companionLaunch: {
 				manager,
-				resumed: request.op !== "new",
+				...startup,
 				bridge: { token: handoff.bridgeToken, port: handoff.hubPort },
 				matches,
 				ready: actual => {
@@ -778,7 +876,9 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 					reportToLauncher(dir, { result: sessionId });
 					ready = true;
 				},
-				restart: actual => {
+				restart: (actual, upgrade, restore) => {
+					if (approvedStart && !admitted)
+						throw new LifecycleRefused("Wait for the approved prompt to start before restarting OMP");
 					// A launched copy is independent of its original source store.
 					requireLaunchDirectory(validateContext({ ...config, forkSource: undefined }), dir);
 					if (
@@ -791,7 +891,15 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 						throw new LifecycleRefused("OMP no longer owns the exact managed session");
 					}
 					if (restartArmed) return;
-					const restart = { op: "restart", id: sessionId, file: sessionFile, timestamp } satisfies RestartRequest;
+					if (upgrade === undefined) companionRestartExecutable(config.omp, config.launcher);
+					const restart: RestartNotice = {
+						op: "restart",
+						id: sessionId,
+						file: sessionFile,
+						timestamp,
+						upgrade: upgrade === undefined ? undefined : verifyCompanionUpgrade(config.launcher, upgrade),
+						restore,
+					};
 					const revision = savedRevision(ctx, sessionFile);
 					const header = peekFileSync(sessionFile, 1024 * 1024, sessionHeaderFromPrefix)?.header;
 					requireRestartHeader(ctx, restart, header);
@@ -801,9 +909,11 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 				},
 			},
 		});
-		if (!ready) throw new Error("The terminal exited before the managed session was ready");
+		if (!ready || (approvedStart && !admitted)) throw new Error("The terminal exited before startup finished");
 	} catch (error) {
-		if (ready) throw error;
+		// After dispatch, a missing receipt does not establish that the prompt did
+		// not run. Never roll back the journal or publish a definitive refusal.
+		if (ready && (request.op !== "start" || dispatched)) throw error;
 		try {
 			const manager = prepared?.manager;
 			await manager?.close();
@@ -825,7 +935,13 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 				`Could not roll back failed managed launch; saved session retained: ${String(rollback)}\n`,
 			);
 		}
-		reportToLauncher(dir, { error: error instanceof LifecycleRefused ? error.message : STARTUP_FAILED });
+		const reason =
+			error instanceof LifecycleRefused
+				? error.message
+				: ready && request.op === "start"
+					? "OMP did not start the approved prompt."
+					: STARTUP_FAILED;
+		reportToLauncher(dir, { error: reason }, ready ? "admission" : "report");
 		throw error;
 	}
 }
@@ -851,10 +967,22 @@ function readDecision(dir: string): Decision | undefined {
 	}
 }
 
+/** Do not submit the approved prompt while startup can still be cancelled by the launcher. */
+export async function waitForCompanionStartAcceptance(dir: string, timeoutMs = LAUNCH_TIMEOUT): Promise<void> {
+	const deadline = performance.now() + timeoutMs;
+	for (;;) {
+		const decision = readDecision(dir);
+		if (decision === "accepted") return;
+		if (decision === "cancelled" || performance.now() >= deadline) break;
+		await Bun.sleep(POLL_MS);
+	}
+	throw new LifecycleRefused("The launcher did not accept the approved start");
+}
+
 async function waitForNotice(
 	dir: string,
-	name: "restart" | "report",
-	child: Bun.Subprocess,
+	name: NoticeName,
+	child: Pick<Bun.Subprocess, "exited">,
 	timeoutMs?: number,
 ): Promise<void> {
 	const file = path.join(dir, name);
@@ -867,7 +995,7 @@ async function waitForNotice(
 		() => {
 			if (fs.existsSync(file)) resolve();
 		},
-		name === "report" ? POLL_MS : 500,
+		name === "restart" ? 500 : POLL_MS,
 	);
 	const timer = timeoutMs === undefined ? undefined : setTimeout(resolve, timeoutMs);
 	try {
@@ -905,6 +1033,36 @@ function readNotice<T>(file: string): T | undefined {
 	}
 }
 
+/** A ready terminal is not proof of delivery. Only its second notice settles that outcome. */
+export async function waitForCompanionAdmission(
+	dir: string,
+	id: string,
+	supervisor: Pick<Bun.Subprocess, "exited">,
+	timeoutMs = LAUNCH_TIMEOUT,
+): Promise<LaunchResult> {
+	try {
+		await waitForNotice(dir, "admission", supervisor, timeoutMs);
+		const admission = readNotice<Result>(path.join(dir, "admission"));
+		if (admission && ("error" in admission || admission.result === id)) return admission;
+	} catch {
+		// The launcher accepted. Lack of a readable receipt cannot rule out dispatch.
+	} finally {
+		try {
+			fs.writeFileSync(path.join(dir, "admission-read"), "", { mode: 0o600, flag: "wx" });
+		} catch {
+			// The supervisor may already have exited. Its receipt wait is bounded.
+		}
+	}
+	return { uncertain: true };
+}
+
+async function retainAdmissionUntilRead(dir: string): Promise<void> {
+	if (!fs.existsSync(path.join(dir, "admission"))) return;
+	const read = path.join(dir, "admission-read");
+	const deadline = performance.now() + LAUNCH_TIMEOUT;
+	while (!fs.existsSync(read) && performance.now() < deadline) await Bun.sleep(POLL_MS);
+}
+
 async function supervise(dir: string): Promise<void> {
 	requireLaunchDirectory(validateContext(configFromEnv(), true), dir);
 	const deadline = performance.now() + LAUNCH_TIMEOUT;
@@ -913,16 +1071,35 @@ async function supervise(dir: string): Promise<void> {
 	const restartPath = path.join(dir, "restart");
 	let pty: Bun.Terminal | undefined;
 	let child: Bun.Subprocess | undefined;
-	const startTerminal = () => {
+	let retainAdmission = false;
+	const closeTerminal = () => {
+		pty?.close();
+		pty = undefined;
+	};
+	const startTerminal = (executable: string) => {
 		// This terminal has no viewer. Drain its output without keeping a transcript.
 		pty = new Bun.Terminal({ cols: 100, rows: 30, data() {} });
-		return Bun.spawn([process.execPath, CONTROL, "terminal", requestPath], { terminal: pty });
+		return Bun.spawn([executable, CONTROL, "terminal", requestPath], { terminal: pty });
 	};
 	try {
-		const handoff = readHandoff(requestPath);
-		const restartConfig = { ...handoff.config, forkSource: undefined };
+		// Keep only the durable launch settings. The initial request may contain a
+		// one-shot prompt and must never be carried into the restart handoff.
+		const {
+			config,
+			bridgeToken,
+			hubPort,
+			request: { op },
+		} = readHandoff(requestPath);
+		let restartConfig = { ...config, forkSource: undefined };
+		const replaceTerminal = (omp: string, request: RestartRequest) => {
+			const replacement = { ...restartConfig, omp };
+			writeHandoff(dir, { config: replacement, request, bridgeToken, hubPort });
+			const terminal = startTerminal(omp);
+			restartConfig = replacement;
+			return terminal;
+		};
 		try {
-			child = startTerminal();
+			child = startTerminal(config.omp);
 		} catch {
 			reportToLauncher(dir, { error: "OMP could not open a pseudo-terminal on the host." });
 		}
@@ -945,22 +1122,34 @@ async function supervise(dir: string): Promise<void> {
 			decision = readDecision(dir);
 		}
 		if (decision !== "accepted") return;
+		retainAdmission = op === "start";
 		while (child) {
 			await waitForNotice(dir, "restart", child);
-			const restart = readNotice<RestartRequest>(restartPath);
+			const restart = readNotice<RestartNotice>(restartPath);
 			if (!restart) return; // Ordinary terminal exit.
 			// Give shutdown time to flush. If a dialog wedges teardown, stop
 			// exactly this child, and never start the replacement before it exits.
 			if (!(await exitWithin(child, RESTART_GRACE))) await stopChild(child);
 			await child.exited;
 			child = undefined;
-			pty?.close();
-			pty = undefined;
+			closeTerminal();
 			requireLaunchDirectory(validateContext(restartConfig), dir);
+			const { upgrade, ...request } = restart;
+			const omp = companionRestartExecutable(restartConfig.omp, config.launcher, upgrade);
 			fs.unlinkSync(restartPath);
 			fs.unlinkSync(report);
-			writeHandoff(dir, { ...handoff, config: restartConfig, request: restart });
-			child = startTerminal();
+			try {
+				child = replaceTerminal(omp, request);
+			} catch (error) {
+				// The selected binary can disappear between resolution and spawn.
+				// Retry only if a different trusted binary is now available.
+				if (!isEnoent(error) || canonicalExecutable(omp) === omp) throw error;
+				const fallback = companionRestartExecutable(restartConfig.omp, config.launcher, upgrade);
+				if (fallback === omp) throw error;
+				closeTerminal();
+				fs.unlinkSync(requestPath);
+				child = replaceTerminal(fallback, request);
+			}
 			await waitForNotice(dir, "report", child, LAUNCH_TIMEOUT);
 			const replacement = readNotice<Result>(report);
 			if (!replacement || !("result" in replacement) || replacement.result !== restart.id) return;
@@ -969,13 +1158,14 @@ async function supervise(dir: string): Promise<void> {
 		try {
 			if (child) await stopChild(child);
 		} finally {
-			pty?.close();
+			closeTerminal();
+			if (retainAdmission) await retainAdmissionUntilRead(dir);
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	}
 }
 
-async function launch(ctx: Context, request: LaunchRequest): Promise<string> {
+async function launch(ctx: Context, request: LaunchRequest): Promise<LaunchResult> {
 	if (typeof Bun.Terminal !== "function") throw new Error("Update OMP to a build with terminal support");
 	const bridgeToken = process.env.OMP_BRIDGE_TOKEN;
 	if (!bridgeToken) throw new Error("The managed OMP terminal has no hub bridge credential");
@@ -989,6 +1179,7 @@ async function launch(ctx: Context, request: LaunchRequest): Promise<string> {
 		const env: NodeJS.ProcessEnv = { ...process.env, TERM: "xterm-256color" };
 		for (const key of [
 			"OMP_BRIDGE_TOKEN",
+			"OMP_COMPANION_LAUNCHER",
 			"OMP_HUB_TOKEN",
 			"TMUX",
 			"TMUX_PANE",
@@ -1021,7 +1212,7 @@ async function launch(ctx: Context, request: LaunchRequest): Promise<string> {
 				if ("error" in result) throw new Error(result.error);
 				accepted = decide(dir, "accepted");
 				if (!accepted) throw new Error(STARTUP_FAILED);
-				return result.result;
+				return request.op === "start" ? await waitForCompanionAdmission(dir, result.result, supervisor) : result;
 			} catch (error) {
 				if (!isEnoent(error)) throw error;
 			}
@@ -1112,15 +1303,21 @@ export async function runCompanionLifecycle(args: string[], bootstrap: () => Pro
 		const config = validateContext(configured, true);
 		setProjectDir(config.cwd);
 		const ctx = await sessionContext(config);
-		let result = "";
-		if (!request) result = ctx.bucket;
-		else if (isLaunch(request)) result = await launch(ctx, request);
-		else {
+		let result: LaunchResult = { result: "" };
+		if (!request) result = { result: ctx.bucket };
+		else if (isLaunch(request)) {
+			const approved: LaunchRequest =
+				request.op === "start"
+					? { op: request.op, prompt: await readCompanionStartPrompt(Bun.stdin.stream()) }
+					: request;
+			result = await launch(ctx, approved);
+		} else {
 			// Storage uses the already bound profile's index and history paths.
 			const { FileSessionStorage } = await import("./session-storage");
 			await removeSaved(ctx, request, new FileSessionStorage(ctx.root));
 		}
-		process.stdout.write(`${JSON.stringify({ result })}\n`);
+		process.stdout.write(`${JSON.stringify(result)}\n`);
+		if (!("result" in result)) process.exitCode = 1;
 	} catch (error) {
 		const message =
 			error instanceof Error && !("code" in error) ? error.message : "OMP could not complete the session operation";

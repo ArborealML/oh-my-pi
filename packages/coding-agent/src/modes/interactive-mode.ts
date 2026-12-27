@@ -2,6 +2,7 @@
  * Interactive mode for the coding agent.
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
  */
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -37,6 +38,7 @@ import {
 	formatNumber,
 	getActiveProfile,
 	getProjectDir,
+	isCompiledBinary,
 	isEnoent,
 	isInteractiveHost,
 	logger,
@@ -61,6 +63,8 @@ import { playWrapped } from "../wrapped/play";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
+import { resolveCooperativeUpgrade } from "../session/cooperative-restart";
+import { resolveRestartCmd } from "../subprocess/worker-client";
 import type { CollabGuestLink } from "../collab/guest";
 import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
@@ -656,6 +660,8 @@ const STILL_CLOSING_DELAY_MS = 3_000;
 /** Status-line row of the `/schedule`d prompts' countdown. */
 const SCHEDULED_PROMPTS_STATUS_KEY = "omp.schedule";
 const STARTUP_BACKGROUND_QUIET_MS = 150;
+/** Recheck an installed upgrade after an unsaved draft, dialog or other transient blocker. */
+const COMPANION_UPGRADE_RECHECK_MS = 250;
 /** How often a ready Wrapped offer re-checks for an idle session. */
 const WRAPPED_OFFER_RETRY_MS = 2_000;
 const STARTUP_BACKGROUND_MAX_DELAY_MS = 1_000;
@@ -814,6 +820,22 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	presentRecap: undefined,
 };
 type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "source">;
+
+type CompanionInstallation =
+	| { executable: string; launcher: string; reconnect?: LocalCompanionUpgrade["reconnect"] }
+	| {
+			executable: string;
+			managed: () => boolean;
+			restart: NonNullable<InteractiveModeInitOptions["companionRestart"]>;
+	  };
+
+interface LocalCompanionUpgrade {
+	executable: string;
+	launcher: string;
+	restore: boolean;
+	sessionFile: string;
+	reconnect?: Pick<NonNullable<InteractiveModeInitOptions["companion"]>, "token" | "port">;
+}
 
 function recoveredPrompt(
 	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
@@ -1462,6 +1484,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	#streamPublisher: StreamPublisher | undefined;
 	#companion: CompanionBridge | undefined;
+	#companionStartupSettled = false;
+	#companionInstallation: CompanionInstallation | undefined;
+	#companionUpgradeTimer: NodeJS.Timeout | undefined;
+	#companionIdleUpgradeInFlight = false;
 	#companionSubmit:
 		| ((
 				text: string,
@@ -2720,12 +2746,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Host before extension hooks run so a `session_start` dialog is retained for the first writer to join.
 		if (options.autoStartCollab === true) this.collabController.autoStart();
 		if (options.companion) {
-			this.#startCompanionBridge(
-				options.companion.token,
-				options.companion.port,
-				options.companionManaged,
-				options.companionRestart,
-			);
+			this.#startCompanionBridge(options.companion, options.companionManaged, options.companionRestart);
 		}
 		if (options.companionReady) {
 			if (!this.#companion) throw new Error("The managed terminal could not start its Companion bridge.");
@@ -6389,15 +6410,217 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.session.prompt(objective, { streamingBehavior: "steer" });
 	}
 
-	/** End the `working` hold of `init({ startupRun })` once the command-line prompts are dispatched. */
+	/** End the startup hold once setup, restore and all command-line prompts are dispatched. */
 	settleStartupRun(): void {
 		settleStartupRun();
 		this.#companion?.ready();
+		this.#companionStartupSettled = true;
+		void this.#tryIdleCompanionUpgrade();
 	}
 
-	#startCompanionBridge(token: string, port: string | undefined, managed?: () => boolean, restart?: () => void): void {
+	#canApplyCompanionUpgrade(restore: boolean): boolean {
+		return (
+			this.#companionStartupSettled &&
+			!this.#isShuttingDown &&
+			!this.shutdownRequested &&
+			!this.#dialogLifetime.signal.aborted &&
+			!this.session.isDisposed &&
+			!this.collabGuest &&
+			this.viewSession === this.session &&
+			!this.editorAreaDialogOpen() &&
+			!this.shell.overlays.open() &&
+			!this.approvalOwnsComposer &&
+			!this.#extensionUiController.composerAsk() &&
+			!this.#planReviewPick &&
+			this.composer.text().length === 0 &&
+			!this.hasPendingSubmission({ unstartedOnly: restore }) &&
+			!this.#inputController.hasPendingInput &&
+			!this.#liveCommandController.active &&
+			!this.#btwController.hasActiveRequest() &&
+			!this.compactionQueuedMessages.length &&
+			!this.#pendingCommandOutput.length &&
+			!this.#modeSetInFlight &&
+			!this.#modeChangeHolds &&
+			!this.#pendingModelSwitch &&
+			!this.#pendingPlanModelSwitch &&
+			!this.#goalContinuationTimer &&
+			!this.#pendingGoalContinuationTurns &&
+			!this.#guidedGoalInterviewActive &&
+			!(this.loopModeEnabled && this.loopPrompt) &&
+			!this.#loopAutoSubmitTimer &&
+			!this.#pendingLoopIterations &&
+			!this.#vibeSkillInFlight &&
+			!this.#vibeModeEntry &&
+			!this.#dictationStarting &&
+			this.#sttController?.state !== "recording" &&
+			this.#sttController?.state !== "transcribing" &&
+			!this.#recorder &&
+			!this.#recorderStarting &&
+			this.#companion?.canUpgrade() === true
+		);
+	}
+
+	#noteCompanionInstallation(
+		executable: string,
+		managed: InteractiveModeInitOptions["companionManaged"],
+		restart: InteractiveModeInitOptions["companionRestart"],
+		reconnect: LocalCompanionUpgrade["reconnect"],
+	): void {
+		if (this.#isShuttingDown || this.session.isDisposed || !isCompiledBinary()) return;
+		if (this.#companionInstallation?.executable === executable) return;
+		this.#clearCompanionUpgrade();
+		if (executable === process.execPath || !path.isAbsolute(executable) || !this.sessionManager.getSessionFile())
+			return;
+
+		let installation: CompanionInstallation;
+		if (managed) {
+			if (!restart) return;
+			installation = { executable, managed, restart };
+		} else {
+			const [launcher] = resolveRestartCmd();
+			if (!resolveCooperativeUpgrade(launcher, executable, process.execPath)) return;
+			installation = { executable, launcher, reconnect };
+		}
+		this.#companionInstallation = installation;
+		this.session.setCooperativeRestartBoundary(() => {
+			if (this.#canApplyCompanionUpgrade(true)) return () => this.#commitCompanionUpgrade(installation, true);
+		});
+		void this.#tryIdleCompanionUpgrade();
+	}
+
+	#clearCompanionUpgrade(): void {
+		this.#companionInstallation = undefined;
+		clearTimeout(this.#companionUpgradeTimer);
+		this.session.setCooperativeRestartBoundary();
+	}
+
+	async #tryIdleCompanionUpgrade(): Promise<void> {
+		const installation = this.#companionInstallation;
+		if (!installation || !this.#companionStartupSettled || this.#companionIdleUpgradeInFlight) return;
+
+		clearTimeout(this.#companionUpgradeTimer);
+		const { session, sessionManager } = this;
+		this.#companionIdleUpgradeInFlight = true;
+		try {
+			if (!this.#canApplyCompanionUpgrade(false) || session.isCooperativeRestartBlocked(false, "prepare")) return;
+			const sessionId = sessionManager.getSessionId();
+			const navigation = sessionManager.branchNavigationRevision;
+			const epoch = session.transcriptEpoch;
+			const canRestart = (phase: "prepare" | "commit") =>
+				this.#companionInstallation === installation &&
+				sessionId === sessionManager.getSessionId() &&
+				navigation === sessionManager.branchNavigationRevision &&
+				epoch === session.transcriptEpoch &&
+				this.#canApplyCompanionUpgrade(false) &&
+				!session.isCooperativeRestartBlocked(false, phase);
+
+			await session.settleInFlightMessagePersistence();
+			if (!canRestart("prepare")) return;
+			const leaf = sessionManager.getLeafId();
+			if (("managed" in installation && !installation.managed()) || sessionManager.isOwnedElsewhere()) {
+				this.#clearCompanionUpgrade();
+				return;
+			}
+			// Even a blank session keeps its identity. No-session launches are not upgrade candidates.
+			if (!sessionManager.isSessionOnDisk()) await sessionManager.ensureOnDisk();
+			await sessionManager.flush();
+			if (
+				leaf !== sessionManager.getLeafId() ||
+				!sessionManager.isSessionConfirmedOnDisk() ||
+				!canRestart("commit")
+			) {
+				return;
+			}
+			this.#commitCompanionUpgrade(installation, false);
+		} catch (error) {
+			if (this.#companionInstallation === installation && !this.#isShuttingDown && !session.isDisposed) {
+				this.#clearCompanionUpgrade();
+				this.showWarning(`Could not prepare the OMP upgrade: ${errorMessage(error)}`);
+			}
+		} finally {
+			this.#companionIdleUpgradeInFlight = false;
+			if (
+				this.#companionInstallation &&
+				this.#companionStartupSettled &&
+				!this.#isShuttingDown &&
+				!session.isDisposed
+			) {
+				this.#companionUpgradeTimer = setTimeout(
+					() => void this.#tryIdleCompanionUpgrade(),
+					COMPANION_UPGRADE_RECHECK_MS,
+				).unref();
+			}
+		}
+	}
+
+	#commitCompanionUpgrade(installation: CompanionInstallation, restore: boolean): boolean {
+		if (this.#companionInstallation !== installation || !this.#canApplyCompanionUpgrade(restore)) return false;
+		this.#clearCompanionUpgrade();
+		let upgrade: LocalCompanionUpgrade | undefined;
+		try {
+			if ("managed" in installation) {
+				// The supervisor verifies its trusted launcher and exact session before arming.
+				if (!installation.managed()) return false;
+				installation.restart(installation.executable, restore);
+			} else {
+				const { launcher } = installation;
+				const executable = resolveCooperativeUpgrade(launcher, installation.executable, process.execPath);
+				const sessionFile = this.sessionManager.getSessionFile();
+				if (!executable || !sessionFile) return false;
+				upgrade = { executable, launcher, restore, sessionFile, reconnect: installation.reconnect };
+				// Refuse as /restart does if the working directory vanished. Do not open an
+				// async gap between the final eligibility check and claiming the restart.
+				fsSync.statSync(fsSync.realpathSync("."));
+			}
+		} catch (error) {
+			this.showWarning(`Could not arm the OMP upgrade: ${errorMessage(error)}`);
+			return false;
+		}
+
+		this.#beginClose();
+		this.composer.setDisableSubmit(true);
+		// Do not admit input during teardown, but keep the normal force-quit key.
+		const releaseInput = this.interceptInput(event =>
+			event.type === "key"
+				? !this.keybindings.matches(event.key, "app.clear")
+				: event.type === "paste" || event.type === "mouse",
+		);
+		// Mark the active loop interrupted before disposal. Disposal drains the loop,
+		// so never await it from the turn-boundary callback in AgentSession.
+		queueMicrotask(() => {
+			if (this.#dialogLifetime.signal.aborted || this.session.isDisposed) {
+				releaseInput();
+				return;
+			}
+			const closing = upgrade ? this.#relaunch(upgrade) : this.#closeForManagedUpgrade(restore);
+			void closing
+				.finally(() => {
+					releaseInput();
+					if (!this.#isShuttingDown && !this.session.isDisposed) this.composer.setDisableSubmit(false);
+				})
+				.catch(error => logger.warn("Could not finish the OMP upgrade", { error: errorMessage(error) }));
+		});
+		return true;
+	}
+
+	async #closeForManagedUpgrade(restore: boolean): Promise<void> {
+		try {
+			await this.#teardown({ cooperativeRestart: true, reason: restore ? postmortem.Reason.EXIT : undefined });
+		} catch (error) {
+			this.#handleTeardownError("restart", error);
+			return;
+		}
+		await this.#quitHostOwned(0);
+	}
+
+	#startCompanionBridge(
+		bridge: NonNullable<InteractiveModeInitOptions["companion"]>,
+		managed?: () => boolean,
+		restart?: InteractiveModeInitOptions["companionRestart"],
+	): void {
 		const submit = this.#companionSubmit;
 		if (!submit || this.#companion) return;
+		const { token, port } = bridge;
 		try {
 			const options = companionOptions(token, port);
 			if (!options) return;
@@ -6570,6 +6793,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				mask: text => this.session.obfuscator?.obfuscate(text) ?? text,
 				maskGoalInput: text => outputMask(this.session.obfuscator, text),
 				submit,
+				installation: executable =>
+					this.#noteCompanionInstallation(
+						executable,
+						managed,
+						restart,
+						bridge.fromEnvironment ? bridge : undefined,
+					),
 				shutdown:
 					managed &&
 					(receipt => {
@@ -7135,6 +7365,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	stop(): void {
+		this.#companionStartupSettled = false;
+		this.#clearCompanionUpgrade();
 		this.#companion?.close();
 		this.#companion = undefined;
 		this.#companionSubmit = undefined;
@@ -7331,20 +7563,50 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (this.#isShuttingDown) return;
 		this.#beginClose();
+		await this.#relaunch();
+	}
+
+	async #relaunch(upgrade?: LocalCompanionUpgrade): Promise<void> {
 		try {
-			await this.#teardown({ reason: postmortem.Reason.EXIT });
+			await this.#teardown({
+				cooperativeRestart: upgrade !== undefined,
+				reason: upgrade?.restore === false ? undefined : postmortem.Reason.EXIT,
+			});
 		} catch (error) {
 			this.#handleTeardownError("restart", error);
 			return;
 		}
 
-		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
-		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
+		const sessionFile =
+			upgrade?.sessionFile ??
+			(this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined);
+		const cmd = buildResumeArgv(
+			sessionFile,
+			this.sessionManager.getCwd(),
+			upgrade && { baseCmd: [upgrade.executable], restore: upgrade.restore },
+		);
 		const resumeToken = getProgramResumeToken();
 		await postmortem.cleanup();
 		await postmortem.drainStdout();
+
+		const env: Record<string, string> = {};
+		for (const key in process.env) {
+			const value = process.env[key];
+			if (value !== undefined) env[key] = value;
+		}
+		// These credentials belong only to the replacement CLI, not the current process or its workers.
+		if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
+		if (upgrade) {
+			delete env.OMP_BRIDGE_TOKEN;
+			delete env.OMP_HUB_PORT;
+			if (upgrade.reconnect) {
+				env.OMP_BRIDGE_TOKEN = upgrade.reconnect.token;
+				if (upgrade.reconnect.port !== undefined) env.OMP_HUB_PORT = upgrade.reconnect.port;
+			}
+		}
+
 		try {
-			const handoff = requestSupervisedRestart(cmd, resumeToken);
+			const handoff = requestSupervisedRestart(cmd, env);
 			if (handoff) {
 				await handoff;
 				await postmortem.quit();
@@ -7357,14 +7619,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (process.platform !== "win32") {
 			try {
-				const env: Record<string, string> = {};
-				for (const key in process.env) {
-					const value = process.env[key];
-					if (value !== undefined) env[key] = value;
-				}
-				// Restore the captured OSC 7577 token only for the replacement omp on this PTY.
-				if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
-				execReplace(cmd[0], cmd, env, []); // never returns on success
+				// Exec the verified image, but keep the original launcher as argv[0]
+				// so the replacement can find the next installed upgrade.
+				const argv = upgrade ? [upgrade.launcher, ...cmd.slice(1)] : cmd;
+				execReplace(cmd[0], argv, env, []); // never returns on success
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${errorMessage(err)}`)}\n`);
 			}
@@ -7374,7 +7632,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				stdin: "inherit",
 				stdout: "inherit",
 				stderr: "inherit",
-				...(resumeToken ? { env: { ...process.env, [OSC_7577_TOKEN_ENV]: resumeToken } } : {}),
+				env,
 			});
 			await postmortem.quit(await child.exited);
 		} catch (err) {
@@ -7402,14 +7660,24 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#isShuttingDown = false;
 		this.#closeAttempt = undefined;
 		// A tick dropped while the close was claimed would otherwise stall the goal; a disposed session takes none.
-		if (!this.session.isDisposed) this.#scheduleGoalContinuation();
+		if (!this.session.isDisposed) {
+			this.#scheduleGoalContinuation();
+			void this.#tryIdleCompanionUpgrade();
+		}
 	}
 
 	/**
 	 * Shared `shutdown()`/`restart()` teardown: dispose the session and hand the terminal back.
 	 * `reason` is the dispose reason; absent, running turns are stopped as by a quit.
 	 */
-	async #teardown(options?: { clearResume?: boolean; reason?: postmortem.Reason }): Promise<void> {
+	async #teardown(options?: {
+		clearResume?: boolean;
+		reason?: postmortem.Reason;
+		cooperativeRestart?: boolean;
+	}): Promise<void> {
+		// The restart already claimed a quiet boundary and, for an active run, marked it interrupted.
+		// Shut the session's admission gate before recorder, collaboration or UI teardown can yield.
+		if (options?.cooperativeRestart) this.session.beginDispose();
 		// A loop condition, auto-submit or goal continuation must not fire into a disposing session.
 		this.#abortLoopCondition();
 		this.#cancelLoopAutoSubmit();

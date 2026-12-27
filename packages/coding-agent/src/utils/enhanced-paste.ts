@@ -120,6 +120,10 @@ export class EnhancedPasteController {
 		this.#handlers = handlers;
 	}
 
+	get isReadingClipboard(): boolean {
+		return this.#state !== undefined;
+	}
+
 	enable(): void {
 		this.#handlers.write("\x1b[?5522h");
 	}

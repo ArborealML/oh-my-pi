@@ -164,6 +164,12 @@ Need a second copy of a folder (risky experiment, another branch, tests or revie
 {% endif %}
 {% endif %}
 
+# New Companion sessions
+{% if "propose_session" in tools %}
+- To propose a new Companion-managed session in this workspace, call `{{toolRefs.propose_session}}` for review.
+{% endif %}
+- Only the user can approve and start a new Companion-managed session in Companion. Do not start it through a shell command or another tool.
+
 {% if "task" in tools %}
 # Delegation
 {% if delegationTier == "gated" %}

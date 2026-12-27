@@ -77,12 +77,13 @@ const runtime: {
 /**
  * Build the argv to relaunch/resume omp with its current flags, active profile,
  * current working directory (when `--cwd` was supplied at launch), and optional
- * on-disk `sessionFile` (`--restore`). Shared by `/restart` and OSC 7577 reporting.
+ * on-disk `sessionFile`. Shared by `/restart` and OSC 7577 reporting. An idle
+ * upgrade passes `restore: false` to reopen the session without continuing work.
  */
 export function buildResumeArgv(
 	sessionFile: string | undefined,
 	cwd: string,
-	options?: { launchArgs?: string[]; baseCmd?: string[] },
+	options?: { launchArgs?: string[]; baseCmd?: string[]; restore?: boolean },
 ): string[] {
 	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();
@@ -91,7 +92,7 @@ export function buildResumeArgv(
 		...(options?.baseCmd ?? resolveRestartCmd()),
 		// `--restore <file>` goes directly after the base command so trust rules can match
 		// `<base> --restore <under-pattern>` with kept launch flags following (OSC 7577).
-		...(sessionFile ? ["--restore", path.resolve(sessionFile)] : []),
+		...(sessionFile ? [options?.restore === false ? "--resume" : "--restore", path.resolve(sessionFile)] : []),
 		...restartArgv(
 			launchArgs,
 			{

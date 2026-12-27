@@ -19,6 +19,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
 import { $env, isBunTestRuntime, setInteractiveHost } from "@oh-my-pi/pi-utils/env";
+import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { fuzzyFilter } from "./utils/fuzzy";
@@ -99,7 +100,7 @@ import {
 	stopPendingStartupComposer,
 	takeStartupComposerLease,
 } from "./modes/startup-frame";
-import type { SubmittedUserInput } from "./modes/types";
+import type { InteractiveModeInitOptions, SubmittedUserInput } from "./modes/types";
 import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
@@ -128,6 +129,7 @@ import {
 	type SessionInfo,
 } from "./session/session-listing";
 import { ownershipRoot } from "./session/companion-ownership";
+import type { SessionEntry } from "./session/session-entries";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
@@ -669,6 +671,89 @@ function rebuildScopedModelsInBackground(
  */
 const ORPHAN_HANGUP_GRACE_MS = 150_000;
 
+interface ApprovedCompanionStart {
+	prompt: string;
+	waitForAcceptance(): Promise<void>;
+	dispatched(): void;
+	admit(): void;
+}
+
+/** Hand off a plain prompt. A later turn error does not undo a durable launch receipt. */
+export async function submitApprovedCompanionStart(
+	session: Pick<AgentSession, "prompt" | "sessionManager">,
+	start: ApprovedCompanionStart,
+	verify: () => void,
+	settleStartup: () => void,
+): Promise<boolean> {
+	await start.waitForAcceptance();
+	const manager = session.sessionManager;
+	const submittedAt = Date.now();
+	const attempt: { dispatched: boolean; entry?: SessionEntry; receipt?: Promise<void> } = { dispatched: false };
+	const confirmWhenWritten = () => {
+		const { entry } = attempt;
+		if (!attempt.dispatched || !entry || attempt.receipt) return;
+		attempt.receipt = (async () => {
+			await manager.flush();
+			verify();
+			if (!manager.getBranchView().includes(entry))
+				throw new Error("The approved prompt is no longer on the branch");
+			start.admit();
+			settleStartup();
+		})();
+		// The prompt can still be running when persistence fails.
+		void attempt.receipt.catch(() => {});
+	};
+	const previous = manager.onEntryAppended;
+	const onEntryAppended = (entry: SessionEntry) => {
+		if (
+			!attempt.entry &&
+			entry.type === "message" &&
+			entry.message.role === "user" &&
+			entry.message.attribution === "user" &&
+			entry.message.timestamp === submittedAt
+		) {
+			attempt.entry = entry;
+			confirmWhenWritten();
+		}
+		previous?.(entry);
+	};
+	manager.onEntryAppended = onEntryAppended;
+	try {
+		let promptFailed = false;
+		try {
+			verify();
+			await session.prompt(start.prompt, {
+				submittedAt,
+				attribution: "user",
+				expandPromptTemplates: false,
+				runCommands: false,
+				parseUserShortcuts: false,
+				throwOnDrop: true,
+				notifyOnDrop: false,
+				verifyPromptAdmission: verify,
+				onPromptDispatched: () => {
+					if (attempt.dispatched) return;
+					attempt.dispatched = true;
+					start.dispatched();
+					confirmWhenWritten();
+				},
+			});
+		} catch {
+			promptFailed = true;
+		}
+		// A fulfilled prompt call can still refuse a turn at the cost cap.
+		if (!attempt.receipt) throw new Error("OMP did not start the approved prompt");
+		try {
+			await attempt.receipt;
+		} catch {
+			throw new Error("OMP could not confirm the approved prompt");
+		}
+		return !promptFailed;
+	} finally {
+		if (manager.onEntryAppended === onEntryAppended) manager.onEntryAppended = previous;
+	}
+}
+
 async function runInteractiveMode(
 	session: AgentSession,
 	version: string,
@@ -692,9 +777,10 @@ async function runInteractiveMode(
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
-	companion?: { token: string; port: string | undefined },
+	companion?: InteractiveModeInitOptions["companion"],
 	managed?: RunRootCommandDependencies["companionLaunch"],
 ): Promise<void> {
+	const approvedStart = managed?.resumed === false ? managed.approvedStart : undefined;
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
 	// Interactive-only graph boundary; login dialogs and overlays load on first real use.
@@ -778,7 +864,8 @@ async function runInteractiveMode(
 				companion,
 				companionReady: managed && (() => managed.ready(session.sessionManager)),
 				companionManaged: managed && (() => managed.matches(session.sessionManager)),
-				companionRestart: managed && (() => managed.restart(session.sessionManager)),
+				companionRestart:
+					managed && ((upgrade, restore) => managed.restart(session.sessionManager, upgrade, restore)),
 				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
 				// Setup scenes, the startup worktree question and the foreign-config offer wait on
 				// the user before any prompt runs, so they keep the boot `idle`.
@@ -786,7 +873,10 @@ async function runInteractiveMode(
 					setupScenes.length === 0 &&
 					foreignConfigTools.length === 0 &&
 					!(offersStartupWorktree && mode.mayAskForStartupWorktree()) &&
-					(startupGoal !== undefined || initialMessage !== undefined || initialMessages.length > 0),
+					(startupGoal !== undefined ||
+						approvedStart !== undefined ||
+						initialMessage !== undefined ||
+						initialMessages.length > 0),
 			}),
 		);
 
@@ -834,8 +924,23 @@ async function runInteractiveMode(
 			// Join failure returns to the local session; success still needs the controller observing its restoration.
 			mode.collabController.autoStart();
 		}
-		// Guest mutations stay gated through setup dialogs and replay; only a successful startup opens the room.
-		mode.collabController.startupComplete();
+		// Guest mutations stay gated through setup and until the approved prompt is durable.
+		if (approvedStart && managed) {
+			const finished = await submitApprovedCompanionStart(
+				session,
+				approvedStart,
+				() => {
+					if (!managed.matches(session.sessionManager)) throw new Error("The approved session changed");
+				},
+				() => {
+					mode.collabController.startupComplete();
+					mode.settleStartupRun();
+				},
+			);
+			if (!finished) mode.showError("The approved startup prompt did not finish.");
+		} else {
+			mode.collabController.startupComplete();
+		}
 	} catch (error) {
 		// Init publishes before startup dialogs: withdraw the room before restoring the terminal.
 		try {
@@ -883,7 +988,7 @@ async function runInteractiveMode(
 	for (const message of initialMessages) {
 		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
 	}
-	mode.settleStartupRun();
+	if (!approvedStart) mode.settleStartupRun();
 
 	while (true) {
 		await submitInteractiveInput(mode, session, await mode.getUserInput());
@@ -1737,12 +1842,11 @@ export async function buildSessionOptions(
 export interface RunRootCommandDependencies {
 	companionLaunch?: {
 		manager: SessionManager;
-		resumed: boolean;
 		bridge: { token: string; port: string | undefined };
 		matches: (manager: SessionManager) => boolean;
 		ready: (manager: SessionManager) => void;
-		restart: (manager: SessionManager) => void;
-	};
+		restart: (manager: SessionManager, upgrade?: string, restore?: boolean) => void;
+	} & ({ resumed: false; approvedStart?: ApprovedCompanionStart } | { resumed: true; restore?: boolean });
 	createAgentSession?: typeof createAgentSession;
 	discoverAuthStorage?: typeof discoverAuthStorage;
 	selectSession?: SessionPicker;
@@ -1760,12 +1864,13 @@ export async function disposeSessionQuietly(session: AgentSession): Promise<void
 	await session.dispose().catch(() => undefined);
 }
 
-function interactiveCompanion(notifs: (InteractiveModeNotify | null)[]) {
+function interactiveCompanion(notifs: (InteractiveModeNotify | null)[]): InteractiveModeInitOptions["companion"] {
 	const token = Bun.env.OMP_BRIDGE_TOKEN;
 	if (token !== undefined) {
+		const port = Bun.env.OMP_HUB_PORT;
 		// The bridge owns this credential. Do not expose it to extensions or their child processes.
-		delete Bun.env.OMP_BRIDGE_TOKEN;
-		return { token, port: Bun.env.OMP_HUB_PORT };
+		unsetEnv(["OMP_BRIDGE_TOKEN", "OMP_HUB_PORT"]);
+		return { token, port, fromEnvironment: true };
 	}
 
 	// A profile can opt in without exporting its systemd credential to the shell.
@@ -2709,7 +2814,7 @@ export async function runRootCommand(
 					startDeferredStartupWork,
 					startupLease,
 					initialArgs.goal,
-					parsedArgs.restore
+					parsedArgs.restore || (deps.companionLaunch?.resumed && deps.companionLaunch.restore)
 						? async () => {
 								const { restoreSession } = await import("./task/restore");
 								return restoreSession(session, { eventBus, subagentEventBus });

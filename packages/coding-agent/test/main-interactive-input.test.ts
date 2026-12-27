@@ -3,9 +3,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { readPipedInput, submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { readPipedInput, submitApprovedCompanionStart, submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { discoverTitleSystemPromptFile } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -40,6 +42,86 @@ it("readPipedInput reads redirected stdin when Bun reports isTTY as undefined", 
 	} finally {
 		Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
 	}
+});
+
+describe("approved Companion startup", () => {
+	it("enables first-turn proposals and upgrades after the user message is saved, before the turn ends", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const accepted = Promise.withResolvers<void>();
+		const dispatched = Promise.withResolvers<void>();
+		const written = Promise.withResolvers<void>();
+		const available = Promise.withResolvers<void>();
+		const turn = Promise.withResolvers<boolean>();
+		const admit = vi.fn();
+		const settleStartup = vi.fn(available.resolve);
+		vi.spyOn(sessionManager, "flush").mockImplementation(() => written.promise);
+		const prompt = vi.fn(async (text: string, options?: PromptOptions) => {
+			options?.onPromptDispatched?.();
+			sessionManager.appendMessage({
+				role: "user",
+				content: text,
+				timestamp: options?.submittedAt ?? 0,
+				attribution: options?.attribution,
+			});
+			dispatched.resolve();
+			return turn.promise;
+		});
+		const outcome = submitApprovedCompanionStart(
+			{ sessionManager, prompt },
+			{ prompt: "First-turn-only message", waitForAcceptance: () => accepted.promise, dispatched() {}, admit },
+			() => {},
+			settleStartup,
+		);
+		try {
+			await Promise.resolve();
+			expect(prompt).not.toHaveBeenCalled();
+			accepted.resolve();
+			await dispatched.promise;
+			expect(admit).not.toHaveBeenCalled();
+			expect(settleStartup).not.toHaveBeenCalled();
+			written.resolve();
+			await available.promise;
+			expect(admit).toHaveBeenCalledTimes(1);
+			expect(settleStartup).toHaveBeenCalledTimes(1);
+			expect(sessionManager.buildSessionContext().messages).toMatchObject([
+				{ role: "user", content: "First-turn-only message" },
+			]);
+		} finally {
+			accepted.resolve();
+			written.resolve();
+			turn.resolve(true);
+			await outcome;
+			await sessionManager.close();
+		}
+	});
+
+	it("refuses a cost-cap result that fulfills without dispatching", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const dispatched = vi.fn();
+		const admit = vi.fn();
+		const settleStartup = vi.fn();
+		try {
+			await expect(
+				submitApprovedCompanionStart(
+					{
+						sessionManager,
+						prompt: async (_text, options) => {
+							options?.onPromptAdmitted?.();
+							return true;
+						},
+					},
+					{ prompt: "Must not appear as launched", async waitForAcceptance() {}, dispatched, admit },
+					() => {},
+					settleStartup,
+				),
+			).rejects.toThrow(/did not start the approved prompt/);
+			expect(dispatched).not.toHaveBeenCalled();
+			expect(admit).not.toHaveBeenCalled();
+			expect(settleStartup).not.toHaveBeenCalled();
+		} finally {
+			await sessionManager.close();
+		}
+	});
 });
 
 function createMode(options: { pendingStart?: boolean; skillCommands?: Map<string, Skill>; loopPrompt?: string } = {}) {

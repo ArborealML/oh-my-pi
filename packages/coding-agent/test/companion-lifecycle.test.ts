@@ -1,0 +1,150 @@
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+	companionRestartExecutable,
+	readCompanionStartPrompt,
+	verifyCompanionUpgrade,
+	waitForCompanionAdmission,
+	waitForCompanionStartAcceptance,
+} from "@oh-my-pi/pi-coding-agent/session/companion-lifecycle";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+function input(...chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+	return new ReadableStream({
+		start(controller) {
+			for (const chunk of chunks) controller.enqueue(chunk);
+			controller.close();
+		},
+	});
+}
+
+const encoder = new TextEncoder();
+
+function promptBody(prompt: string): ReadableStream<Uint8Array> {
+	return input(encoder.encode(JSON.stringify({ prompt })));
+}
+
+describe("approved Companion starts", () => {
+	it("accepts exactly 65536 UTF-8 bytes across a split code point without trimming the approved text", async () => {
+		const prompt = ` \n${"λ".repeat(32_766)}\t `;
+		const body = encoder.encode(`${JSON.stringify({ prompt })}\n`);
+		const split = body.indexOf(0xce) + 1;
+		expect(await readCompanionStartPrompt(input(body.subarray(0, split), body.subarray(split)))).toBe(prompt);
+		await expect(readCompanionStartPrompt(promptBody(`${prompt}a`))).rejects.toThrow(/65536 UTF-8 bytes/);
+	});
+
+	it("bounds the JSON envelope before parsing it", async () => {
+		await expect(readCompanionStartPrompt(input(new Uint8Array(400_000)))).rejects.toThrow(/request is too large/);
+	});
+
+	it("refuses malformed JSON without quoting private input", async () => {
+		const canary = "private-start-prompt-canary";
+		const result = await readCompanionStartPrompt(input(encoder.encode(`{"prompt":${canary}}`))).then(
+			() => null,
+			(error: Error) => error.message,
+		);
+		expect(result).toMatch(/not valid JSON/);
+		expect(result).not.toContain(canary);
+	});
+
+	it.each([
+		["blank input", "\n\t "],
+		["slash command", "\n  /restart"],
+		["shell command", "\t!!echo test"],
+		["Python command", " $$ print('test')"],
+		["side question command", " ? Do a separate task"],
+	])("refuses %s", async (_name, prompt) => {
+		await expect(readCompanionStartPrompt(promptBody(prompt))).rejects.toThrow(/must contain text/);
+	});
+});
+
+describe.skipIf(!process.getuid)("approved start receipts", () => {
+	it("waits until the launcher accepts before letting a ready terminal submit", async () => {
+		using temp = TempDir.createSync("omp-companion-accept-");
+		let canSubmit = false;
+		const acceptance = waitForCompanionStartAcceptance(temp.path()).then(() => {
+			canSubmit = true;
+		});
+		await Promise.resolve();
+		expect(canSubmit).toBe(false);
+		fs.symlinkSync("accepted", temp.join("decision"));
+		await acceptance;
+		expect(canSubmit).toBe(true);
+	});
+
+	it("does not authorize a startup that the launcher cancelled", async () => {
+		using temp = TempDir.createSync("omp-companion-cancel-");
+		fs.symlinkSync("cancelled", temp.join("decision"));
+		await expect(waitForCompanionStartAcceptance(temp.path())).rejects.toThrow(/did not accept/);
+	});
+
+	it("does not return a successful receipt just because the terminal became ready", async () => {
+		using temp = TempDir.createSync("omp-companion-admission-");
+		const { promise: exited } = Promise.withResolvers<number>();
+		const result = { result: "new-session" };
+		fs.writeFileSync(temp.join("report"), JSON.stringify(result));
+		let received = false;
+		const admission = waitForCompanionAdmission(temp.path(), result.result, { exited }).then(outcome => {
+			received = true;
+			return outcome;
+		});
+		await Promise.resolve();
+		expect(received).toBe(false);
+		fs.writeFileSync(temp.join("admission"), JSON.stringify(result));
+		await expect(admission).resolves.toEqual(result);
+	});
+
+	it("reports a prompt refusal even if the terminal closes before the launcher reads it", async () => {
+		using temp = TempDir.createSync("omp-companion-refusal-");
+		const refusal = { error: "OMP did not start the approved prompt." };
+		fs.writeFileSync(temp.join("admission"), JSON.stringify(refusal));
+		await expect(
+			waitForCompanionAdmission(temp.path(), "new-session", { exited: Promise.resolve(1) }),
+		).resolves.toEqual(refusal);
+	});
+
+	it("does not report a definite refusal after acceptance when the supervisor disappears or times out", async () => {
+		using temp = TempDir.createSync("omp-companion-uncertain-");
+		const { promise: exited } = Promise.withResolvers<number>();
+		await expect(
+			waitForCompanionAdmission(temp.path(), "new-session", { exited: Promise.resolve(1) }),
+		).resolves.toEqual({ uncertain: true });
+		await expect(waitForCompanionAdmission(temp.path(), "new-session", { exited }, 0)).resolves.toEqual({
+			uncertain: true,
+		});
+	});
+});
+
+it.skipIf(!process.getuid)("rejects an upgrade if the trusted launcher moved after the first check", () => {
+	using temp = TempDir.createSync("omp-companion-upgrade-");
+	const dir = fs.realpathSync(temp.path());
+	const running = path.join(dir, "omp-running");
+	const approved = path.join(dir, "omp-approved");
+	const newer = path.join(dir, "omp-newer");
+	const launcher = path.join(dir, "omp");
+	fs.writeFileSync(running, "", { mode: 0o700 });
+	fs.writeFileSync(approved, "", { mode: 0o700 });
+	fs.writeFileSync(newer, "", { mode: 0o700 });
+	fs.symlinkSync(approved, launcher);
+
+	expect(verifyCompanionUpgrade(launcher, approved)).toBe(approved);
+	expect(companionRestartExecutable(running, launcher, approved)).toBe(approved);
+	expect(companionRestartExecutable(running, launcher)).toBe(running);
+	expect(() => verifyCompanionUpgrade(launcher, launcher)).toThrow(/does not match the approved launcher/);
+	expect(() => verifyCompanionUpgrade(undefined, approved)).toThrow(/does not match the approved launcher/);
+
+	fs.unlinkSync(launcher);
+	fs.symlinkSync(newer, launcher);
+	expect(() => verifyCompanionUpgrade(launcher, approved)).toThrow(/does not match the approved launcher/);
+	expect(companionRestartExecutable(running, launcher, approved)).toBe(running);
+	fs.unlinkSync(running);
+	// Neither a stale upgrade nor a plain restart may execute the removed path.
+	expect(companionRestartExecutable(running, launcher, approved)).toBe(newer);
+	expect(companionRestartExecutable(running, launcher)).toBe(newer);
+	// Even if the former running path comes back as a link, it is not the old executable.
+	fs.symlinkSync(approved, running);
+	expect(companionRestartExecutable(running, launcher)).toBe(newer);
+	fs.unlinkSync(launcher);
+	expect(() => companionRestartExecutable(running, launcher, approved)).toThrow(/approved launcher are unavailable/);
+});

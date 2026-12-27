@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import {
+	buildResumeArgv,
 	clearProgramResume,
 	disposeProgramResume,
 	formatResumeClear,
@@ -16,6 +17,18 @@ import { captureTerminalWrites } from "./helpers/Ucodingagen27";
 
 const SPEC_TOKEN = "dummy-token-replace-me";
 const SPEC_TIME = 1_795_543_200;
+
+it("reopens an idle upgraded session without continuing or replaying its original launch prompt", () => {
+	const file = path.resolve("sessions", "session.jsonl");
+	const cmd = buildResumeArgv(file, process.cwd(), {
+		baseCmd: ["/latest/omp"],
+		launchArgs: ["--restore", "/old-session.jsonl", "--model", "opus", "original prompt"],
+		restore: false,
+	});
+	expect(cmd.slice(0, 5)).toEqual(["/latest/omp", "--resume", file, "--model", "opus"]);
+	expect(cmd).not.toContain("--restore");
+	expect(cmd).not.toContain("original prompt");
+});
 
 function parseOsc7577(seq: string, token: string): Record<string, string> {
 	expect(seq.startsWith("\x1b]7577;")).toBe(true);

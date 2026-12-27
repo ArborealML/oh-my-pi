@@ -16,6 +16,7 @@ import { CompanionAgentChat, CompanionBridge, companionOptions } from "../src/mo
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
 import type { CompanionControls, ControlAction, ControlState } from "../src/modes/companion-controls";
 import type { CompanionFile } from "../src/modes/companion-files";
+import { requestSessionProposal } from "../src/modes/companion-proposals";
 import { CompanionReceipts } from "../src/modes/companion-receipts";
 import type { CompanionTurns } from "../src/modes/companion-turns";
 import { BtwController } from "../src/modes/controllers/btw-controller";
@@ -43,6 +44,7 @@ interface StateFrame {
 		history: { before: [number, number]; positions: [number, number][] };
 		decision?: {
 			id: string;
+			launch?: boolean;
 			title: string;
 			options: string[];
 			wait?: string;
@@ -127,6 +129,7 @@ function link(
 		compactedAt?: () => number | undefined;
 		overlay?: () => OverlayProjection | undefined;
 		managedDialog?: () => { owner: object; focus: object | null; projection?: OverlayProjection; cancel(): boolean };
+		installation?: (executable: string) => void;
 		restart?: () => void;
 		turns?: CompanionTurns;
 		shutdown?: (receipt: () => boolean) => void;
@@ -1125,6 +1128,52 @@ it("keeps model controls bound to the current idle session and revision", async 
 		const { state: selected } = await connection.next("state", frame => frame.state.controls?.model === "test/demo");
 		expect(selected.context?.window).toBe(272000);
 		expect(selected.messages).toEqual([]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("requires a dedicated approval and binds launch outcomes to one proposal on one connection", async () => {
+	const installed = Promise.withResolvers<string>();
+	const connection = link(async () => {}, {
+		installation: installed.resolve,
+		mask: text => text.replaceAll("synthetic-private", "[redacted]"),
+	});
+	const id = "first";
+	try {
+		await connection.next("state");
+		connection.send({ type: "installation", id, executable: "/opt/omp", launch: true });
+		expect(await installed.promise).toBe("/opt/omp");
+		expect((await requestSessionProposal(id, "/test", "synthetic-private")).status).toBe("unavailable");
+		for (const outcome of ["started", "failed", "uncertain"] as const) {
+			const pending = requestSessionProposal(id, "/test", "Check the fixture.");
+			const { decision } = (await connection.next("state", f => !!f.state.decision?.launch)).state;
+			expect(decision?.input?.value).toBe("Check the fixture.");
+			expect(connection.bridge.canUpgrade()).toBe(false);
+			const approval = { id, decision: decision!.id, choice: 2, text: "Check only the red fixture." };
+			connection.send({ type: "answer", request: "old", ...approval });
+			expect((await connection.next("result", f => f.request === "old")).error).toBeDefined();
+			connection.send({ type: "launch", request: outcome, ...approval });
+			expect((await connection.next("result", f => f.request === outcome)).error).toBeUndefined();
+			connection.send({ type: "launched", request: "wrong", id, session: "wrong" });
+			connection.send({ type: "launch", request: "replay", ...approval });
+			expect((await connection.next("result", f => f.request === "replay")).error).toBeDefined();
+			if (outcome === "uncertain") connection.reconnect();
+			else
+				connection.send({
+					type: "launched",
+					request: outcome,
+					id,
+					...(outcome === "started" ? { session: "child" } : { error: "Refused" }),
+				});
+			expect(await pending).toEqual(
+				outcome === "started"
+					? { status: outcome, session: "child" }
+					: outcome === "failed"
+						? { status: outcome, reason: "Refused" }
+						: { status: outcome },
+			);
+		}
 	} finally {
 		connection.close();
 	}

@@ -44,9 +44,9 @@ import { renderError, ToolAbortError } from "./tool-errors";
 
 /**
  * Discoverable built-ins that stay top-level even when tool commands are
- * active: `todo` feeds the todo prelude/prewalk machinery, `ask` is the
- * model's user-interaction affordance, `grep` is the redirect target of the
- * bash interceptor rules, and `web_search` is invoked directly by most models,
+ * active: `todo` feeds the todo prelude/prewalk machinery, `ask` and
+ * `propose_session` are user-interaction tools, `grep` is the redirect target
+ * of the bash interceptor rules, and `web_search` is invoked directly by most models,
  * so hiding it behind a shell command makes it unreachable in practice
  * (issue #5973). `yield` terminates structured subagent runs and must stay
  * directly callable.
@@ -55,6 +55,7 @@ export const TOOL_COMMAND_KEEP_TOP_LEVEL: Record<string, true> = {
 	todo: true,
 	yield: true,
 	ask: true,
+	propose_session: true,
 	grep: true,
 	web_search: true,
 };

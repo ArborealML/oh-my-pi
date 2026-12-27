@@ -209,7 +209,7 @@ interface ImagePasteSink {
 	attachAudio?(path: string): Promise<void>;
 }
 
-/** An image paste's hold on later input, until the paste is in the draft (`InputController#trackImagePaste`). */
+/** A paste's hold on later input, until the paste is in the draft (`InputController#trackPaste`). */
 interface PasteHold {
 	/** Let input through before the paste settles: its chip is in the draft. */
 	release(): void;
@@ -418,17 +418,15 @@ export class InputController {
 	// submission disarms it; a session switch invalidates it, so a word armed in
 	// one session can never run on a single Enter in another.
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
-	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
-	#imagePastes = 0;
-	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
-	readonly #imagePasteAborts = new Set<AbortController>();
+	/** Pastes holding later input while they land. Esc or Ctrl+C cancels these pastes. */
+	readonly #pasteAborts = new Set<AbortController>();
 	#secretPastes = 0;
 	#copiedRichText:
 		| { text: string; richText: readonly RichTextPart[]; images?: readonly (ImageContent | undefined)[] }
 		| undefined;
 	#invalidateSecretsAutocomplete: (() => void) | undefined;
 	/**
-	 * Keys and pastes that arrived while an image paste was not yet in the draft, or while a
+	 * Keys and pastes that arrived while a paste was not yet in the draft, or while a
 	 * submission waits for the draft's attachments, replayed in order once they are. A completed
 	 * enhanced (OSC 5522) paste waits here as its handover, in arrival order with the keys.
 	 */
@@ -1088,7 +1086,7 @@ export class InputController {
 			pastedPaths[0].startsWith(APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT)
 		) {
 			const pastedPath = pastedPaths[0];
-			void this.#trackImagePaste(async () => {
+			void this.#trackPaste(async () => {
 				const text = await this.#recoverStagedRtfdText(pastedPath);
 				this.#pasteIntoComposer(text ?? content);
 			});
@@ -1102,17 +1100,17 @@ export class InputController {
 	}
 
 	/**
-	 * Holds key and paste input while an image paste is not yet in the draft (see
-	 * {@link #trackImagePaste}), and while a submission waits for the draft's attachments.
+	 * Holds key and paste input while a paste is not yet in the draft (see
+	 * {@link #trackPaste}), and while a submission waits for the draft's attachments.
 	 */
 	readonly #holdInput = (event: InputEvent): boolean => {
 		if (event.type !== "key" && event.type !== "paste") return false;
-		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
+		if (this.#pasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
 			const id = event.key.id;
 			if (id === "escape" || id === "ctrl+c") {
 				// Cancels the pastes that hold input: unloaded paths land as text, and held input
 				// (keys, bracketed and enhanced pastes alike) resumes.
-				for (const abort of this.#imagePasteAborts) abort.abort();
+				for (const abort of this.#pasteAborts) abort.abort();
 				return true;
 			}
 		}
@@ -1149,36 +1147,31 @@ export class InputController {
 		if (this.#secretPastes > 0 && this.#hookDialogFocused()) return false;
 		if (
 			this.#secretPastes === 0 &&
-			this.#imagePastes === 0 &&
+			this.#pasteAborts.size === 0 &&
 			!composer.waitingForAttachments() &&
 			this.#heldInput.length === 0
 		)
 			return false;
 		this.#heldInput.push(entry);
-		if (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length === 1) {
+		if (this.#secretPastes === 0 && this.#pasteAborts.size === 0 && this.#heldInput.length === 1) {
 			void composer.whenAttached().then(() => this.#replayHeldInput());
 		}
 		return true;
 	}
 
 	/**
-	 * Track an image paste: keys and pastes arriving before it settles, or before it releases its
-	 * hold (its chip is in the draft), are held and replayed in order afterwards, so an Enter typed
-	 * right after the paste submits with the image attached. Esc or Ctrl+C while it holds input
-	 * cancels it through `hold.signal` and releases the hold.
+	 * Track a clipboard or attachment paste. Replay later keys in order once its content (or loading
+	 * chip) is in the draft, so Enter typed right after the paste includes it. Pressing Esc
+	 * or Ctrl+C aborts `hold.signal` and releases the hold.
 	 */
-	#trackImagePaste<T>(paste: (hold: PasteHold) => Promise<T>): Promise<T> {
-		this.#imagePastes++;
-		let holding = true;
+	#trackPaste<T>(paste: (hold: PasteHold) => Promise<T>): Promise<T> {
 		const abort = new AbortController();
-		this.#imagePasteAborts.add(abort);
+		this.#pasteAborts.add(abort);
 		const hold: PasteHold = {
 			release: () => {
-				if (!holding) return;
-				holding = false;
-				this.#imagePasteAborts.delete(abort);
+				if (!this.#pasteAborts.delete(abort)) return;
 				// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
-				if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
+				if (this.#pasteAborts.size === 0) queueMicrotask(() => this.#replayHeldInput());
 			},
 			signal: abort.signal,
 		};
@@ -1189,12 +1182,12 @@ export class InputController {
 	}
 
 	/**
-	 * Replay held input through the hooks after the hold, then the focus path; a new image paste
+	 * Replay held input through the hooks after the hold, then the focus path; a new paste
 	 * holds the rest again, as does a submission that waits for the draft's attachments.
 	 */
 	#replayHeldInput(): void {
 		const composer = this.ctx.composer;
-		while (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length > 0) {
+		while (this.#secretPastes === 0 && this.#pasteAborts.size === 0 && this.#heldInput.length > 0) {
 			// A handover that holds the submission was queued before it, and so was everything ahead of it: that
 			// prefix goes first, as the submission waits for the handover. Later input waits for the submission.
 			const aheadOfSubmit = this.#handoverReservations.size > 0;
@@ -1562,7 +1555,7 @@ export class InputController {
 							? composer.reserveAttachments()
 							: undefined;
 					this.#afterHeldInput(
-						() => void this.#trackImagePaste(hold => this.#pasteClipboard(hold, clipboard)).finally(reserved),
+						() => void this.#trackPaste(hold => this.#pasteClipboard(hold, clipboard)).finally(reserved),
 					);
 					return true;
 				},
@@ -2405,6 +2398,19 @@ export class InputController {
 
 	get isDispatchingSubmission(): boolean {
 		return this.#submissionDispatches.size > 0;
+	}
+
+	/** Clipboard work, deferred keys and submissions that must finish before relinquishing the terminal. */
+	get hasPendingInput(): boolean {
+		return (
+			this.#pasteAborts.size > 0 ||
+			this.#secretPastes > 0 ||
+			this.#enhancedPaste?.isReadingClipboard === true ||
+			this.#heldInput.length > 0 ||
+			this.#pendingLargePaste !== undefined ||
+			this.ctx.composer.waitingForAttachments() ||
+			this.isDispatchingSubmission
+		);
 	}
 
 	/**
@@ -3814,7 +3820,7 @@ export class InputController {
 		// A Send click (which no input hold sees) waits for the paste's parts, as for its loading chips.
 		const reserved = destination === "composer" ? this.ctx.composer.reserveAttachments() : undefined;
 		// Later input waits while the images are checked, as it does for their loading chips.
-		await this.#trackImagePaste(async hold => {
+		await this.#trackPaste(async hold => {
 			// Only a page's own HTML holds placeholders; an omp or Tern copy's images are attachments.
 			const { parts, blank } =
 				parsed.richText === undefined ? await withoutBlankImages(parsed) : { parts: parsed, blank: 0 };
@@ -3883,7 +3889,7 @@ export class InputController {
 			if (this.ctx.session.sessionId !== sessionId) return;
 			await this.presentLargePasteMenu(content, lineCount);
 			// The composer that took the text, not whatever holds focus once the menu closes.
-			await this.#trackImagePaste(chips => {
+			await this.#trackPaste(chips => {
 				const sink = this.#editorImageSink(chips);
 				return Promise.all(
 					images.map(image => sink.attach(image, `Unsupported pasted image format: ${image.mimeType}`)),
@@ -3912,7 +3918,7 @@ export class InputController {
 		paste: (sink: ImagePasteSink) => Promise<unknown>,
 		{ holdUntilSettled: untilSettled = false } = {},
 	): Promise<void> {
-		return this.#trackImagePaste(hold =>
+		return this.#trackPaste(hold =>
 			this.#routeImagePaste(
 				paste,
 				untilSettled ? holdUntilSettled(hold) : hold,
@@ -4098,7 +4104,7 @@ export class InputController {
 	 * for it to be in the draft (an image's chip, loading). Settles once it is attached.
 	 */
 	handleImagePaste(): Promise<boolean> {
-		return this.#trackImagePaste(hold => this.#pasteClipboard(hold));
+		return this.#trackPaste(hold => this.#pasteClipboard(hold));
 	}
 
 	/** The clipboard's contents read now, for a paste placed later ({@link #pasteClipboard}). */
@@ -4236,16 +4242,19 @@ export class InputController {
 			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
 			return;
 		}
-		try {
-			const text = await this.clipboard.readText();
-			if (text) {
-				this.ctx.composer.insertText(text);
-			} else {
-				this.ctx.showStatus("No text in clipboard to paste raw");
+		await this.#trackPaste(async ({ signal }) => {
+			try {
+				const text = await this.clipboard.readText();
+				if (signal.aborted) return;
+				if (text) {
+					this.ctx.composer.insertText(text);
+				} else {
+					this.ctx.showStatus("No text in clipboard to paste raw");
+				}
+			} catch {
+				if (!signal.aborted) this.ctx.showStatus("Failed to paste raw text from clipboard");
 			}
-		} catch {
-			this.ctx.showStatus("Failed to paste raw text from clipboard");
-		}
+		});
 	}
 
 	/**

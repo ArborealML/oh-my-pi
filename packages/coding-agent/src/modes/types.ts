@@ -385,12 +385,13 @@ export interface InteractiveModeInitOptions {
 	clearInitialTerminalHistory?: boolean;
 	/** Opt into hosting when the caller owns outer startup readiness and shutdown. */
 	autoStartCollab?: boolean;
-	companion?: { token: string; port: string | undefined };
+	/** Only environment credentials need forwarding to a verified replacement; profile credentials reload there. */
+	companion?: { token: string; port: string | undefined; fromEnvironment?: true };
 	companionReady?: () => void;
 	/** Only the exact session initialized by the managed launch can be closed from Companion. */
 	companionManaged?: () => boolean;
-	/** Arm a restart of the exact managed journal before shutting down. Throws if it cannot be armed. */
-	companionRestart?: () => void;
+	/** Arm a restart of the exact managed journal. Throws if it or the requested installation cannot be verified. */
+	companionRestart?: (upgrade?: string, restore?: boolean) => void;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
 	/** Host-owned work that can wait until the live composer has had time to handle input. */
