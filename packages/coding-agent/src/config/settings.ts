@@ -13,6 +13,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { type GeneratedProvider, getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -34,11 +35,12 @@ import {
 import { pollFile } from "@oh-my-pi/pi-natives/file-poll";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { JSONC, YAML } from "bun";
+import type { CompanionSettingEntry, CompanionSettingsSnapshot, CompanionSettingValue } from "./companion-catalog";
+import { CompanionSettingsFiles, MAX_COMPANION_SETTINGS_BYTES } from "./companion-settings-files";
 import { configOverlayPaths, readConfigOverlay } from "./config-overlays";
 import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-roles";
-import { loadCapability } from "../discovery";
 import { AgentStorage, type AgentStorageApi } from "../session/agent-storage";
 import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction";
 import { writeFileAtomically } from "../utils/atomic-file";
@@ -174,7 +176,88 @@ type ProjectSettingsDiscovery = {
 	nativeModelRoles: unknown;
 	fileSettings: RawSettings;
 	warningsSeen: Set<string>;
+	quiet?: boolean;
 };
+
+interface CompanionSettingsScope {
+	profile: string;
+	cwd: string;
+	uid: bigint;
+	gid: bigint;
+	workspace: boolean;
+	context: string;
+	verify(): void;
+}
+
+interface CompanionSettingsEdit {
+	revision: string;
+	id: string;
+	value?: CompanionSettingValue;
+}
+
+type CompanionSettingsError = "invalid" | "stale" | "unavailable" | "readonly" | "failed";
+
+interface CompanionSettingsDocument {
+	path: string;
+	source: string | undefined;
+	raw: RawSettings;
+}
+
+interface CompanionSettingsLoad {
+	files: CompanionSettingsFiles;
+	global: CompanionSettingsDocument;
+	project: CompanionSettingsDocument | undefined;
+	json: CompanionSettingsDocument | undefined;
+	overlays: CompanionSettingsDocument[];
+}
+
+type CompanionSettingsProject = (
+	snapshot: CompanionSettingsSnapshot,
+	workspace: boolean,
+	unavailableReason?: string,
+) => CompanionSettingEntry[];
+
+type CompanionSettingsValidate = (
+	snapshot: CompanionSettingsSnapshot,
+	workspace: boolean,
+	id: string,
+	value: unknown,
+) => CompanionSettingsError | undefined;
+
+const COMPANION_LOCK_OPTIONS = { retries: 10, retryDelayMs: 50 };
+const COMPANION_LEGACY_REASON = "Open OMP locally to migrate the profile settings before using this view.";
+const COMPANION_UNSAFE_REASON = "The settings files are invalid or cannot be safely read from the approved location.";
+const COMPANION_EDIT_REASON = "Change this setting in OMP locally because its YAML uses an older or unsupported form.";
+
+class CompanionSettingsLegacy extends Error {}
+class CompanionSettingsStale extends Error {}
+
+function companionSettingsMapping(raw: unknown): RawSettings {
+	if (raw === null || raw === undefined) return {};
+	if (!isRecord(raw)) throw new Error("Settings must be a mapping");
+	return raw;
+}
+
+function companionSettingsDocument(
+	files: CompanionSettingsFiles,
+	file: string,
+	json = false,
+): CompanionSettingsDocument {
+	const source = files.text(file);
+	const parsed: unknown = source?.trim() ? (json ? JSON.parse(source) : YAML.parse(source)) : undefined;
+	return { path: file, source, raw: companionSettingsMapping(parsed) };
+}
+
+function companionEditablePath(raw: RawSettings, segments: readonly string[]): boolean {
+	let parent = raw;
+	for (const segment of segments.slice(0, -1)) {
+		if (!Object.hasOwn(parent, segment)) return true;
+		const value = parent[segment];
+		if (!isRecord(value)) return false;
+		parent = value;
+	}
+	return true;
+}
 
 /** `strict` rejects on any unreadable layer; `keep-last-good` keeps each failed layer's previous value. */
 type PersistedReloadMode = "strict" | "keep-last-good";
@@ -444,22 +527,28 @@ function settingsGroupOnlyPrefixes(): Readonly<Record<string, true>> {
  * unknown keys, and well-formed nested objects pass through unchanged.
  */
 export function dropSettingsGroupShadows(data: RawSettings, sourcePath: string, basePrefix = ""): RawSettings {
+	return filterSettingsGroupShadows(data, sourcePath, basePrefix);
+}
+
+function filterSettingsGroupShadows(data: RawSettings, sourcePath: string | undefined, basePrefix = ""): RawSettings {
 	const result: RawSettings = {};
 	for (const key of Object.keys(data)) {
 		const value = data[key];
 		const path = basePrefix === "" ? key : `${basePrefix}.${key}`;
 		if (!Object.hasOwn(settingsGroupOnlyPrefixes(), path)) {
-			result[key] = value;
+			setOwn(result, key, value);
 			continue;
 		}
 		if (typeof value !== "object" || value === null || Array.isArray(value)) {
-			logger.warn("Settings: ignoring project setting that would shadow a settings group", {
-				setting: path,
-				source: sourcePath,
-			});
+			if (sourcePath !== undefined) {
+				logger.warn("Settings: ignoring project setting that would shadow a settings group", {
+					setting: path,
+					source: sourcePath,
+				});
+			}
 			continue;
 		}
-		result[key] = dropSettingsGroupShadows(value as RawSettings, sourcePath, path);
+		setOwn(result, key, filterSettingsGroupShadows(value as RawSettings, sourcePath, path));
 	}
 	return result;
 }
@@ -1030,6 +1119,273 @@ export class Settings {
 	 */
 	static loadReadOnly(options: SettingsOptions = {}): Promise<Settings> {
 		return Promise.try(() => new Settings({ ...options, readOnly: true }).#loadReadOnly());
+	}
+
+	/** Read or compare-and-set one managed setting without initializing regular settings or discovery. */
+	static async companionSettings(
+		scope: CompanionSettingsScope,
+		edit: CompanionSettingsEdit | undefined,
+		projectEntries: CompanionSettingsProject,
+		validate: CompanionSettingsValidate,
+	): Promise<{ revision: string; entries: CompanionSettingEntry[] } | { error: CompanionSettingsError }> {
+		const read = () => {
+			let load: CompanionSettingsLoad | undefined;
+			let target: CompanionSettingsDocument | undefined;
+			let snapshot: CompanionSettingsSnapshot;
+			let unavailableReason: string | undefined;
+			try {
+				scope.verify();
+				load = Settings.#readCompanionSettings(scope);
+				target = load.project ?? load.global;
+				snapshot = Settings.#companionSettingsSnapshot(scope, load, target);
+				scope.verify();
+				if (!load.files.unchanged()) throw new Error("Settings changed during read");
+			} catch (error) {
+				load = undefined;
+				target = undefined;
+				unavailableReason =
+					error instanceof CompanionSettingsLegacy ? COMPANION_LEGACY_REASON : COMPANION_UNSAFE_REASON;
+				snapshot = { get: () => undefined, source: () => "unavailable" };
+			}
+			const entries = projectEntries(snapshot, scope.workspace, unavailableReason);
+			const revision = Bun.CryptoHasher.hash(
+				"sha256",
+				JSON.stringify([scope.context, scope.workspace, [...(load?.files.revisionInputs() ?? [])], entries]),
+				"hex",
+			);
+			return { load, target, snapshot, revision, entries };
+		};
+		const initial = read();
+		if (!edit) return { revision: initial.revision, entries: initial.entries };
+		const check = (current: typeof initial): CompanionSettingsError | undefined => {
+			if (current.revision !== edit.revision) return "stale";
+			if (!current.load || !current.target) return "unavailable";
+			return validate(current.snapshot, scope.workspace, edit.id, edit.value);
+		};
+		const firstError = check(initial);
+		if (firstError) return { error: firstError };
+		if (!initial.target || !initial.load) return { error: "unavailable" };
+		const initialTarget = initial.target;
+		const initialFiles = initial.load.files;
+		const globalPath = initial.load.global.path;
+		const setting = lookupSetting(edit.id);
+		if (!setting) return { error: "invalid" };
+		const segments = setting.segments;
+		const value =
+			edit.value !== undefined && setting.definition.normalize
+				? setting.definition.normalize(edit.value)
+				: edit.value;
+		if (value !== undefined) setting.assertWritable(value);
+		// A reset of an absent key needs neither a lock file nor a project directory.
+		if (value === undefined && getByPath(initialTarget.raw, segments) === undefined) {
+			return { revision: initial.revision, entries: initial.entries };
+		}
+		const commit = async () => {
+			const current = read();
+			const error = check(current);
+			if (error) return { error };
+			const { target, load } = current;
+			if (!target || !load || target.path !== initialTarget.path || load.global.path !== globalPath) {
+				return { error: "stale" } as const;
+			}
+			if (Object.is(getByPath(target.raw, segments), value)) {
+				return { revision: current.revision, entries: current.entries };
+			}
+			const raw = { ...target.raw };
+			if (value === undefined) deleteByPath(raw, segments);
+			else setByPath(raw, segments, value, { copyParents: true });
+			const content = reconcileYamlConfig(target.path, target.source ?? "", raw, { requireRoundTrip: true });
+			if (Buffer.byteLength(content) > MAX_COMPANION_SETTINGS_BYTES) return { error: "invalid" } as const;
+			try {
+				const candidate = Settings.#companionSettingsView(scope, load, { ...target, raw, source: content });
+				candidate.#validateAll(undefined, undefined, { warn: false });
+			} catch {
+				// Validation errors can quote a value that was previously masked. Never log or return them.
+				return { error: "invalid" } as const;
+			}
+			const assertCurrent = () => {
+				try {
+					scope.verify();
+					if (load.files.unchanged()) return;
+				} catch {
+					// The approved directories or observed files can no longer be verified.
+				}
+				throw new CompanionSettingsStale();
+			};
+			try {
+				assertCurrent();
+				await writeFileAtomically(target.path, content, undefined, assertCurrent);
+			} catch (error) {
+				if (error instanceof CompanionSettingsStale) return { error: "stale" } as const;
+				throw error;
+			}
+			const updated = read();
+			return { revision: updated.revision, entries: updated.entries };
+		};
+		initialFiles.assertLockTarget(globalPath);
+		return withFileLock(
+			globalPath,
+			async () => {
+				if (!scope.workspace) return commit();
+				// Global updates can change workspace inheritance and conditionals. Serialize
+				// workspace edits behind the same global lock before taking the project lock.
+				scope.verify();
+				if (!initialFiles.unchanged()) return { error: "stale" };
+				const dir = path.dirname(initialTarget.path);
+				await fs.promises.mkdir(dir, { mode: 0o700, recursive: true });
+				const files = new CompanionSettingsFiles(scope.uid, scope.gid);
+				files.directory(dir);
+				files.assertLockTarget(initialTarget.path);
+				return withFileLock(initialTarget.path, commit, COMPANION_LOCK_OPTIONS);
+			},
+			COMPANION_LOCK_OPTIONS,
+		);
+	}
+
+	static #readCompanionSettings(scope: CompanionSettingsScope): CompanionSettingsLoad {
+		const files = new CompanionSettingsFiles(scope.uid, scope.gid);
+		const first = path.join(scope.profile, MAIN_CONFIG_FILENAMES[0]);
+		let global = companionSettingsDocument(files, first);
+		if (global.source === undefined) {
+			const alternate = companionSettingsDocument(files, path.join(scope.profile, MAIN_CONFIG_FILENAMES[1]));
+			if (alternate.source !== undefined) {
+				global = alternate;
+			} else {
+				const legacy = files.text(path.join(scope.profile, "settings.json"));
+				if (
+					(legacy?.trim() && Object.keys(companionSettingsMapping(JSONC.parse(legacy))).length > 0) ||
+					files.hasLegacyDatabaseSettings(getAgentDbPath(scope.profile))
+				) {
+					throw new CompanionSettingsLegacy();
+				}
+			}
+		}
+		let project: CompanionSettingsDocument | undefined;
+		let json: CompanionSettingsDocument | undefined;
+		if (scope.workspace) {
+			const dir = getProjectAgentDir(scope.cwd);
+			// Home is the user scope, never an OMP project settings source.
+			if (scope.cwd === os.homedir() || dir === scope.profile) throw new Error("Not a project settings scope");
+			files.directory(dir);
+			project = companionSettingsDocument(files, path.join(dir, "config.yml"));
+			json = companionSettingsDocument(files, path.join(dir, "settings.json"), true);
+		}
+		const overlays = configOverlayPaths(scope.cwd).map(file => {
+			if (!pathIsWithinLexical(scope.profile, file) && !pathIsWithinLexical(scope.cwd, file)) {
+				throw new Error("Settings overlay is outside the approved scope");
+			}
+			const doc =
+				file === global.path ? global : file === project?.path ? project : companionSettingsDocument(files, file);
+			if (doc.source === undefined) throw new Error("Missing settings overlay");
+			return doc;
+		});
+		return { files, global, project, json, overlays };
+	}
+
+	static #companionSettingsView(
+		scope: CompanionSettingsScope,
+		load: CompanionSettingsLoad,
+		replacement?: CompanionSettingsDocument,
+	): Settings {
+		const view = new Settings({ agentDir: scope.profile, cwd: scope.cwd, readOnly: true }, { projection: true });
+		const migrate = (raw: RawSettings) => view.#migrateRawSettings(structuredClone(raw), false);
+		const select = (doc: CompanionSettingsDocument) => (replacement?.path === doc.path ? replacement : doc);
+		view.#global = migrate(select(load.global).raw);
+		const overlays = load.overlays.map(doc => ({
+			path: doc.path,
+			settings: doc.path === load.global.path ? view.#global : migrate(select(doc).raw),
+		}));
+		view.#configOverlay = view.#mergeConfigOverlays(overlays, view.#global, load.global.path).settings;
+		if (load.project) {
+			const project = select(load.project);
+			const fileSettings = migrate(project.raw);
+			const items: SettingsCapabilityItem[] = [];
+			for (const doc of [load.json, project]) {
+				if (!doc || doc.source === undefined) continue;
+				items.push({
+					path: doc.path,
+					data: doc.raw,
+					level: "project",
+					_source: { path: doc.path, provider: "native", providerName: "OMP", level: "project" },
+				});
+			}
+			view.#project = view.#resolveProjectRead(
+				{
+					cwd: scope.cwd,
+					quarantineInvalid: false,
+					items,
+					nativeModelRoles: getByPath(fileSettings, ["modelRoles"]),
+					fileSettings,
+					warningsSeen: new Set(),
+					quiet: true,
+				},
+				view.#ownLayers(),
+			).settings;
+		}
+		view.#remerge();
+		return view;
+	}
+
+	static #companionSettingsSnapshot(
+		scope: CompanionSettingsScope,
+		load: CompanionSettingsLoad,
+		target: CompanionSettingsDocument,
+	): CompanionSettingsSnapshot {
+		const view = Settings.#companionSettingsView(scope, load);
+		const migrate = (raw: RawSettings) => view.#migrateRawSettings(structuredClone(raw), false);
+		const saved = scope.workspace ? migrate(target.raw) : view.#global;
+		const effective = (settings: Settings, setting: AnySetting) => {
+			const raw = settings.rawValue(setting);
+			const env = setting.envValue();
+			if (
+				env !== undefined &&
+				(!setting.envFallback ||
+					(setting.envFallback === true
+						? !settings.isConfigured(setting)
+						: raw === undefined || (typeof raw === "string" && raw.trim() === "")))
+			) {
+				return { value: env, source: "env" };
+			}
+			return raw !== undefined && setting.accepts(raw)
+				? { value: raw, source: settings.getProvenance(setting) }
+				: { value: setting.default, source: "default" };
+		};
+		return {
+			get(id, layer) {
+				const setting = lookupSetting(id);
+				if (!setting) return undefined;
+				if (layer === "saved") return getByPath(saved, setting.segments);
+				if (layer === "inherited" && getByPath(target.raw, setting.segments) !== undefined) {
+					const raw = { ...target.raw };
+					deleteByPath(raw, setting.segments);
+					return effective(Settings.#companionSettingsView(scope, load, { ...target, raw }), setting).value;
+				}
+				return effective(view, setting).value;
+			},
+			source(id) {
+				const setting = lookupSetting(id);
+				return setting ? effective(view, setting).source : "unavailable";
+			},
+			editReason(id: string) {
+				const setting = lookupSetting(id);
+				if (!setting) return undefined;
+				const segments = setting.segments;
+				const raw = getByPath(target.raw, segments);
+				const canonical = getByPath(saved, segments);
+				if ((raw !== null && typeof raw === "object") || !companionEditablePath(target.raw, segments)) {
+					return COMPANION_EDIT_REASON;
+				}
+				// Aliased values may be displayed but reset must not silently leave
+				// the old spelling in effect after a native reload.
+				if (!Bun.deepEquals(raw, canonical)) return COMPANION_EDIT_REASON;
+				if (raw !== undefined) {
+					const deleted = { ...target.raw };
+					deleteByPath(deleted, segments);
+					if (getByPath(migrate(deleted), segments) !== undefined) return COMPANION_EDIT_REASON;
+				}
+				return undefined;
+			},
+		};
 	}
 
 	/**
@@ -3131,6 +3487,8 @@ export class Settings {
 		let rejectedWarnings: string[] | undefined;
 		let warningsSeen = this.#projectSettingsWarningsSeen;
 		try {
+			// Provider registration belongs to normal discovery, not the managed settings endpoint.
+			const { loadCapability } = await import("../discovery");
 			const result = await loadCapability(settingsCapability.id, {
 				cwd: discoveryCwd,
 				includeDisabledProviders: true,
@@ -3185,12 +3543,13 @@ export class Settings {
 	 * over `layers` with the merged project; the read itself runs without waiting for them.
 	 */
 	#resolveProjectRead(read: ProjectSettingsDiscovery, layers: Omit<OwnLayers, "project">): ProjectSettingsReadResult {
-		let project = this.#mergeProjectItems(read.items, read.nativeModelRoles);
+		let project = this.#mergeProjectItems(read.items, read.nativeModelRoles, read.quiet);
 		const disabled = this.#disabledProviderIds({ ...layers, project: project.settings }, read.cwd);
 		if (read.items.some(item => disabled.has(item._source.provider))) {
 			const filtered = this.#mergeProjectItems(
 				read.items.filter(item => !disabled.has(item._source.provider)),
 				read.nativeModelRoles,
+				read.quiet,
 			);
 			const projectSwitch = getByPath(project.settings, cfgDisabledProviders.segments);
 			if (projectSwitch !== undefined) {
@@ -3228,12 +3587,13 @@ export class Settings {
 	#mergeProjectItems(
 		items: readonly SettingsCapabilityItem[],
 		nativeModelRoles: unknown,
+		quiet = false,
 	): { settings: RawSettings; sourcePaths: string[]; shellPathSource: string | undefined } {
 		let settings: RawSettings = {};
 		const sourcePaths: string[] = [];
 		let shellPathSource: string | undefined;
 		for (const item of items) {
-			settings = this.#deepMerge(settings, dropSettingsGroupShadows(item.data as RawSettings, item.path), {
+			settings = this.#deepMerge(settings, filterSettingsGroupShadows(item.data, quiet ? undefined : item.path), {
 				arrays: "combine",
 			});
 			sourcePaths.push(item.path);
@@ -4854,11 +5214,17 @@ export class Settings {
 	 * Checks every value configured in `merged` (path-scoped entries resolved for `cwd`) against its
 	 * definition: `validate` throws, unknown `items` warn. Defaults to the live layers.
 	 */
-	#validateAll(merged: RawSettings = this.#mergedView(), cwd: string = this.#cwd): void {
+	#validateAll(
+		merged: RawSettings = this.#mergedView(),
+		cwd: string = this.#cwd,
+		{ warn = true }: { warn?: boolean } = {},
+	): void {
 		for (const setting of allSettings()) {
 			const raw = getByPath(merged, setting.segments);
 			if (raw !== undefined && raw !== null) setting.checkRaw(raw);
-			setting.checkConfigured(this, configuredValue(merged, setting, cwd));
+			const configured = configuredValue(merged, setting, cwd);
+			if (warn) setting.checkConfigured(this, configured);
+			else setting.definition.validate?.(configured);
 		}
 	}
 

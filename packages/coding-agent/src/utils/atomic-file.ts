@@ -86,8 +86,16 @@ async function replaceAfterWindowsRenameFailure(
  * The staged file is created with `mode` (0600 by default) and published with
  * that mode, so the destination stays readable only by its owner even when it
  * carries a secret.
+ *
+ * A guarded publication runs `beforePublish` after staging and aborts if it
+ * throws. It attempts one synchronous rename immediately after the check.
  */
-export async function writeFileAtomically(filePath: string, content: string, mode: number = 0o600): Promise<void> {
+export async function writeFileAtomically(
+	filePath: string,
+	content: string,
+	mode: number = 0o600,
+	beforePublish?: () => void,
+): Promise<void> {
 	const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 	let removeTemp = false;
 	try {
@@ -101,7 +109,12 @@ export async function writeFileAtomically(filePath: string, content: string, mod
 		}
 		// The umask narrows the mode passed to open(); restore it explicitly.
 		await fs.promises.chmod(tempPath, mode);
-		await replaceFileAtomically(tempPath, filePath);
+		if (beforePublish) {
+			beforePublish();
+			fs.renameSync(tempPath, filePath);
+		} else {
+			await replaceFileAtomically(tempPath, filePath);
+		}
 		removeTemp = false;
 	} finally {
 		if (removeTemp) {

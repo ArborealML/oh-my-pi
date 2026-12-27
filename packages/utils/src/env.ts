@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
-import { homeDir, launchProjectDir } from "./dotenv-pin";
+import { homeDir, launchProjectDir, startupDotenvReader } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -265,9 +265,15 @@ export function getDotenvEnvValues(
  * `OMP_` variables to their `PI_` aliases.
  */
 export function parseEnvFile(filePath: string): Record<string, string> {
+	return parseDotenv(filePath, undefined);
+}
+
+function parseDotenv(filePath: string, read: typeof startupDotenvReader): Record<string, string> {
+	// Managed reads must propagate refusal rather than treating it as an absent override.
+	const checked = read?.(filePath);
 	const result: Record<string, string> = {};
 	try {
-		const parsed = parseEnv(fs.readFileSync(filePath, "utf-8"));
+		const parsed = parseEnv(read ? (checked ?? "") : fs.readFileSync(filePath, "utf-8"));
 		for (const key in parsed) {
 			const value = parsed[key];
 			if (value !== undefined && isValidEnvName(key) && isSafeEnvValue(value)) result[key] = value;
@@ -287,10 +293,10 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 }
 
 // Eagerly parse the user's $HOME/.env and the launch project's .env
-const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
-const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
-const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
-const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
+const homeEnv = parseDotenv(path.join(homeDir, ".env"), startupDotenvReader);
+const piEnv = parseDotenv(path.join(getConfigRootDir(), ".env"), startupDotenvReader);
+const agentEnv = parseDotenv(path.join(getAgentDir(), ".env"), startupDotenvReader);
+const projectEnv = parseDotenv(path.join(launchProjectDir, ".env"), startupDotenvReader);
 
 for (const key of Object.keys(Bun.env)) {
 	const value = Bun.env[key];

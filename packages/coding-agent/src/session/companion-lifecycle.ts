@@ -1049,6 +1049,56 @@ async function launch(ctx: Context, request: LaunchRequest): Promise<string> {
 
 /** Private built-CLI entry. Only the host supplies executable, profile, cwd and credentials. */
 export async function runCompanionLifecycle(args: string[], bootstrap: () => Promise<void>): Promise<void> {
+	if (args.length === 1 && args[0] === "settings") {
+		// The settings branch never imports or boots the session runtime.
+		const { runCompanionSettings } = await import("./companion-settings");
+		return runCompanionSettings(workspace => {
+			const profile = process.env.OMP_COMPANION_MANAGED_PROFILE ?? "";
+			const cwd = process.env.OMP_COMPANION_MANAGED_CWD ?? "";
+			const context = process.env.OMP_COMPANION_MANAGED_CONTEXT ?? "";
+			if (
+				!process.getuid ||
+				!process.getgid ||
+				!path.isAbsolute(profile) ||
+				!path.isAbsolute(cwd) ||
+				(workspace ? profile === cwd : profile !== cwd) ||
+				process.env.PI_CODING_AGENT_DIR !== profile
+			) {
+				throw new Error("Invalid managed settings scope");
+			}
+			const uid = BigInt(process.getuid());
+			const gid = BigInt(process.getgid());
+			const verifyDirectories = () => {
+				const profileStat = canonicalDirectory(profile);
+				const cwdStat = workspace ? canonicalDirectory(cwd) : profileStat;
+				const identity = `${profileStat.dev}:${profileStat.ino}:${cwdStat.dev}:${cwdStat.ino}`;
+				if (
+					process.cwd() !== cwd ||
+					profileStat.uid !== uid ||
+					(profileStat.mode & 0o022n) !== 0n ||
+					cwdStat.uid !== uid ||
+					(cwdStat.mode & 0o002n) !== 0n ||
+					((cwdStat.mode & 0o020n) !== 0n && cwdStat.gid !== gid) ||
+					context !== identity
+				) {
+					throw new Error("Invalid managed settings scope");
+				}
+			};
+			verifyDirectories();
+			const profileName = profileOwningPath(profile);
+			if (profileName) setProfile(profileName);
+			else setAgentDir(profile);
+			setProjectDir(cwd);
+			const verify = () => {
+				verifyDirectories();
+				if (getAgentDir() !== profile || process.env.PI_CODING_AGENT_DIR !== profile) {
+					throw new Error("Invalid managed settings profile");
+				}
+			};
+			verify();
+			return { profile, cwd, uid, gid, context, verify };
+		});
+	}
 	if (args.length === 2 && args[1]) {
 		if (args[0] === "supervise") return supervise(args[1]);
 		if (args[0] === "terminal") return terminal(args[1], bootstrap);

@@ -94,7 +94,12 @@ function reconcile(source: string, target: Record<string, unknown>): string {
  * not round-trip (anchors, merge keys and other constructs the two YAML parsers read differently),
  * the whole file is serialized from `target`, losing its comments as it did before this existed.
  */
-export function reconcileYamlConfig(filePath: string, source: string, target: Record<string, unknown>): string {
+export function reconcileYamlConfig(
+	filePath: string,
+	source: string,
+	target: Record<string, unknown>,
+	{ requireRoundTrip = false }: { requireRoundTrip?: boolean } = {},
+): string {
 	if (source.trim() === "") return stringifyYamlConfig(target);
 	let reason: string;
 	try {
@@ -105,6 +110,7 @@ export function reconcileYamlConfig(filePath: string, source: string, target: Re
 	} catch (error) {
 		reason = String(error);
 	}
+	if (requireRoundTrip) throw new Error("Config could not be edited without rewriting unrelated YAML");
 	logger.warn("Settings: rewrote config without preserving its comments", { path: filePath, reason });
 	return stringifyYamlConfig(target);
 }
