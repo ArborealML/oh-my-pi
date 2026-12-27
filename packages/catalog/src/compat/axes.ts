@@ -544,6 +544,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"hosted-image": { key: "hostedImage", set: "catalog", shape: "scalar", values: [true, false] },
 	/** How the model line bills an input image; shape and formulas in `./image-tokenization`. */
 	"image-tokenization": { key: "imageTokenization", set: "catalog", shape: "object" },
+	/** Deployment-specific rules keyed by the exact model id, including punctuation. */
+	"image-tokenization-by-model": {
+		key: "imageTokenizationByModel",
+		set: "catalog",
+		shape: "object",
+		verbatimKeys: true,
+	},
 	/**
 	 * Most images one request may carry, documents included where the host
 	 * counts them. Unassigned: unknown host, held to a conservative floor.

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import {
 	deliveredImageSize,
 	type ImageTokenization,
@@ -271,6 +272,37 @@ describe("deliveredImageSize", () => {
 		expect(deliveredImageSize(rule, size)).toBeUndefined();
 		expect(imageTokens(rule, size)).toBe(1120);
 	});
+});
+
+it("prices the reader's deployed grid, including cropped frames and model changes", () => {
+	const provider = "test-local-grid";
+	const grid = { provider, id: "reader-v1.2_a", api: "openai-completions" };
+	const original = resolveImageTokenization(grid);
+	setRuntimeProviderRule(provider, {
+		"image-tokenization-by-model": {
+			[grid.id]: { regime: "qwen-grid", minCells: 64, maxCells: 4096, verified: true },
+			second: { regime: "pixtral-grid", maxEdge: 1540, verified: true },
+			third: { ...DEEPSEEK_PATCH, separatorTokens: 1 },
+		},
+	});
+	try {
+		const qwen = resolveImageTokenization(grid)!;
+		expect(imageTokens(qwen, { width: 896, height: 880 })).toBe(786);
+		expect(imageTokens(qwen, { width: 896, height: 384 })).toBe(338);
+		expect(imageTokens(qwen, { width: 32, height: 32 })).toBe(66);
+		expect(imageTokens(qwen, { width: 4096, height: 4096 })).toBe(4098);
+		const pixtral = resolveImageTokenization({ ...grid, id: "second" })!;
+		expect(imageTokens(pixtral, { width: 700, height: 682 })).toBe(650);
+		expect(imageTokens(pixtral, { width: 1568, height: 1568 })).toBe(3080);
+		expect(deliveredImageSize(pixtral, { width: 2800, height: 1400 })).toEqual({ width: 1540, height: 784 });
+		const deepseek = resolveImageTokenization({ ...grid, id: "third" })!;
+		expect(imageTokens(deepseek, { width: 1092, height: 1092 })).toBe(705);
+		expect(imageTokens(deepseek, { width: 1092, height: 384 })).toBe(273);
+		expect(imageTokens(deepseek, { width: 1, height: 8192 })).toBe(1025);
+		expect(resolveImageTokenization({ ...grid, id: "unmeasured" })).toEqual(original);
+	} finally {
+		setRuntimeProviderRule(provider, undefined);
+	}
 });
 
 function isPositiveNumber(value: unknown): boolean {

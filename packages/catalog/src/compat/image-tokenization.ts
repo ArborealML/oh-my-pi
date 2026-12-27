@@ -47,6 +47,8 @@ export interface DeepSeekPatchTokenization {
 	maxTokens: number;
 	/** Smaller images are upscaled to this pixel area. */
 	minPixels: number;
+	/** Extra tokens the serving template inserts between image and text blocks, outside the grid cap. */
+	separatorTokens?: number;
 }
 
 /** One model line's image billing rule: the vendor formula and its per-model numbers. */
@@ -55,6 +57,10 @@ export type ImageTokenization = (
 	/** Anthropic 28px patches, resized to fit a padded-edge limit and a visual-token budget. */
 	| { regime: "anthropic-patch"; maxEdge: number; maxTokens: number }
 	| DeepSeekPatchTokenization
+	/** Qwen's smart-resized 32px grid, enclosed by image start/end markers. */
+	| { regime: "qwen-grid"; minCells: number; maxCells: number }
+	/** Pixtral's 28px grid, including one break or end token per row. */
+	| { regime: "pixtral-grid"; maxEdge: number }
 	/** A fixed per-image budget regardless of pixels (Gemini 3 `media_resolution`). */
 	| { regime: "fixed"; tokens: number }
 ) & {
@@ -71,6 +77,8 @@ function isImageTokenization(value: unknown): value is ImageTokenization {
 		(value.regime === "openai-patch" ||
 			value.regime === "anthropic-patch" ||
 			value.regime === "deepseek-patch" ||
+			value.regime === "qwen-grid" ||
+			value.regime === "pixtral-grid" ||
 			value.regime === "fixed")
 	);
 }
@@ -111,7 +119,11 @@ function resolveImageAxes(target: ImageTokenizationTarget): Record<string, unkno
  * unregistered API).
  */
 export function resolveImageTokenization(target: ImageTokenizationTarget): ImageTokenization | undefined {
-	const rule = resolveImageAxes(target).imageTokenization;
+	const { imageTokenization: rule, imageTokenizationByModel: overrides } = resolveImageAxes(target);
+	if (target.id && isRecord(overrides) && Object.hasOwn(overrides, target.id)) {
+		const override = overrides[target.id];
+		if (isImageTokenization(override)) return override;
+	}
 	return isImageTokenization(rule) ? rule : undefined;
 }
 
@@ -275,6 +287,27 @@ function deepseekResize(size: ImageSize, rule: DeepSeekPatchTokenization): Image
 	};
 }
 
+function qwenResize({ width, height }: ImageSize, minCells: number, maxCells: number): ImageSize {
+	let cols = Math.max(1, roundTiesToEven(width / 32));
+	let rows = Math.max(1, roundTiesToEven(height / 32));
+	if (cols * rows > maxCells) {
+		const scale = Math.sqrt((width * height) / maxCells);
+		cols = Math.max(1, Math.floor(width / scale));
+		rows = Math.max(1, Math.floor(height / scale));
+	} else if (cols * rows < minCells) {
+		const scale = Math.sqrt(minCells / (width * height));
+		cols = Math.ceil(width * scale);
+		rows = Math.ceil(height * scale);
+	}
+	return { width: cols * 32, height: rows * 32 };
+}
+
+function pixtralResize({ width, height }: ImageSize, maxEdge: number): ImageSize {
+	const scale = Math.max(1, width / maxEdge, height / maxEdge);
+	const extent = (side: number) => Math.max(1, Math.ceil(Math.round(side / scale) / 28)) * 28;
+	return { width: extent(width), height: extent(height) };
+}
+
 /** Billed input tokens for one image of `size` under `rule`; only `openai-patch` reads `detail`. */
 export function imageTokens(rule: ImageTokenization, size: ImageSize, detail?: ImageDetail): number {
 	switch (rule.regime) {
@@ -287,7 +320,15 @@ export function imageTokens(rule: ImageTokenization, size: ImageSize, detail?: I
 			return anthropicPatches(width) * anthropicPatches(height);
 		}
 		case "deepseek-patch":
-			return deepseekGridTokens(deepseekResize(size, rule), rule);
+			return deepseekGridTokens(deepseekResize(size, rule), rule) + (rule.separatorTokens ?? 0);
+		case "qwen-grid": {
+			const { width, height } = qwenResize(size, rule.minCells, rule.maxCells);
+			return (width / 32) * (height / 32) + 2;
+		}
+		case "pixtral-grid": {
+			const { width, height } = pixtralResize(size, rule.maxEdge);
+			return (height / 28) * (width / 28 + 1);
+		}
 	}
 }
 
@@ -315,5 +356,9 @@ export function deliveredImageSize(
 			return anthropicResize(size, rule.maxEdge, rule.maxTokens);
 		case "deepseek-patch":
 			return deepseekResize(size, rule);
+		case "qwen-grid":
+			return qwenResize(size, rule.minCells, rule.maxCells);
+		case "pixtral-grid":
+			return pixtralResize(size, rule.maxEdge);
 	}
 }
