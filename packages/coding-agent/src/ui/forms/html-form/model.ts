@@ -16,7 +16,7 @@ import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { applyEdit, applyMaskedEdit } from "../../overlays/panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
-import { AtomDocument } from "../../composer/atom-doc";
+import { AtomDocument, type PositionedAtom } from "../../composer/atom-doc";
 import { compactImageAtoms } from "../../../atoms/transform";
 import { imageAttachmentSource } from "../../../utils/image-source";
 import { extractImagePastePathsFromText } from "../../../modes/view-model/prompt/custom-editor";
@@ -153,6 +153,39 @@ function emptyAnswer(field: FormField): FieldAnswer {
 		notes: new Map(),
 		noteDocuments: new Map(),
 	};
+}
+
+/** Reattach existing images to their unchanged labels only when both texts have an unambiguous match. */
+function preserveBoxImages(document: AtomDocument, text: string): AtomDocument | undefined {
+	let after = 0;
+	let originalAfter = 0;
+	let moved: PositionedAtom[] | undefined;
+	for (const [i, atom] of document.atoms.entries()) {
+		const from = text.indexOf(atom.label, after);
+		if (from < 0 || document.text.indexOf(atom.label, originalAfter) !== atom.from) return undefined;
+		after = from + atom.label.length;
+		originalAfter = atom.to;
+		if (from !== atom.from) {
+			moved ??= document.atoms.slice();
+			moved[i] = { ...atom, from, to: after };
+		}
+	}
+	// Matching from each end must find the same ordered ranges. Otherwise a marker could be ordinary text.
+	const atoms = moved ?? document.atoms;
+	let before = text.length;
+	let originalBefore = document.text.length;
+	for (let i = atoms.length - 1; i >= 0; i--) {
+		const atom = atoms[i]!;
+		const original = document.atoms[i]!;
+		if (
+			text.lastIndexOf(atom.label, before - atom.label.length) !== atom.from ||
+			document.text.lastIndexOf(atom.label, originalBefore - atom.label.length) !== original.from
+		)
+			return undefined;
+		before = atom.from;
+		originalBefore = original.from;
+	}
+	return new AtomDocument(text, atoms);
 }
 
 /** Serialize only owned atoms as attachment references, never text that happens to look like a chip. */
@@ -831,6 +864,21 @@ export class HtmlFormModel {
 		if (!box) return false;
 		this.#editBox(box, { text, cursor: text.length });
 		return true;
+	}
+
+	/** Replace the open box's text without removing or reassigning images from a plain-text editor. */
+	editBoxText(text: string): "applied" | "not-editable" | "image-markers-changed" {
+		const box = this.#activeBox();
+		if (!box) return "not-editable";
+		const document = this.#document(box);
+		if (document?.atoms.length) {
+			const next = preserveBoxImages(document, text);
+			if (!next) return "image-markers-changed";
+			this.#editBox(box, { document: next, cursor: text.length });
+		} else {
+			this.#editBox(box, { text, cursor: text.length });
+		}
+		return "applied";
 	}
 
 	/** Type `text` at the caret of the open box as it is, without {@link paste}'s attachment-path detection. */

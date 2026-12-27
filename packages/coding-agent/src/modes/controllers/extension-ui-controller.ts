@@ -1080,7 +1080,7 @@ export class ExtensionUiController {
 								};
 							})
 						: undefined;
-				const unmirror = publish && mirrorForm(publish, model, () => restart?.());
+				const unmirror = publish && mirrorForm(publish, model, media, () => restart?.());
 				return () => {
 					unmirror?.();
 					stopImagePaste?.();
@@ -1140,7 +1140,7 @@ export class ExtensionUiController {
 				focused => model.focused.set(focused),
 				() => swipeDeckKeyHints(model),
 			);
-			const unmirror = publish && mirrorDeck(publish, model, () => restart?.());
+			const unmirror = publish && mirrorDeck(publish, model, media, () => restart?.());
 			return () => {
 				unmirror?.();
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
@@ -2214,18 +2214,28 @@ export class ExtensionUiController {
 			try {
 				const companion = this.companion?.();
 				let pending: CompanionDialog | undefined;
+				let previousAnswer: CompanionDialog["answer"] | undefined;
 				const publish: PublishCompanionDialog = dialog => {
 					if (settled) return;
-					pending = dialog && {
-						...dialog,
-						humanWait: kind === "companion" ? false : dialog.humanWait,
-						answer: (index, text) => {
-							if (settled || signal?.aborted || this.ctx.shell.host?.inputAvailable === false) {
-								throw new Error("This dialog is no longer available.");
-							}
-							dialog.answer(index, text);
-						},
-					};
+					if (dialog) {
+						const { answer } = dialog;
+						// A media refresh keeps the same callback so the bridge can preserve the open decision.
+						const guardedAnswer: CompanionDialog["answer"] =
+							pending && answer === previousAnswer
+								? pending.answer
+								: (index, text) => {
+										if (settled || signal?.aborted || this.ctx.shell.host?.inputAvailable === false) {
+											throw new Error("This dialog is no longer available.");
+										}
+										answer(index, text);
+									};
+						pending = {
+							...dialog,
+							humanWait: kind === "companion" ? false : dialog.humanWait,
+							answer: guardedAnswer,
+						};
+					} else pending = undefined;
+					previousAnswer = dialog?.answer;
 					releaseCompanion?.update(pending);
 				};
 				if (companion && remote) {

@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { CompanionAlerts } from "../src/modes/companion-alerts";
@@ -6,12 +6,13 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import * as natives from "@oh-my-pi/pi-natives";
 import { type KeyEvent, signal, UiNode } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { completionsModel, deltaStream } from "../../ai/test/helpers/tai8";
-import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
+import { CompanionAgentChat, CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
 import type { CompanionControls, ControlAction, ControlState } from "../src/modes/companion-controls";
 import type { CompanionFile } from "../src/modes/companion-files";
@@ -39,7 +40,14 @@ interface StateFrame {
 		branch: string;
 		journalRevision?: string;
 		history: { before: [number, number]; positions: [number, number][] };
-		decision?: { id: string; options: string[]; wait?: string };
+		decision?: {
+			id: string;
+			title: string;
+			options: string[];
+			wait?: string;
+			input?: { value: string; multiline: boolean };
+			media?: { kind: string; label: string; source: string }[];
+		};
 		dialog?: { id: string; cols: number; lines: string[]; fallback?: "interactive" | "recovery" };
 		notice?: string;
 		compactionNotice?: string;
@@ -448,6 +456,53 @@ it("receipts an idle managed shutdown, but rejects stale, busy, and ordinary ses
 	}
 });
 
+it("updates child details on unchanged pages and applies worker and parent masking before display", async () => {
+	const worker = new CompanionAgentChat();
+	const reader = new CompanionAgentChat();
+	const token = "x".repeat(48);
+	const task = {
+		content: `Check WORKER PARENT ${token}`,
+		status: "in_progress" as const,
+		notes: ["not for display"],
+	};
+	const source = {
+		messages: [],
+		partial: null,
+		details: {
+			model: "child/small",
+			effort: "high",
+			activity: "Inspect PARENT",
+			context: { tokens: 120, window: 2048 },
+			todos: [{ name: "Verify WORKER", tasks: [task] }],
+		},
+		mask: (s: string) => s.replaceAll("WORKER", "[child]"),
+	};
+	const remote = {
+		remote: async (query: { version: string }) => worker.read(query, source, undefined, true),
+		mask: (s: string) => s.replaceAll("PARENT", "[parent]"),
+	};
+	const first = await reader.readRemote({ version: "" }, remote, token);
+	expect(first.details).toEqual({
+		model: "child/small",
+		effort: "high",
+		activity: "Inspect [parent]",
+		context: { tokens: 120, window: 2048 },
+		todos: [
+			{ name: "Verify [child]", tasks: [{ content: "Check [child] [parent] [redacted]", status: "in_progress" }] },
+		],
+	});
+	source.details.model = "PARENT";
+	source.details.context.tokens = 135;
+	task.content = `Verify ${"a".repeat(1012)}PARENT${"b".repeat(20)}`;
+	const next = await reader.readRemote({ version: first.version }, remote, token);
+	expect(next.version).toBe(first.version);
+	expect(next.messages).toBeUndefined();
+	expect(next.details?.model).toBeUndefined();
+	expect(next.details?.context?.tokens).toBe(135);
+	expect(next.details?.todos?.[0]?.tasks[0]?.content).toBe("…");
+	expect(JSON.stringify(next)).not.toContain("not for display");
+});
+
 it("pages an agent chat without resending its transcript on stream updates", async () => {
 	const target = "current-target";
 	const toolId = "agent-tool";
@@ -851,20 +906,35 @@ it("keeps an unchanged custom wait usable after rejected paste and does not reus
 	}
 });
 
-it("keeps a remotely edited form open when terminal navigation stales the field", async () => {
+it("answers the two-image settings form without overwriting edits when terminal navigation stales the field", async () => {
 	initTheme();
+	using dir = TempDir.createSync("companion-settings-");
+	await Bun.write(`${dir.path()}/target/settings-general.png`, Buffer.from(pixel.data, "base64"));
+	await Bun.write(`${dir.path()}/target/settings-appearance.png`, Buffer.from(pixel.data, "base64"));
 	const connection = link(async () => {});
-	const ctx = createInteractiveModeContext();
+	const ctx = createInteractiveModeContext({ sessionManager: { getCwd: () => dir.path() } });
 	const terminal = attachTerminal(ctx);
 	const abort = new AbortController();
 	try {
 		const controller = new ExtensionUiController(ctx, () => connection.bridge);
 		const result = controller.showDeclinableFormDialog(
-			`<form><label>Message<input name="message" value="local"></label>
+			`<form><p>Compare the two Settings previews.</p>
+			<input type="hidden" name="review" value="host-only">
+			<img src="target/settings-general.png" alt="General settings">
+			<label>Message<input name="message" value="local"></label>
+			<p>Use a concise title.</p>
+			<img src="target/settings-appearance.png" alt="Appearance settings">
 			<label>Title<input name="title" value="original"></label></form>`,
 			{ signal: abort.signal },
 		);
 		const home = (await connection.next("state", frame => !!frame.state.decision)).state.decision!;
+		expect(home.title).toContain("Compare the two Settings previews.");
+		expect(home.title).toMatch(/Visuals attached/i);
+		expect(home.media).toEqual([
+			{ kind: "image", label: "General settings", source: "target/settings-general.png" },
+			{ kind: "image", label: "Appearance settings", source: "target/settings-appearance.png" },
+		]);
+		expect(JSON.stringify(home)).not.toContain("host-only");
 		const answer = (
 			decision: NonNullable<StateFrame["state"]["decision"]>,
 			request: string,
@@ -879,6 +949,9 @@ it("keeps a remotely edited form open when terminal navigation stales the field"
 		expect((await answer(home, "open-message", "Message")).error).toBeUndefined();
 		const message = (await connection.next("state", frame => frame.state.decision?.options.length === 1)).state
 			.decision!;
+		expect(message.media?.map(item => item.source)).toEqual(["target/settings-general.png"]);
+		terminal.press("end");
+		terminal.type(" edit");
 		terminal.press("tab");
 		expect((await answer(message, "stale-message", "Submit", "must not be written")).error).toBeDefined();
 		const recovered = (
@@ -888,8 +961,10 @@ it("keeps a remotely edited form open when terminal navigation stales the field"
 			)
 		).state.decision!;
 		expect((await answer(recovered, "open-title", "Title")).error).toBeUndefined();
-		const title = (await connection.next("state", frame => frame.state.decision?.options.length === 1)).state
-			.decision!;
+		const title = (await connection.next("state", frame => frame.state.decision?.title.split("\n", 1)[0] === "Title"))
+			.state.decision!;
+		expect(title.title).toContain("Use a concise title.");
+		expect(title.media?.map(item => item.source)).toEqual(["target/settings-appearance.png"]);
 		expect((await answer(title, "edit-title", "Submit", "remote")).error).toBeUndefined();
 		const form = (
 			await connection.next(
@@ -898,9 +973,175 @@ it("keeps a remotely edited form open when terminal navigation stales the field"
 			)
 		).state.decision!;
 		expect((await answer(form, "submit-form", "Submit")).error).toBeUndefined();
-		expect(await result).toEqual({ data: { message: "local", title: "remote" } });
+		expect(await result).toEqual({ data: { review: "host-only", message: "local edit", title: "remote" } });
 	} finally {
 		abort.abort();
+		connection.close();
+	}
+});
+
+it("exports the terminal PNG for an inline SVG but not markup or a masked diagram", async () => {
+	initTheme();
+	const connection = link(async () => {}, { mask: text => text.replaceAll("synthetic-private", "[redacted]") });
+	const ctx = createInteractiveModeContext();
+	attachTerminal(ctx);
+	const abort = new AbortController();
+	try {
+		const controller = new ExtensionUiController(ctx, () => connection.bridge);
+		const pending = controller.showFormDialog(
+			`<form>
+			<svg width="16" height="16" aria-label="Patch diagram"><rect width="16" height="16" fill="red"/></svg>
+			<pre class="mermaid">graph TD; A[synthetic-private] --> B</pre>
+			<label>Ready<input name="ready" value="yes"></label>
+			</form>`,
+			{ signal: abort.signal },
+		);
+		const decision = (
+			await connection.next(
+				"state",
+				frame =>
+					frame.state.decision?.media?.some(item => item.source.startsWith("data:image/png;base64,")) ?? false,
+			)
+		).state.decision!;
+		expect(decision.media?.[0]).toMatchObject({ kind: "image", label: "Patch diagram" });
+		expect(decision.media?.[1]).toEqual({ kind: "unavailable", label: "Diagram", source: "" });
+		expect(JSON.stringify(decision)).not.toMatch(/<svg|<rect|synthetic-private/);
+		connection.send({ type: "answer", id: "first", decision: decision.id, request: "approve-svg", choice: 1 });
+		expect((await connection.next("result", frame => frame.request === "approve-svg")).error).toBeUndefined();
+		expect(await pending).toEqual({ data: { ready: "yes" } });
+	} finally {
+		abort.abort();
+		connection.close();
+	}
+});
+
+it("accepts the original form editor answer only once after its SVG finishes loading", async () => {
+	initTheme();
+	const finishRaster = Promise.withResolvers<void>();
+	const rasterize = natives.rasterizeSvg;
+	const delayed = spyOn(natives, "rasterizeSvg").mockImplementation(async (...args) => {
+		if (new TextDecoder().decode(args[0]).includes("Late answer preview")) await finishRaster.promise;
+		return rasterize(...args);
+	});
+	const connection = link(async () => {});
+	const abort = new AbortController();
+	try {
+		const ctx = createInteractiveModeContext();
+		attachTerminal(ctx);
+		const controller = new ExtensionUiController(ctx, () => connection.bridge);
+		const result = controller.showFormDialog(
+			`<form>
+			<svg width="16" height="16" aria-label="Late answer preview"><rect width="16" height="16" fill="red"/></svg>
+			<label>Review message<textarea name="message">draft</textarea></label>
+			</form>`,
+			{ signal: abort.signal },
+		);
+		const home = (
+			await connection.next(
+				"state",
+				frame => frame.state.decision?.options.includes("Review message\ndraft") ?? false,
+			)
+		).state.decision!;
+		connection.send({
+			type: "answer",
+			id: "first",
+			decision: home.id,
+			choice: home.options.indexOf("Review message\ndraft"),
+			request: "open-editor",
+		});
+		expect((await connection.next("result", frame => frame.request === "open-editor")).error).toBeUndefined();
+		const before = (await connection.next("state", frame => frame.state.decision?.input?.multiline === true)).state
+			.decision!;
+		expect(before.media).toEqual([{ kind: "image", label: "Late answer preview", source: "" }]);
+
+		finishRaster.resolve();
+		const after = (
+			await connection.next(
+				"state",
+				frame =>
+					frame.state.decision?.input?.multiline === true &&
+					(frame.state.decision.media?.[0]?.source.startsWith("data:image/png;base64,") ?? false),
+			)
+		).state.decision!;
+		const answer = { type: "answer", id: "first", decision: before.id, choice: 0 };
+		const text = "the unsent draft\nedited";
+		connection.send({ ...answer, request: "type-once", text });
+		connection.send({ ...answer, request: "type-twice", text: "must not overwrite" });
+		expect((await connection.next("result", frame => frame.request === "type-once")).error).toBeUndefined();
+		expect((await connection.next("result", frame => frame.request === "type-twice")).error).toMatch(
+			/no longer open/i,
+		);
+		expect(after.id).toBe(before.id);
+		expect(after.wait).toBe(before.wait);
+		expect(after.input).toEqual(before.input);
+
+		const updated = (
+			await connection.next(
+				"state",
+				frame => frame.state.decision?.options.includes(`Review message\n${text}`) ?? false,
+			)
+		).state.decision!;
+		connection.send({
+			...answer,
+			decision: updated.id,
+			choice: updated.options.indexOf("Submit"),
+			request: "submit-form",
+		});
+		expect((await connection.next("result", frame => frame.request === "submit-form")).error).toBeUndefined();
+		expect(await result).toEqual({ data: { message: text } });
+	} finally {
+		abort.abort();
+		finishRaster.resolve();
+		delayed.mockRestore();
+		connection.close();
+	}
+});
+
+it("bounds decision visuals without forwarding unsafe paths, links, or false raster types", async () => {
+	const connection = link(async () => {}, { mask: text => text.replaceAll("private-marker", "[redacted]") });
+	try {
+		// A small raster with trailing padding exercises the total wire budget without loading a large picture.
+		const large = `data:image/png;base64,${pixel.data}${"A".repeat(1_100_000)}`;
+		const release = connection.bridge.presentDialog({
+			title: "Continue?",
+			options: ["Continue"],
+			answer: () => release(),
+			media: [
+				{ kind: "image", label: "Artifact", source: "./.artifacts/preview.png" },
+				{ kind: "image", label: "Remote", source: `https://example.invalid/${connection.token}.png` },
+				{ kind: "image", label: "/private-marker.png", source: "../private-marker.png" },
+				{ kind: "image", label: "Masked project file", source: "target/private-marker.png" },
+				{ kind: "image", label: "Wrong format", source: `data:image/jpeg;base64,${pixel.data}` },
+				{ kind: "image", label: "Hidden directory", source: "target/.hidden/screenshot.png" },
+				{ kind: "image", label: "Encoded path", source: "target/%2e%2e/screenshot.png" },
+				{
+					kind: "mermaid",
+					label: "Remote diagram",
+					source: 'graph TD; A --> B; click A "https://example.invalid"',
+				},
+				{ kind: "image", label: "First inset", source: large },
+				{ kind: "image", label: "Does not fit", source: large },
+				{ kind: "mermaid", label: "X".repeat(400), source: "flowchart TD; A --> B" },
+				{ kind: "image", label: "Last visible", source: "target/last.png" },
+				{ kind: "image", label: "Beyond the count limit", source: "target/omitted.png" },
+			],
+		});
+		const { state } = await connection.next("state", frame => !!frame.state.decision);
+		const decision = state.decision!;
+		expect(decision.title).toMatch(/Visuals attached/i);
+		const entries = decision.media!;
+		expect(entries).toHaveLength(12);
+		expect(entries[0]).toEqual({ kind: "image", label: "Artifact", source: ".artifacts/preview.png" });
+		expect(entries.slice(1, 8).every(entry => entry.kind === "unavailable" && entry.source === "")).toBe(true);
+		expect(entries[8]?.source.length).toBe(large.length);
+		expect(entries[9]).toMatchObject({ kind: "unavailable", source: "" });
+		expect(entries[10]).toMatchObject({ kind: "mermaid", source: "flowchart TD; A --> B" });
+		expect(Buffer.byteLength(entries[10]!.label)).toBeLessThanOrEqual(256);
+		expect(JSON.stringify(decision)).not.toMatch(/private-marker|example\.invalid|omitted\.png/);
+		expect(JSON.stringify(decision)).not.toContain(connection.token);
+		connection.send({ type: "answer", id: "first", decision: decision.id, request: "continue", choice: 0 });
+		expect((await connection.next("result", frame => frame.request === "continue")).error).toBeUndefined();
+	} finally {
 		connection.close();
 	}
 });

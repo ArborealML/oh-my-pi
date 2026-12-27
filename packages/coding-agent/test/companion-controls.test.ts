@@ -1,6 +1,6 @@
 import { afterEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -8,6 +8,7 @@ import type { CollabGuestLink } from "../src/collab/guest";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { InternalUrlRouter, sessionLocalProtocolOptions } from "../src/internal-urls";
+import { CompanionAgentChat } from "../src/modes/companion-bridge";
 import { type CompanionControls, createCompanionControls } from "../src/modes/companion-controls";
 import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveMode } from "../src/modes/interactive-mode";
@@ -20,6 +21,9 @@ import { AuthStorage } from "../src/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../src/session/messages";
 import { CURRENT_SESSION_VERSION } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
+import { FileSessionStorage } from "../src/session/session-storage";
+import type { TodoPhase } from "../src/tools/details/todo";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../src/tools/todo";
 import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
 import { messageTexts, type TestSessionOptions, useSessionHarness } from "./helpers/agent-session-8";
@@ -565,10 +569,11 @@ it("uses both the subagent and parent redactors for chat", async () => {
 	const agentMask = new SecretObfuscator([{ type: "plain", content: agentSecret }], key);
 	const parentMask = new SecretObfuscator([{ type: "plain", content: parentSecret }], key);
 	Object.assign(mode.session, { obfuscator: parentMask });
-	register("reader", {
-		obfuscator: agentMask,
+	const { session } = harness.create({
+		config: { obfuscator: agentMask },
 		messages: [userMessage(`Visible ${agentSecret} ${parentSecret}`)],
-	} as unknown as AgentSessionHandle);
+	});
+	register("reader", session);
 	const target = controls.snapshot().agents[0]!.id;
 	const source = await controls.agentChat!(target, () => {});
 	if (!("messages" in source) || source.messages[0]?.role !== "user") throw new Error("Expected a live child prompt");
@@ -576,6 +581,225 @@ it("uses both the subagent and parent redactors for chat", async () => {
 	expect(text).toStartWith("Visible ");
 	expect(text).not.toContain(agentSecret);
 	expect(text).not.toContain(parentSecret);
+});
+
+it("reads a local child's todo-only changes without recounting its context on every poll", async () => {
+	const { controls } = fixture();
+	const { session } = harness.create({ messages: [userMessage("Child prompt")] });
+	session.setThinkingLevel(ThinkingLevel.Low);
+	register("reader", session);
+	const getContextUsage = spyOn(session, "getContextUsage");
+	const getTodos = spyOn(session, "getTodoPhases");
+	const target = controls.snapshot().agents[0]!.id;
+	const read = async () => {
+		const source = await controls.agentChat!(target, () => {});
+		if (!("messages" in source)) throw new Error("Expected a live child transcript");
+		return source;
+	};
+	const initial = await read();
+	expect(getContextUsage).not.toHaveBeenCalled();
+	const initialDetails = initial.details;
+	expect(initialDetails).toMatchObject({
+		model: `anthropic/${session.model!.id}`,
+		effort: ThinkingLevel.Low,
+		context: { tokens: expect.any(Number), window: session.model!.contextWindow },
+		todos: [],
+	});
+	const todos: TodoPhase[] = [{ name: "Child work", tasks: [{ content: "Read fixture", status: "in_progress" }] }];
+	session.setTodoPhases(todos);
+	const updated = await read();
+	expect(updated.messages).toBe(initial.messages);
+	expect(updated.details).toMatchObject({ ...initialDetails, todos });
+	expect((await read()).details?.todos).toEqual(todos);
+	expect(getTodos).toHaveBeenCalledTimes(2);
+	expect(getContextUsage).toHaveBeenCalledTimes(1);
+
+	session.setTodoPhases([]);
+	expect((await read()).details?.todos).toEqual([]);
+	expect(getContextUsage).toHaveBeenCalledTimes(1);
+});
+
+it("keeps child-only redactions across parking and refreshes them with a growing journal", async () => {
+	using dir = TempDir.createSync("omp-child-policy-");
+	const { controls, mode, manager } = fixture();
+	const settings = Settings.isolated({ "secrets.enabled": "on" });
+	spyOn(settings, "getAgentDir").mockReturnValue(dir.join("profile"));
+	Object.assign(mode.session, { settings });
+	Object.assign(manager, { getCwd: () => dir.join("parent") });
+	const child = dir.join("child");
+	const file = dir.join("reader.jsonl");
+	const policy = dir.join("child", ".omp", "secrets.yml");
+	const first = "hidden-in-child-only";
+	const second = "later-child-rule";
+	const { session } = harness.create({
+		config: { obfuscator: new SecretObfuscator([{ type: "plain", content: first }], "C".repeat(43)) },
+	});
+	spyOn(session.sessionManager, "getCwd").mockReturnValue(child);
+	const registry = AgentRegistry.global();
+	const ref = registry.register({
+		id: "reader",
+		displayName: "Reader",
+		kind: "sub",
+		session,
+		sessionFile: file,
+		sessionStorage: new FileSessionStorage(),
+		history: { rootSessionId: "current-root" },
+	});
+	const page = new CompanionAgentChat();
+	const read = async () => {
+		const source = await controls.agentChat!(controls.snapshot().agents[0]!.id, () => {});
+		if (!("messages" in source)) throw new Error("Expected child messages");
+		return page.read({ version: "" }, source).details?.todos?.[0]?.tasks[0]?.content;
+	};
+	const list = (text: string): TodoPhase[] => [
+		{ name: "Review", tasks: [{ content: `Check ${text}`, status: "in_progress" }] },
+	];
+	const write = async (values: string[]) => {
+		await Bun.write(policy, values.map(content => `- type: plain\n  content: ${content}\n`).join(""));
+		const records = [
+			{ type: "session", version: CURRENT_SESSION_VERSION, id: "reader", cwd: child },
+			{
+				type: "custom",
+				id: "todo",
+				parentId: null,
+				customType: USER_TODO_EDIT_CUSTOM_TYPE,
+				data: { phases: list(values.join(" ")) },
+			},
+		];
+		await Bun.write(
+			file,
+			records.map(record => JSON.stringify({ timestamp: "2026-12-22T00:00:00Z", ...record })).join("\n") + "\n",
+		);
+	};
+	session.setTodoPhases(list(first));
+	expect(await read()).toStartWith("Check ");
+	expect(await read()).not.toContain(first);
+	await write([first]);
+	registry.detachSession(ref.id, ref);
+	registry.setStatus(ref.id, "parked", ref);
+	expect(await read()).toStartWith("Check ");
+	expect(await read()).not.toContain(first);
+	await write([first, second]);
+	const grown = await read();
+	expect(grown).toStartWith("Check ");
+	expect(grown).not.toContain(first);
+	expect(grown).not.toContain(second);
+	registry.unregister(ref.id);
+	registry.register({
+		id: "reader",
+		displayName: "Reader",
+		kind: "sub",
+		status: "parked",
+		session: null,
+		sessionFile: file,
+		history: { rootSessionId: "current-root" },
+	});
+	// The unobserved header alone cannot authorize reading an unrelated project's rules.
+	await expect(read()).rejects.toThrow("could not be protected");
+});
+
+it("keeps the model and effort selected by a prewalk handoff when the agent parks", async () => {
+	using dir = TempDir.createSync("omp-companion-parked-model-");
+	const { controls } = fixture();
+	const file = dir.join("reader.jsonl");
+	AgentRegistry.global().register({
+		id: "reader",
+		displayName: "Reader",
+		kind: "sub",
+		session: null,
+		status: "parked",
+		sessionFile: file,
+		history: { rootSessionId: "current-root" },
+	});
+	const records = [
+		{ type: "session", version: CURRENT_SESSION_VERSION, id: "reader", cwd: dir.join(".") },
+		{ type: "model_change", id: "base", parentId: null, model: "test/plan" },
+		{ type: "model_change", id: "handoff", parentId: "base", model: "test/execute", role: "prewalk" },
+		{ type: "thinking_level_change", id: "effort", parentId: "handoff", thinkingLevel: "high" },
+	];
+	await Bun.write(
+		file,
+		records.map(record => JSON.stringify({ timestamp: "2026-12-22T00:00:00Z", ...record })).join("\n") + "\n",
+	);
+	const source = await controls.agentChat!(controls.snapshot().agents[0]!.id, () => {});
+	if (!("messages" in source)) throw new Error("Expected child messages");
+	expect(source.details).toMatchObject({ model: "test/execute", effort: "high" });
+});
+
+it("restores a parked child's selected branch details and clears them when its journal is gone", async () => {
+	using dir = TempDir.createSync("omp-companion-agent-details-");
+	const { controls } = fixture();
+	const file = dir.join("reader.jsonl");
+	const ref = AgentRegistry.global().register({
+		id: "reader",
+		displayName: "Reader",
+		kind: "sub",
+		session: null,
+		status: "parked",
+		sessionFile: file,
+		activity: "Old activity",
+		history: { rootSessionId: "current-root", resolvedModel: "test/old-registry-model" },
+	});
+	const timestamp = "2026-12-22T00:00:00Z";
+	const todos = [{ name: "Child work", tasks: [{ content: "Check output", status: "completed" }] }];
+	const records = [
+		{ type: "session", version: CURRENT_SESSION_VERSION, id: "reader-session", timestamp, cwd: dir.join(".") },
+		{ type: "model_change", id: "base", parentId: null, model: "test/child-model" },
+		{ type: "thinking_level_change", id: "effort", parentId: "base", thinkingLevel: "high", configured: "auto" },
+		{
+			type: "custom",
+			id: "todo",
+			parentId: "effort",
+			customType: USER_TODO_EDIT_CUSTOM_TYPE,
+			data: { phases: todos },
+		},
+		{
+			type: "model_change",
+			id: "retry",
+			parentId: "todo",
+			model: "test/ephemeral-model",
+			role: "fallback",
+			resolvedModelIsFallback: true,
+		},
+		{ type: "thinking_level_change", id: "retry-effort", parentId: "retry", thinkingLevel: "low" },
+		{ type: "model_change", id: "other", parentId: null, model: "test/other-branch" },
+		{
+			type: "custom",
+			id: "late-entry",
+			parentId: "other",
+			activeLeafId: "retry-effort",
+			customType: USER_TODO_EDIT_CUSTOM_TYPE,
+			data: { phases: [] },
+		},
+	];
+	const body = records.map(record => JSON.stringify({ timestamp, ...record })).join("\n") + "\n";
+	await Bun.write(file, body);
+	const target = controls.snapshot().agents[0]!.id;
+	const read = async () => {
+		const source = await controls.agentChat!(target, () => {});
+		if (!("messages" in source)) throw new Error("Expected a parked child transcript");
+		return source.details;
+	};
+	expect(await read()).toMatchObject({ model: "test/child-model", effort: "auto", todos });
+	expect((await read())?.activity).toBeUndefined();
+	expect((await read())?.context).toBeUndefined();
+
+	const malformedTodo = {
+		type: "custom",
+		id: "malformed",
+		parentId: "retry-effort",
+		timestamp,
+		customType: USER_TODO_EDIT_CUSTOM_TYPE,
+		data: { phases: [{ name: "Broken" }] },
+	};
+	await Bun.write(file, `${body}${JSON.stringify(malformedTodo)}\n`);
+	const updated = await read();
+	expect(updated).toMatchObject({ model: "test/child-model", effort: "auto" });
+	expect(updated?.todos).toBeUndefined();
+
+	await fs.unlink(file);
+	expect(await read()).toBeUndefined();
+	expect(ref.session).toBeNull();
 });
 
 it("refreshes a parked chat when its registered transcript grows without reviving the subagent", async () => {

@@ -1505,6 +1505,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
 	readonly #todo: TodoTracker;
+	#todoRevision = 0;
 	readonly #scheduledPrompts: PromptScheduler;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
 	readonly #autoParallel: AutoParallelCoordinator;
@@ -2915,7 +2916,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#goalModeState?.enabled === true && this.#goalModeState.goal.status === "budget-limited",
 			prewalkWillHandoff: () => this.#prewalk.willHandoff,
 			consumeLastServedToolChoiceLabel: () => this.#toolChoiceQueue.consumeLastServedLabel(),
-			phasesChanged: () => this.#mirrorTodoPhases(),
+			phasesChanged: () => {
+				this.#todoRevision++;
+				this.#mirrorTodoPhases();
+			},
 		};
 		this.#todo = new TodoTracker(todoHost);
 		this.#scheduledPrompts = new PromptScheduler({
@@ -14582,6 +14586,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Resolve a `provider/id[:level][:speed]` mention within the session picker's scope. */
 	resolveModelMention(selector: string): ResolvedModelMention | undefined {
 		return this.#modelMentions.resolve(selector);
+	}
+
+	/** Invalidate read-only list snapshots independently of transcript writes. */
+	get todoRevision(): number {
+		return this.#todoRevision;
 	}
 
 	getTodoPhases(): TodoPhase[] {

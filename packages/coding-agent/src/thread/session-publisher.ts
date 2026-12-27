@@ -283,6 +283,9 @@ export class SessionPublisher {
 			{
 				messages: chat.messages.read(session),
 				partial: session.agent.state.streamMessage,
+				get details() {
+					return chat.messages.details(session);
+				},
 				agentMaskKey: outputMaskKey(agent),
 				mask: (text, streaming) => outputMask(agent, text, streaming),
 			},

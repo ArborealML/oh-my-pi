@@ -204,11 +204,11 @@ export function cardQuestion(card: SwipeCard): string {
 }
 
 /** A card's text besides its question ({@link cardQuestion}), blank-line separated, for hosts that cannot draw it. */
-export function cardContext(card: SwipeCard): string {
+export function cardContext(card: SwipeCard, format: typeof blockText = blockText): string {
 	const title = cardTitle(card);
 	return card.blocks
 		.flatMap((block, index) => {
-			const text = index === title ? undefined : blockText(block);
+			const text = index === title ? undefined : format(block);
 			return text?.trim() ? [text] : [];
 		})
 		.join("\n\n");
@@ -244,12 +244,12 @@ export function blockText(block: FormBlock): string | undefined {
  * ({@link fieldQuestions}): text that already is such a question is left out,
  * so it shows once. Blank parts are dropped.
  */
-export function formContext(form: HtmlForm): string[] {
+export function formContext(form: HtmlForm, format: typeof blockText = blockText): string[] {
 	const questions = new Set<string>();
 	for (const [field, question] of fieldQuestions(form)) if (field.name) questions.add(question);
 	const parts: string[] = [];
 	for (const section of form.sections) {
-		for (const text of [spansText(section.title).trim(), ...section.blocks.map(blockText)]) {
+		for (const text of [spansText(section.title).trim(), ...section.blocks.map(format)]) {
 			if (text?.trim() && !questions.has(flattenLine(text))) parts.push(text);
 		}
 	}
@@ -264,44 +264,66 @@ export function formContext(form: HtmlForm): string[] {
  * that already is the field's question ({@link fieldQuestions}) is left out.
  * Parts are separated by blank lines; a field without context maps to `""`.
  */
-export function fieldContexts(form: HtmlForm): Map<FormField, string> {
+export function fieldContexts(form: HtmlForm, format: typeof blockText = blockText): Map<FormField, string> {
 	const questions = fieldQuestions(form);
-	const parts = new Map<FormField, string[]>();
-	let pending: string[] = [];
-	let last: string[] | undefined;
-	for (const section of form.sections) {
-		const title = spansText(section.title).trim();
-		if (title) pending.push(title);
-		// A radio/checkbox group with text between its options keeps that text until `ownerEnd`, unless a named
-		// field sits among those options: the text then stays with the field it precedes.
-		let owner: string[] | undefined;
-		let ownerEnd = 0;
-		for (const [index, block] of section.blocks.entries()) {
-			if (block.kind === "field") {
-				if (!block.field.name) continue;
-				const question = questions.get(block.field);
-				const own = pending.filter(part => flattenLine(part) !== question);
-				parts.set(block.field, own);
-				pending = [];
-				last = own;
-				owner = own;
-				const end = block.optionsEnd ?? 0;
-				const intervening = section.blocks.some(
-					(later, at) => at > index && at < end && later.kind === "field" && later.field.name,
-				);
-				ownerEnd = intervening ? 0 : end;
-				continue;
-			}
-			const text = blockText(block);
-			if (!text?.trim()) continue;
-			if (owner && index < ownerEnd) owner.push(text);
-			else pending.push(text);
-		}
-	}
-	last?.push(...pending);
+	const parts = fieldContextParts(
+		form,
+		block => {
+			const text = format(block);
+			return text?.trim() ? text : undefined;
+		},
+		{
+			title: index => spansText(form.sections[index]!.title).trim() || undefined,
+			includeLeading: (part, field) => flattenLine(part) !== questions.get(field),
+		},
+	);
 	const contexts = new Map<FormField, string>();
 	for (const [field, own] of parts) contexts.set(field, own.join("\n\n"));
 	return contexts;
+}
+
+/** Associate context blocks (text or visuals) with the fields shown after or around them. */
+export function fieldContextParts<T>(
+	form: HtmlForm,
+	project: (block: FormBlock, section: number, index: number) => T | undefined,
+	options?: {
+		title?: (section: number) => T | undefined;
+		includeLeading?: (part: T, field: FormField) => boolean;
+	},
+): Map<FormField, T[]> {
+	const parts = new Map<FormField, T[]>();
+	let pending: T[] = [];
+	let last: T[] | undefined;
+	for (const [sectionIndex, section] of form.sections.entries()) {
+		const title = options?.title?.(sectionIndex);
+		if (title !== undefined) pending.push(title);
+		// A radio/checkbox group keeps context between its options unless another named field intervenes.
+		let owner: T[] | undefined;
+		let ownerEnd = 0;
+		for (const [index, block] of section.blocks.entries()) {
+			if (block.kind === "field") {
+				const field = block.field;
+				if (!field.name) continue;
+				const includeLeading = options?.includeLeading;
+				owner = includeLeading ? pending.filter(part => includeLeading(part, field)) : pending;
+				parts.set(field, owner);
+				last = owner;
+				pending = [];
+				ownerEnd = block.optionsEnd ?? 0;
+				for (let i = index + 1; i < ownerEnd; i++) {
+					const next = section.blocks[i];
+					if (next?.kind !== "field" || !next.field.name) continue;
+					ownerEnd = 0;
+					break;
+				}
+				continue;
+			}
+			const part = project(block, sectionIndex, index);
+			if (part !== undefined) (owner && index < ownerEnd ? owner : pending).push(part);
+		}
+	}
+	last?.push(...pending);
+	return parts;
 }
 
 /**

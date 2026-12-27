@@ -4,7 +4,7 @@ import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { richTextToPlainCopy } from "../atoms";
 import type { CollabGuestLink } from "../collab/guest";
-import { formatModelString } from "../config/model-resolver";
+import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { GoalMutationAdmission } from "../goals/runtime";
 import { IrcBus } from "../irc/bus";
 import { sendOperatorMessage } from "../registry/agent-chat";
@@ -19,6 +19,7 @@ import {
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SessionSecrets } from "../secrets/session-secrets";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import type { AgentSession } from "../session/agent-session";
 import { isAgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
 import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages";
@@ -28,19 +29,21 @@ import {
 	isUserAuthoredQueuedMessage,
 	replaceCompanionQueuedDraft,
 } from "../session/queued-messages";
-import { buildSessionContext } from "../session/session-context";
-import type { SessionEntry } from "../session/session-entries";
+import { getToolSchemaMetadataRevision } from "../session/context-usage";
+import { buildBranchContext, buildSessionContext, getRestorableSessionModels } from "../session/session-context";
+import { EPHEMERAL_MODEL_CHANGE_ROLE, resolveSessionLeafId, type SessionEntry } from "../session/session-entries";
 import { resolveThinkingArgument } from "../slash-commands/helpers/effort";
 import {
-	loadSessionEntriesReadOnly,
+	loadSessionJournalReadOnly,
 	loadSessionTranscriptReadOnly,
 	parseSessionEntries,
 } from "../session/session-loader";
 import { FileSessionStorage, type SessionStorageStat } from "../session/session-storage";
 import type { Goal, GoalStatus } from "../tools/details/goal";
 import { truncateHeadBytes } from "../tools/streaming-output";
+import { getLatestTodoPhasesFromEntries, isTodoPhase } from "../tools/todo";
 import type { CommandOutput } from "./command-output";
-import type { AgentChatTranscript, RemoteAgentChatTranscript } from "./companion-bridge";
+import type { AgentChatDetails, AgentChatTranscript, RemoteAgentChatTranscript } from "./companion-bridge";
 import type { CompanionFile } from "./companion-files";
 import type { InteractiveMode } from "./interactive-mode";
 import type { CompactionQueuedMessage } from "./types";
@@ -194,11 +197,18 @@ interface ChatIdentity {
 	id: string;
 	ref: AgentRef;
 	mask?: SecretObfuscator;
+	cwd?: string;
+}
+
+interface StoredAgentChat {
+	messages: readonly AgentMessage[];
+	details?: AgentChatDetails;
+	mask?: SecretObfuscator;
 }
 
 interface AgentTranscript {
-	cache?: { key: readonly unknown[]; messages: readonly AgentMessage[] };
-	pending?: Promise<readonly AgentMessage[]>;
+	cache?: { key: readonly unknown[]; snapshot: StoredAgentChat };
+	pending?: Promise<StoredAgentChat>;
 	live?: LiveAgentChatMessages;
 }
 
@@ -229,6 +239,7 @@ const OMITTED = "Earlier agent transcript omitted.";
 const TRANSCRIPT_CACHE_SIZE = 4;
 const transcriptStorage = new FileSessionStorage();
 const emptyTranscript: readonly AgentMessage[] = [];
+const emptyStoredChat: StoredAgentChat = { messages: emptyTranscript };
 
 /** Companion acts on the main session, independent of the terminal's focused view. */
 export function createCompanionControls(mode: InteractiveMode, options: ControlOptions = {}): CompanionControls {
@@ -259,7 +270,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			const chat = chats.get(ref.id);
 			if (chat?.ref === ref) {
 				if (type === "removed") chats.delete(ref.id);
-				else if (ref.session && isLocalAgentSession(ref.session)) chat.mask = ref.session.obfuscator;
+				else rememberChildPolicy(chat);
 			}
 			const target = identities.get(ref);
 			if (target && (type === "removed" || ref.session !== target.session || phase(ref) !== target.phase)) {
@@ -445,6 +456,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			verifyTarget();
 			const { ref, session: live } = target;
 			const file = ref.sessionFile;
+			rememberChildPolicy(chat);
 			const remote = live && isAgentViewSession(live) && live.companionChat?.bind(live);
 			if (remote) {
 				return {
@@ -461,31 +473,38 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				};
 			}
 			const transcript = trackTranscript(current, target);
-			const pending =
-				transcript.pending ??
-				(transcript.pending = readAgentChat(current, chat, transcript, () => {
-					verifyTarget();
-					if (file !== ref.sessionFile) throw new Error("The agent transcript changed.");
-				}));
-			let messages: readonly AgentMessage[];
-			try {
-				messages = await pending;
-			} finally {
-				if (transcript.pending === pending) transcript.pending = undefined;
+			const local = live && isLocalAgentSession(live) ? live : undefined;
+			const liveChat = local ? (transcript.live ??= new LiveAgentChatMessages()) : undefined;
+			let stored = emptyStoredChat;
+			if (!local) {
+				const pending =
+					transcript.pending ??
+					(transcript.pending = readStoredAgentChat(current, chat, transcript, () => {
+						verifyTarget();
+						if (file !== ref.sessionFile) throw new Error("The agent transcript changed.");
+					}));
+				try {
+					stored = await pending;
+				} finally {
+					if (transcript.pending === pending) transcript.pending = undefined;
+				}
+				verify();
+				verifyTarget();
+				if (file !== ref.sessionFile) throw new Error("The agent transcript changed.");
 			}
-			verify();
-			verifyTarget();
-			if (file !== ref.sessionFile) throw new Error("The agent transcript changed.");
-			const agent = live && isLocalAgentSession(live) ? live.obfuscator : chat.mask;
-			chat.mask = agent;
+			const agent = chat.mask;
 			const parent = current.session.obfuscator;
 			return {
-				messages,
-				partial: live && isLocalAgentSession(live) ? (live.agent?.state.streamMessage ?? null) : null,
+				messages: local && liveChat ? liveChat.read(local) : stored.messages,
+				partial: local?.agent.state.streamMessage ?? null,
+				get details() {
+					return local && liveChat ? liveChat.details(local) : stored.details;
+				},
 				agentMaskKey: outputMaskKey(agent),
 				parentMaskKey: outputMaskKey(parent),
 				mask: (raw, streaming) => {
-					const agentMasked = outputMask(agent, raw, streaming);
+					// Keep any live grants as well as rules recovered from the latest journal.
+					const agentMasked = outputMask(agent, outputMask(stored.mask, raw, streaming), streaming);
 					return agent === parent ? agentMasked : outputMask(parent, agentMasked, streaming);
 				},
 			};
@@ -982,6 +1001,14 @@ function goalDisplay(scope: Scope, goal: Goal | null): GoalControlState {
 	};
 }
 
+function rememberChildPolicy(chat: ChatIdentity): void {
+	const { session } = chat.ref;
+	if (!session) return;
+	const cwd = session.sessionManager?.getCwd();
+	if (cwd) chat.cwd = cwd;
+	if (isLocalAgentSession(session)) chat.mask = session.obfuscator;
+}
+
 function chatIdentity(scope: Scope, ref: AgentRef): ChatIdentity {
 	const old = scope.chats.get(ref.id);
 	// Reopening a killed agent replaces its ref but preserves its original transcript and launch time.
@@ -992,7 +1019,7 @@ function chatIdentity(scope: Scope, ref: AgentRef): ChatIdentity {
 		old.ref.createdAt === ref.createdAt;
 	const chat = old && (old.ref === ref || reopened) ? old : { id: crypto.randomUUID(), ref };
 	chat.ref = ref;
-	if (ref.session && isLocalAgentSession(ref.session)) chat.mask = ref.session.obfuscator;
+	rememberChildPolicy(chat);
 	scope.chats.set(ref.id, chat);
 	return chat;
 }
@@ -1024,10 +1051,21 @@ export function outputMask(mask: SecretObfuscator | undefined, text: string, str
 	});
 }
 
-/** Rebuild full local history only after the journal or the completed loop messages change. */
+/** Cache child chat history and context accounting across polls on the child's home thread. */
 export class LiveAgentChatMessages {
 	#key?: readonly unknown[];
+	#todos?: { revision: number; phases: AgentChatDetails["todos"] };
 	#messages: readonly AgentMessage[] = emptyTranscript;
+	#context?: {
+		messages: readonly AgentMessage[];
+		model: AgentSession["model"];
+		systemPrompt: AgentSession["systemPrompt"];
+		tools: AgentSession["agent"]["state"]["tools"];
+		toolRevision: number;
+		settingsRevision: number;
+		usageRevision: number;
+		value: AgentChatDetails["context"];
+	};
 
 	read(live: AgentSession): readonly AgentMessage[] {
 		const messages = live.messages;
@@ -1049,70 +1087,170 @@ export class LiveAgentChatMessages {
 		}).messages;
 		return (this.#messages = history?.length ? history : messages.slice());
 	}
+
+	details(live: AgentSession): AgentChatDetails {
+		const model = live.model;
+		if (!this.#todos || this.#todos.revision !== live.todoRevision) {
+			this.#todos = { revision: live.todoRevision, phases: live.getTodoPhases() };
+		}
+		return {
+			model: model && formatModelStringWithRouting(model),
+			effort: live.configuredThinkingLevel(),
+			activity: liveAgentActivity(live),
+			context: this.#contextUsage(live, model),
+			todos: this.#todos.phases,
+		};
+	}
+
+	#contextUsage(live: AgentSession, model: AgentSession["model"]): AgentChatDetails["context"] {
+		const { systemPrompt, contextUsageRevision: usageRevision } = live;
+		const tools = live.agent.state.tools;
+		const toolRevision = getToolSchemaMetadataRevision(tools);
+		const settingsRevision = live.settings.revision;
+		const previous = this.#context;
+		// Context accounting can scan the branch; streaming text deltas do not change its inputs.
+		if (
+			previous?.messages === this.#messages &&
+			previous.model === model &&
+			previous.systemPrompt === systemPrompt &&
+			previous.tools === tools &&
+			previous.toolRevision === toolRevision &&
+			previous.settingsRevision === settingsRevision &&
+			previous.usageRevision === usageRevision
+		) {
+			return previous.value;
+		}
+		const usage = live.getContextUsage();
+		const value = usage && { tokens: usage.tokens, window: usage.contextWindow };
+		this.#context = {
+			messages: this.#messages,
+			model,
+			systemPrompt,
+			tools,
+			toolRevision,
+			settingsRevision,
+			usageRevision,
+			value,
+		};
+		return value;
+	}
 }
 
-async function readAgentChat(
+function liveAgentActivity(live: AgentSession): string | undefined {
+	if (live.isAborting) return "Stopping";
+	if (live.isCompacting) return "Compacting context";
+	if (live.isRetrying) return "Retrying";
+	if (live.isBashRunning) return "Running command";
+	if (live.isEvalRunning) return "Evaluating";
+	const { pendingToolCalls, streamMessage } = live.agent.state;
+	if (pendingToolCalls.size) return "Executing tool";
+	if (!live.isStreaming && !live.isRunActive) return undefined;
+	switch (streamMessage?.role === "assistant" ? streamMessage.content.at(-1)?.type : undefined) {
+		case "thinking":
+			return "Reasoning";
+		case "toolCall":
+			return "Preparing tool call";
+		case "text":
+			return "Responding";
+		default:
+			return "Working";
+	}
+}
+
+async function readStoredAgentChat(
 	scope: Scope,
 	chat: ChatIdentity,
 	transcript: AgentTranscript,
 	verify: () => void,
-): Promise<readonly AgentMessage[]> {
+): Promise<StoredAgentChat> {
 	const { ref } = chat;
-	const previous = transcript.cache;
-	const cached = (key: readonly unknown[]) =>
-		previous?.key.length === key.length && key.every((part, index) => previous.key[index] === part)
-			? previous.messages
-			: undefined;
-	const store = (key: readonly unknown[], messages: readonly AgentMessage[]) => {
-		transcript.cache = { key, messages };
-		return messages;
-	};
-	const live = ref.session;
-	if (live && isLocalAgentSession(live)) return (transcript.live ??= new LiveAgentChatMessages()).read(live);
-
 	const file = ref.sessionFile;
-	if (!file) return emptyTranscript;
+	if (!file) return emptyStoredChat;
 	const storage = agentTranscriptStorage(ref) ?? transcriptStorage;
 	let stat: SessionStorageStat;
 	try {
 		stat = storage === transcriptStorage ? await Bun.file(file).stat() : storage.statSync(file);
 	} catch (error) {
-		if (isEnoent(error)) return emptyTranscript;
+		if (isEnoent(error)) {
+			transcript.cache = undefined;
+			return emptyStoredChat;
+		}
 		throw new Error("The agent transcript could not be read.");
 	}
 	verify();
-	const key = [file, storage, stat.size, stat.mtimeMs];
-	const source = cached(key);
-	if (source) return source;
-	let entries: SessionEntry[];
+	const { settings } = scope.session;
+	const cwd = settings && (chat.cwd ?? scope.manager.getCwd());
+	const key = [file, storage, stat.size, stat.mtimeMs, cwd, settings?.revision];
+	const cached = transcript.cache;
+	if (cached && key.every((part, index) => cached.key[index] === part)) return cached.snapshot;
+	let journal;
 	try {
-		entries = await loadSessionEntriesReadOnly(file, storage);
+		journal = await loadSessionJournalReadOnly(file, storage);
 	} catch {
 		throw new Error("The agent transcript could not be read.");
 	}
 	verify();
-	if (!chat.mask && scope.session.settings) {
-		// A detached agent has no live redactor. Recover its persisted named
-		// secret references without resuming it or resolving any transcript blobs.
-		const { settings } = scope.session;
+	const { entries, header } = journal;
+	const snapshot = storedChatSnapshot(entries, phase(ref) !== "live");
+	if (settings) {
+		// A saved header can confirm a known workspace, never grant a new filesystem read.
+		// Rebuild on each journal revision: new messages may introduce named references.
+		if (isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)) && (!cwd || header?.cwd !== cwd)) {
+			throw new Error("The agent transcript could not be protected.");
+		}
 		const dir = settings.getAgentDir();
-		const secrets = new SessionSecrets(settings, dir, () => scope.manager.getCwd(), dir);
-		let mask: SecretObfuscator | undefined;
+		const secrets = new SessionSecrets(settings, dir, () => cwd, dir);
 		try {
 			await secrets.load(entries);
-			mask = secrets.obfuscator;
+			snapshot.mask = secrets.obfuscator;
 		} catch {
 			throw new Error("The agent transcript could not be protected.");
 		} finally {
 			secrets.dispose();
 		}
 		verify();
-		chat.mask = mask;
 	}
-	return store(
-		key,
-		buildSessionContext(entries, undefined, undefined, { transcript: true, includeLiveTranscript: true }).messages,
+	transcript.cache = { key, snapshot };
+	return snapshot;
+}
+
+function storedChatSnapshot(entries: SessionEntry[], includeDetails: boolean): StoredAgentChat {
+	const byId = new Map<string, SessionEntry>();
+	for (const entry of entries) byId.set(entry.id, entry);
+	const branch: SessionEntry[] = [];
+	for (let id = resolveSessionLeafId(entries); id !== null;) {
+		const entry = byId.get(id);
+		if (!entry) break;
+		branch.push(entry);
+		// An invalid parent cycle must not keep the reader spinning.
+		byId.delete(id);
+		id = entry.parentId ?? null;
+	}
+	branch.reverse();
+	const context = buildBranchContext(branch, { transcript: true, includeLiveTranscript: true });
+	if (!includeDetails) return { messages: context.messages };
+	// A handoff is the child's working model. Only retry hops are temporary here.
+	const selected = branch.findLast(
+		entry => entry.type === "model_change" && entry.role !== EPHEMERAL_MODEL_CHANGE_ROLE,
 	);
+	const [recordedModel] = getRestorableSessionModels(
+		context.models,
+		selected?.type === "model_change" ? selected.role : undefined,
+	);
+	const model = typeof recordedModel === "string" ? recordedModel : undefined;
+	const effort = typeof context.configuredThinkingLevel === "string" ? context.configuredThinkingLevel : undefined;
+	let todos: AgentChatDetails["todos"];
+	try {
+		const phases = getLatestTodoPhasesFromEntries(branch);
+		if (phases.length && phases.every(isTodoPhase)) todos = phases;
+	} catch (error) {
+		// The read-only loader can retain malformed tool/custom payloads. Do not lose the chat over a broken todo.
+		if (!(error instanceof TypeError)) throw error;
+	}
+	return {
+		messages: context.messages,
+		details: model || effort || todos ? { model, effort, todos } : undefined,
+	};
 }
 
 function scopeKey(mode: InteractiveMode): ScopeKey {

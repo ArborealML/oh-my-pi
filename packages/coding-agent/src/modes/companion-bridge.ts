@@ -41,6 +41,15 @@ const MODEL_ID_BYTES = 512;
 const MODEL_ID =
 	/^[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.-]*\/[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.:+-]*(?:\/[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.:+-]*)*$/u;
 export const MAX_COMPANION_DECISION_OPTIONS = 128;
+export const MAX_COMPANION_DECISION_OPTION_BYTES = 2048;
+export const MAX_COMPANION_DECISION_MEDIA = 12;
+const DECISION_INLINE_BYTES = 2 * 1024 * 1024;
+const DECISION_PATH_BYTES = 1024;
+const DECISION_MEDIA_LABEL_BYTES = 256;
+const DECISION_DIAGRAM_BYTES = 16 * 1024;
+const DECISION_VISUAL_HINT = "Visuals attached.";
+const PNG_DATA_PREFIX = "data:image/png;base64,";
+const VISUAL_TEXT_MARKUP_OR_URL = /<\/?[a-z]|<[!?]|:\/\/|\b(?:file|data):|(?:^|[\s("'`])(?:[a-z]:[\\/]|\/)/i;
 const FLUSH_MS = 80;
 const POLL_MS = 250;
 const COMMAND_POLL_MS = 1_000;
@@ -85,7 +94,25 @@ interface Decision {
 	input?: { value: string; multiline: boolean };
 	title: string;
 	options: string[];
+	media?: DecisionMedia[];
 }
+
+interface DecisionMedia {
+	kind: "image" | "mermaid" | "unavailable";
+	label: string;
+	source: string;
+}
+
+export type CompanionDialogMedia =
+	| DecisionMedia
+	| {
+			kind: "svg";
+			label: string;
+			/** Only the terminal's generated PNG; undefined while it is being drawn. */
+			raster?: Uint8Array;
+			/** Check the original markup for secrets before sending the raster, without serializing it. */
+			allows: (check: (markup: string) => boolean) => boolean;
+	  };
 
 interface Context {
 	tokens: number;
@@ -167,11 +194,13 @@ type Action = { id: string; request: string; command?: string } & (
 
 export interface CompanionDialog {
 	title: string;
+	context?: string;
 	options: readonly string[];
 	answer: (choice: number | null, text?: string) => void;
 	surface?: boolean;
 	humanWait?: boolean;
 	input?: Decision["input"];
+	media?: readonly CompanionDialogMedia[];
 }
 
 /** Reject an answer before delivering it, leaving an unchanged question available for retry. */
@@ -195,12 +224,23 @@ export interface AgentChatQuery {
 	before?: Cursor;
 }
 
+/** Child-owned display state, independent of transcript and stream versions. */
+export interface AgentChatDetails {
+	model?: string;
+	effort?: string;
+	activity?: string;
+	context?: { tokens: number; window: number };
+	todos?: readonly TodoPhase[];
+}
+
 export interface AgentChatPage extends AgentChatQuery {
 	messages?: Message[];
 	stream?: string;
+	details?: AgentChatDetails;
 }
 
 export interface AgentChatTranscript {
+	details?: AgentChatDetails;
 	messages: readonly AgentMessage[];
 	partial: AgentMessage | null;
 	agentMaskKey?: object;
@@ -541,6 +581,7 @@ export class CompanionBridge {
 		};
 		const update = (presentation?: CompanionDialog) => {
 			if (!this.#dialogs.has(dialog)) return;
+			const previous = dialog.remote;
 			dialog.remote = undefined;
 			const human = presentation && (presentation.humanWait ?? !presentation.surface);
 			dialog.interactiveSurface = false;
@@ -549,8 +590,14 @@ export class CompanionBridge {
 				presentation.options.length &&
 				presentation.options.length <= MAX_COMPANION_DECISION_OPTIONS
 			) {
-				const title = this.#decisionText(presentation.title, STREAM_BYTES);
-				const options = presentation.options.map(option => this.#decisionText(option, 2048));
+				const visualHint = presentation.media?.length ? DECISION_VISUAL_HINT : "";
+				const heading = this.#decisionText(
+					presentation.title,
+					STREAM_BYTES - (visualHint ? visualHint.length + 2 : 0),
+				);
+				const options = presentation.options.map(option =>
+					this.#decisionText(option, MAX_COMPANION_DECISION_OPTION_BYTES),
+				);
 				const input = presentation.input;
 				const safe =
 					!input ||
@@ -559,11 +606,33 @@ export class CompanionBridge {
 						(!this.#goalRequest || (this.host.maskGoalInput?.(input.value) ?? input.value) === input.value));
 				// Keep a goal editor answerable if a terminal edit added content we cannot share.
 				const remoteInput = input && !safe && this.#goalRequest ? { ...input, value: "" } : input;
-				if (title && (safe || !!this.#goalRequest) && options.every(option => option !== undefined)) {
+				if (heading && (safe || !!this.#goalRequest) && options.every(option => option !== undefined)) {
 					// Only upgrade a custom view already eligible for Companion's
 					// six-key surface. Explicit human waits stay typed decisions.
 					if (presentation.surface && !human && view.managed && this.host.managedDialog && this.host.restart) {
 						dialog.interactiveSurface = true;
+						this.changed();
+						return;
+					}
+					const context = presentation.context
+						? this.#text(presentation.context, STREAM_BYTES - Buffer.byteLength(heading) - visualHint.length - 4)
+						: "";
+					const title = [heading, context, visualHint].filter(Boolean).join("\n\n");
+					const media = presentation.media?.length ? this.#decisionMedia(presentation.media) : undefined;
+					// A late raster changes display data only. Keep the open answer and the app's unsent draft.
+					if (
+						previous?.decision.media &&
+						media &&
+						human === !!dialog.wait &&
+						!previous.claimed &&
+						previous.answer === presentation.answer &&
+						previous.decision.title === title &&
+						Bun.deepEquals(previous.decision.options, options) &&
+						Bun.deepEquals(previous.decision.input, remoteInput)
+					) {
+						dialog.remote = previous;
+						if (Bun.deepEquals(previous.decision.media, media)) return;
+						previous.decision = { ...previous.decision, media };
 						this.changed();
 						return;
 					}
@@ -578,6 +647,7 @@ export class CompanionBridge {
 							title,
 							options,
 							input: remoteInput,
+							media,
 							wait: human && dialog.wait !== id ? dialog.wait : undefined,
 						},
 						answer: presentation.answer,
@@ -1428,7 +1498,7 @@ export class CompanionBridge {
 		}
 		// Todo edits need not alter the transcript or invalidate pending controls.
 		const phases = this.host.todos?.();
-		const todoSnapshot = phases && this.#snapshotTodos(phases);
+		const todoSnapshot = phases && snapshotTodos(phases, value => this.#masked(value));
 		const todos = Bun.deepEquals(todoSnapshot, previous?.todos) ? previous?.todos : todoSnapshot;
 		const scope = this.#scope(view);
 		if (this.#streamScope !== undefined && this.#streamScope !== scope) this.#retirePartial();
@@ -1659,31 +1729,6 @@ export class CompanionBridge {
 		}
 	}
 
-	#snapshotTodos(phases: readonly TodoPhase[]): Todo[] {
-		const todos: Todo[] = [];
-		let rows = MAX_TODO_ROWS;
-		let bytes = TODO_BYTES;
-		for (const phase of phases) {
-			if (rows-- <= 0 || bytes <= 0) break;
-			if (!isRecord(phase) || typeof phase.name !== "string" || !Array.isArray(phase.tasks)) continue;
-			const name = this.#text(phase.name, Math.min(bytes, 256));
-			bytes -= Buffer.byteLength(name);
-			const tasks: Todo["tasks"] = [];
-			todos.push({ name, tasks });
-			for (const task of phase.tasks) {
-				if (rows-- <= 0 || bytes <= 0) break;
-				if (!isRecord(task) || typeof task.content !== "string") continue;
-				const { status } = task;
-				if (status !== "pending" && status !== "in_progress" && status !== "completed" && status !== "abandoned")
-					continue;
-				const content = this.#text(task.content, Math.min(bytes, 1024));
-				bytes -= Buffer.byteLength(content);
-				tasks.push({ content, status });
-			}
-		}
-		return todos;
-	}
-
 	#verifyAttachments(attachments: InputAttachments | undefined): void {
 		if (attachments?.images && !this.#controls?.images)
 			throw new Error("The current session cannot accept image attachments.");
@@ -1703,9 +1748,113 @@ export class CompanionBridge {
 		return visibleIdentity(text, bytes, value => this.#masked(value));
 	}
 
+	#decisionMedia(entries: readonly CompanionDialogMedia[]): DecisionMedia[] {
+		const media: DecisionMedia[] = [];
+		let remaining = DECISION_INLINE_BYTES;
+		const safe = (text: string) => this.#masked(text) === text;
+		const shareSvg = (markup: string) =>
+			markup.length <= MASK_INPUT_CHARS && this.#masked(markup) === sanitizeText(markup);
+		for (const entry of entries) {
+			if (media.length >= MAX_COMPANION_DECISION_MEDIA) break;
+			const fallback = entry.kind === "mermaid" ? "Diagram" : "Image";
+			const label =
+				(entry.label.length <= MASK_INPUT_CHARS &&
+					!VISUAL_TEXT_MARKUP_OR_URL.test(entry.label) &&
+					!/(?:^|\s)[.~\w-]+[\\/][^\s]/u.test(entry.label) &&
+					this.#text(entry.label, DECISION_MEDIA_LABEL_BYTES).trim()) ||
+				fallback;
+			let visual: DecisionMedia | undefined;
+			if (entry.kind === "svg" && entry.allows(shareSvg)) {
+				const raster = entry.raster;
+				if (!raster) visual = { kind: "image", label, source: "" };
+				else if (
+					PNG_DATA_PREFIX.length + Math.ceil(raster.length / 3) * 4 <= remaining &&
+					parseImageMetadata(raster)?.mimeType === "image/png"
+				) {
+					const source =
+						PNG_DATA_PREFIX + Buffer.from(raster.buffer, raster.byteOffset, raster.byteLength).toString("base64");
+					if (safe(source)) {
+						visual = { kind: "image", label, source };
+						remaining -= source.length;
+					}
+				}
+			} else if (entry.kind === "image") {
+				if (entry.source.startsWith("data:")) {
+					const source = decisionDataUrl(entry.source, remaining);
+					if (source && safe(source)) {
+						visual = { kind: "image", label, source };
+						remaining -= source.length;
+					}
+				} else {
+					const source = decisionImagePath(entry.source);
+					if (source && safe(entry.source) && safe(source)) visual = { kind: "image", label, source };
+				}
+			} else if (
+				entry.kind === "mermaid" &&
+				entry.source.length <= DECISION_DIAGRAM_BYTES &&
+				Buffer.byteLength(entry.source) <= DECISION_DIAGRAM_BYTES &&
+				entry.source.trim() &&
+				!VISUAL_TEXT_MARKUP_OR_URL.test(entry.source) &&
+				!/(?:^|\n)\s*---|%%\{|@\{|(?:^|[;\n])\s*(?:click|links?)\b/i.test(entry.source) &&
+				safe(entry.source)
+			) {
+				visual = { kind: "mermaid", label, source: entry.source };
+			}
+			media.push(visual ?? { kind: "unavailable", label, source: "" });
+		}
+		return media;
+	}
+
 	#text(raw: string, bytes = MESSAGE_BYTES): string {
 		return boundedText(raw, bytes, value => this.#masked(value));
 	}
+}
+
+function snapshotTodos(phases: readonly TodoPhase[], mask: (raw: string) => string, beforeParentMask = false): Todo[] {
+	const todos: Todo[] = [];
+	let rows = MAX_TODO_ROWS;
+	let bytes = TODO_BYTES;
+	for (const phase of phases) {
+		if (rows-- <= 0 || bytes <= 0) break;
+		if (!isRecord(phase) || typeof phase.name !== "string" || !Array.isArray(phase.tasks)) continue;
+		const name = boundedText(phase.name, Math.min(bytes, 256), mask, beforeParentMask);
+		bytes -= Buffer.byteLength(name);
+		const tasks: Todo["tasks"] = [];
+		todos.push({ name, tasks });
+		for (const task of phase.tasks) {
+			if (rows-- <= 0 || bytes <= 0) break;
+			if (!isRecord(task) || typeof task.content !== "string") continue;
+			const { status } = task;
+			if (status !== "pending" && status !== "in_progress" && status !== "completed" && status !== "abandoned")
+				continue;
+			const content = boundedText(task.content, Math.min(bytes, 1024), mask, beforeParentMask);
+			bytes -= Buffer.byteLength(content);
+			tasks.push({ content, status });
+		}
+	}
+	return todos;
+}
+
+function projectAgentDetails(
+	details: AgentChatDetails | undefined,
+	mask: (raw: string) => string,
+	beforeParentMask = false,
+): AgentChatDetails | undefined {
+	if (!details) return undefined;
+	const { model, effort, activity, context, todos } = details;
+	const valid =
+		context &&
+		Number.isSafeInteger(context.tokens) &&
+		context.tokens >= 0 &&
+		Number.isSafeInteger(context.window) &&
+		context.window > 0;
+	return {
+		model: model && visibleIdentity(model, MODEL_ID_BYTES, mask),
+		effort: effort && visibleIdentity(effort, 64, mask),
+		activity: activity && boundedText(activity, 256, mask, beforeParentMask),
+		context: valid ? { tokens: context.tokens, window: context.window } : undefined,
+		todos: todos?.length ? snapshotTodos(todos, mask, beforeParentMask) : undefined,
+	};
 }
 
 /** A latest page and an independently changing assistant stream, bound to one agent generation. */
@@ -1783,6 +1932,7 @@ export class CompanionAgentChat {
 		const page = !samePage ? this.#page : undefined;
 		return {
 			version: `${this.#pageVersion}:${this.#streamVersion}`,
+			details: projectAgentDetails(source.details, mask, beforeParentMask),
 			messages: page?.messages,
 			before: page && this.#rememberCursor(page.history.before),
 			stream:
@@ -1811,6 +1961,7 @@ export class CompanionAgentChat {
 		};
 		return {
 			version: prefix + page.version,
+			details: query.before ? undefined : projectAgentDetails(page.details, mask),
 			before: page.before,
 			messages: page.messages?.map(({ role, text, tool }) => ({
 				role,
@@ -2133,6 +2284,29 @@ function boundedImage(value: unknown, remaining: number): ImageContent | undefin
 	// Only the leading bytes are needed to distinguish PNG, JPEG, GIF and WebP.
 	if (parseImageMetadata(Buffer.from(data.slice(0, 16), "base64"))?.mimeType !== mimeType) return undefined;
 	return { type: "image", mimeType, data: padding ? data + "=".repeat(padding) : data };
+}
+
+/** The hub checks containment and file type when it opens a project-relative image. Never open it here. */
+function decisionImagePath(raw: string): string | undefined {
+	if (raw.length > DECISION_PATH_BYTES || Buffer.byteLength(raw) > DECISION_PATH_BYTES) return undefined;
+	const source = raw.replace(/^\.\/+/, "");
+	if (!/\.(?:png|jpe?g|gif|webp)$/i.test(source)) return undefined;
+	const segments = source.split("/");
+	if (segments[0] === ".artifacts") segments.shift();
+	if (
+		!segments.length ||
+		segments.some(segment => !/^[\p{L}\p{N}_-][\p{L}\p{M}\p{N}_. ()@+-]*$/u.test(segment) || /[. ]$/.test(segment))
+	)
+		return undefined;
+	return source;
+}
+
+function decisionDataUrl(raw: string, remaining: number): string | undefined {
+	if (raw.length > remaining) return undefined;
+	const prefix = /^data:(image\/[a-z]+);base64,/.exec(raw);
+	if (!prefix) return undefined;
+	const image = boundedImage({ mimeType: prefix[1], data: raw.slice(prefix[0].length) }, remaining - prefix[0].length);
+	if (image) return raw.length === prefix[0].length + image.data.length ? raw : prefix[0] + image.data;
 }
 
 function parseSubmitAttachments(imageField: unknown, fileField: unknown, token: string): InputAttachments {

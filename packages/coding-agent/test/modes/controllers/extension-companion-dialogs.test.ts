@@ -2,15 +2,29 @@ import { beforeAll, expect, it } from "bun:test";
 import { signal, type TextEdit, UiNode } from "@oh-my-pi/pi-tui";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { CompanionBridge, CompanionDialog } from "../../../src/modes/companion-bridge";
+import { CompanionAnswerRejected, CompanionBridge, type CompanionDialog } from "../../../src/modes/companion-bridge";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { initTheme } from "../../../src/ui/theme/service";
 import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 beforeAll(() => initTheme());
 
+const image = { type: "image", mimeType: "image/png", data: "AAAA" } as const;
+const illustratedFields = `<form>
+	<pre class="mermaid">graph TD; A --> B</pre>
+	<label>Message<textarea name="message"></textarea></label>
+	<fieldset><legend>Database</legend>
+	<label><input type="radio" name="db" value="sqlite" checked>SQLite</label>
+	<label><input type="radio" name="db" value="postgres">PostgreSQL</label>
+	</fieldset></form>`;
+
 function harness() {
-	const ctx = createInteractiveModeContext();
+	const ctx = createInteractiveModeContext({
+		async handleImagePaste() {
+			ctx.promptPasteTarget!.attachImage(image, { width: 20, height: 10 });
+			return true;
+		},
+	});
 	const mounts = new Set<{ current: CompanionDialog | undefined }>();
 	const bridge = {
 		presentDialog(dialog?: CompanionDialog) {
@@ -147,6 +161,256 @@ it("keeps hidden form values on the host and preserves decline separately from c
 	const cancelled = h.controller.showDeclinableFormDialog(html);
 	h.page()!.answer(null);
 	expect(await cancelled).toBe("cancel");
+});
+
+it("rejects a changed option note while the illustrated form is hidden and lets the same editor retry", async () => {
+	const h = harness();
+	const terminal = attachTerminal(h.ctx);
+	const abort = new AbortController();
+	try {
+		const result = h.controller.showFormDialog(illustratedFields, { signal: abort.signal });
+		h.choose("Database");
+		h.choose("Add an option note");
+		h.choose("[Selected] SQLite");
+		terminal.type("original");
+		const editor = h.page()!;
+		terminal.press("alt+h");
+		expect(() => editor.answer(0, "updated")).toThrow(CompanionAnswerRejected);
+		expect(h.page()?.input?.value).toBe("original");
+		terminal.press("alt+h");
+		editor.answer(0, "updated");
+		h.choose("Done");
+		h.choose("Submit");
+		expect(await result).toMatchObject({ notes: [{ option: "SQLite", text: "updated" }] });
+	} finally {
+		abort.abort();
+		terminal.dispose();
+	}
+});
+
+it.each(["Message", "Other", "Note"] as const)(
+	"keeps a pasted image in a remotely rewritten illustrated form %s",
+	async box => {
+		const h = harness();
+		const terminal = attachTerminal(h.ctx);
+		const abort = new AbortController();
+		try {
+			const result = h.controller.showFormDialog(illustratedFields, { signal: abort.signal, acceptImages: true });
+			if (box === "Message") h.choose("Message");
+			else {
+				h.choose("Database");
+				if (box === "Other") h.choose("Other (type your own)");
+				else {
+					h.choose("Add an option note");
+					h.choose("[Selected] SQLite");
+				}
+			}
+			terminal.paste("before ");
+			terminal.paste("");
+			terminal.paste(" after");
+			const local = h.page()!.input!.value;
+			const marker = local.slice("before ".length, -" after".length);
+			h.choose("Submit", `see ${marker} for details`);
+			if (box === "Note") h.choose("Done");
+			h.choose("Submit");
+			const answer = await result;
+			if (box === "Note") {
+				expect(answer?.notes).toMatchObject([
+					{ option: "SQLite", text: "see [Image #1, 20x10] for details", images: [image] },
+				]);
+			} else {
+				const name = box === "Message" ? "message" : "db";
+				expect(answer?.data[name]).toBe("see [Image #1, 20x10] for details");
+				expect(answer?.images?.get(name)).toEqual([image]);
+			}
+		} finally {
+			abort.abort();
+			terminal.dispose();
+		}
+	},
+);
+
+it("rejects remote edits that remove or duplicate an image marker without losing the answer or its image", async () => {
+	const h = harness();
+	const terminal = attachTerminal(h.ctx);
+	const abort = new AbortController();
+	try {
+		const result = h.controller.showFormDialog(illustratedFields, { signal: abort.signal, acceptImages: true });
+		h.choose("Message");
+		terminal.paste("");
+		const editor = h.page()!;
+		const marker = editor.input!.value;
+		expect(() => editor.answer(0, "no image")).toThrow(/image/i);
+		expect(() => editor.answer(0, `${marker} ${marker}`)).toThrow(/image/i);
+		expect(h.page()?.input?.value).toBe(marker);
+		editor.answer(0, `${marker} appended`);
+		h.choose("Submit");
+		const answer = await result;
+		expect(answer?.data.message).toBe("[Image #1, 20x10] appended");
+		expect(answer?.images?.get("message")).toEqual([image]);
+	} finally {
+		abort.abort();
+		terminal.dispose();
+	}
+});
+
+it("rejects a stale overview after the terminal edits a long answer with the same preview", async () => {
+	const h = harness();
+	const terminal = attachTerminal(h.ctx);
+	const abort = new AbortController();
+	try {
+		const result = h.controller.showFormDialog(illustratedFields, { signal: abort.signal });
+		const text = "界".repeat(1_000);
+		h.choose("Message");
+		h.choose("Submit", text);
+		const old = h.page()!;
+		const submit = old.options.indexOf("Submit");
+		expect(submit).toBeGreaterThanOrEqual(0);
+		terminal.type("!");
+		expect(h.page()?.options).toEqual(old.options);
+		expect(() => old.answer(submit)).toThrow(CompanionAnswerRejected);
+		expect(() => old.answer(null)).toThrow(CompanionAnswerRejected);
+		h.choose("Submit");
+		expect(await result).toEqual({ data: { message: `${text}!`, db: "sqlite" } });
+	} finally {
+		abort.abort();
+		terminal.dispose();
+	}
+});
+
+it("keeps the Companion overview answerable after a long UTF-8 answer and submits the full value", async () => {
+	type State = { decision?: { id: string; options: string[]; input?: { value: string } }; notice?: string };
+	const states: State[] = [];
+	let arrived = Promise.withResolvers<void>();
+	let peer: Bun.ServerWebSocket<undefined> | undefined;
+	const server = Bun.serve<undefined>({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request, server) {
+			if (!server.upgrade(request)) return new Response(null, { status: 400 });
+		},
+		websocket: {
+			open(socket) {
+				peer = socket;
+			},
+			message(_socket, message) {
+				if (typeof message !== "string") return;
+				const frame = JSON.parse(message) as { type: string; state: State };
+				if (frame.type !== "state") return;
+				states.push(frame.state);
+				arrived.resolve();
+				arrived = Promise.withResolvers<void>();
+			},
+		},
+	});
+	const id = "form-test";
+	const bridge = new CompanionBridge(
+		{ port: server.port!, token: "TestCompanionBearerToken0123456789012345" },
+		{
+			view: () => ({
+				id,
+				title: "Form test",
+				project: "/test",
+				busy: false,
+				terminalOnly: false,
+				transitioning: false,
+				navigation: 0,
+				transcriptEpoch: 0,
+				messages: [],
+				partial: null,
+			}),
+			commands: () => [],
+			async submit() {},
+			mask: text => text,
+		},
+	);
+	const ctx = createInteractiveModeContext();
+	const terminal = attachTerminal(ctx);
+	const abort = new AbortController();
+	try {
+		const controller = new ExtensionUiController(ctx, () => bridge);
+		const result = controller.showFormDialog(illustratedFields, { signal: abort.signal });
+		bridge.start();
+		const receive = async () => {
+			while (!states.length) await arrived.promise;
+			return states.shift()!;
+		};
+		const choose = (decision: NonNullable<State["decision"]>, label: string, text?: string) => {
+			const choice = decision.options.findIndex(option => option.split("\n", 1)[0] === label);
+			expect(choice).toBeGreaterThanOrEqual(0);
+			peer!.send(
+				JSON.stringify({ type: "answer", id, request: crypto.randomUUID(), decision: decision.id, choice, text }),
+			);
+		};
+		choose((await receive()).decision!, "Message");
+		const editor = (await receive()).decision!;
+		expect(editor.input?.value).toBe("");
+		const text = "界".repeat(1_000);
+		choose(editor, "Submit", text);
+		const overview = await receive();
+		expect(overview.notice).toBeUndefined();
+		expect(overview.decision?.options.join("\n")).not.toContain(text);
+		choose(overview.decision!, "Submit");
+		expect(await result).toEqual({ data: { message: text, db: "sqlite" } });
+	} finally {
+		abort.abort();
+		bridge.close();
+		server.stop(true);
+		terminal.dispose();
+	}
+});
+
+it("keeps a form with password fields in the terminal even when it has explanatory media", async () => {
+	const h = harness();
+	attachTerminal(h.ctx);
+	const abort = new AbortController();
+	const result = h.controller.showFormDialog(
+		`<form><input type="hidden" name="proof" value="host-only">
+		<pre class="mermaid">graph TD; A --> B</pre>
+		<label>Password<input name="password" type="password" value="private"></label>
+		<label>Notes<input name="notes"></label></form>`,
+		{ signal: abort.signal },
+	);
+	expect(h.page()).toBeUndefined();
+	abort.abort();
+	expect(await result).toBeUndefined();
+});
+
+it("pairs each deck card and its note editor with its own diagram", async () => {
+	const h = harness();
+	const terminal = attachTerminal(h.ctx);
+	const first = "graph TD; Start --> Review";
+	const second = "sequenceDiagram\n A->>B: Ready";
+	const result = h.controller.showFormDialog(`<form><p>Review both checks.</p><booldeck yes="Keep" no="Drop">
+		<card name="review"><p>Keep the review?</p><pre class="mermaid">${first}</pre></card>
+		<card name="ready"><p>Mark as ready?</p><p>Only once reviewed.</p><pre class="mermaid">${second}</pre></card>
+		</booldeck></form>`);
+	const review = h.page()!;
+	expect(review.context).toContain("Review both checks.");
+	expect(review.media).toMatchObject([{ kind: "mermaid", source: first }]);
+	h.choose("Add note");
+	const stale = h.page()!;
+	expect(stale.media).toMatchObject([{ kind: "mermaid", source: first }]);
+	terminal.type("local");
+	expect(() => stale.answer(0, "lost")).toThrow(/changed/i);
+	h.choose("Submit", `${h.page()!.input!.value} and remote`);
+	h.choose("Keep");
+	expect(h.page()?.title).toContain("Mark as ready?");
+	expect(h.page()?.context).toContain("Only once reviewed.");
+	expect(h.page()?.media).toMatchObject([{ kind: "mermaid", source: second }]);
+	expect(() => review.answer(1)).toThrow(/changed/i);
+	h.choose("Back");
+	expect(h.page()?.media).toMatchObject([{ kind: "mermaid", source: first }]);
+	h.choose("Add note");
+	expect(h.page()?.input?.value).toBe("local and remote");
+	h.choose("Submit", "local and remote");
+	h.choose("Keep");
+	h.choose("Drop");
+	h.choose("Submit");
+	expect(await result).toEqual({
+		data: { review: true, ready: false },
+		notes: [{ name: "review", question: "Keep the review?", option: "Keep", value: true, text: "local and remote" }],
+	});
 });
 
 it("reselects a saved Other radio answer without editing its text", async () => {

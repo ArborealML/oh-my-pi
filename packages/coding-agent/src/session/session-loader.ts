@@ -826,9 +826,20 @@ export async function loadSessionTranscriptReadOnly(
 
 /** A session file's entries, migrated to the current version, legacy snapcompact frames repaired. */
 export async function loadSessionEntriesReadOnly(filePath: string, storage?: SessionStorage): Promise<SessionEntry[]> {
+	return (await loadSessionJournalReadOnly(filePath, storage)).entries;
+}
+
+/** Read the header and migrated entries from the same snapshot, without opening a writer. */
+export async function loadSessionJournalReadOnly(
+	filePath: string,
+	storage?: SessionStorage,
+): Promise<{ header?: SessionHeader; entries: SessionEntry[] }> {
 	const entries = await loadEntriesFromFile(filePath, storage);
-	if (entries.length === 0) return [];
+	if (entries.length === 0) return { entries: [] };
 	migrateToCurrentVersion(entries);
 	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
-	return entries.filter((e): e is SessionEntry => e.type !== "session");
+	return {
+		header: isValidSessionHeader(entries[0]) ? entries[0] : undefined,
+		entries: entries.filter((e): e is SessionEntry => e.type !== "session"),
+	};
 }

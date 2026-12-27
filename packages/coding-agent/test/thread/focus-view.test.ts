@@ -268,11 +268,13 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(transcript).toContain("steer from the composer");
 	});
 
-	it("redacts the child's own secret in Companion partial and final replies without watching the terminal view", async () => {
+	it("publishes redacted child chat details and replies without watching the terminal view", async () => {
 		const probe = await startWorker();
 		const secret = "agent-private-companion-fixture-value";
 		await probe.open("W1", await mainRegistry(), {}, secret);
 		const remote = mirrorOf("W1");
+		remote.setThinkingLevel(ThinkingLevel.Low);
+		await waitFor(async () => (await probe.report("W1")).configuredThinkingLevel === ThinkingLevel.Low);
 		const running = probe.prompt("W1", "[hold] worker companion transcript");
 		let version = "";
 		try {
@@ -281,6 +283,12 @@ describe("focused view of a worker-homed agent session", () => {
 				version = page.version;
 				if (!page.stream?.includes("Working")) return false;
 				expect(page.stream).not.toContain(secret.slice(0, 18));
+				expect(page.details).toMatchObject({
+					model: "anthropic/claude-sonnet-4-5",
+					effort: ThinkingLevel.Low,
+					activity: "Responding",
+					context: { tokens: expect.any(Number), window: expect.any(Number) },
+				});
 				return true;
 			});
 		} finally {
@@ -290,7 +298,24 @@ describe("focused view of a worker-homed agent session", () => {
 		const complete = await remote.companionChat({ version });
 		expect(complete.stream).toBe("");
 		expect(complete.messages?.at(-1)?.text).toContain("Hello");
+		expect(complete.details?.activity).toBeUndefined();
 		expect(JSON.stringify(complete)).not.toContain(secret);
+
+		remote.setTodoPhases([{ name: "Worker tasks", tasks: [{ content: `Check ${secret}`, status: "pending" }] }]);
+		await waitFor(async () => (await probe.report("W1")).todoPhases.length > 0);
+		const updated = await remote.companionChat({ version: complete.version });
+		expect(updated.version).toBe(complete.version);
+		expect(updated.messages).toBeUndefined();
+		expect(updated.details?.todos).toMatchObject([
+			{ name: "Worker tasks", tasks: [{ content: expect.stringContaining("Check "), status: "pending" }] },
+		]);
+		expect(JSON.stringify(updated.details)).not.toContain(secret);
+
+		remote.setTodoPhases([]);
+		await waitFor(async () => (await probe.report("W1")).todoPhases.length === 0);
+		const cleared = await remote.companionChat({ version: updated.version });
+		expect(cleared.version).toBe(updated.version);
+		expect(cleared.details?.todos).toBeUndefined();
 	});
 
 	it("refocuses with the entries the worker appended while unwatched, without re-sending the earlier ones", async () => {
