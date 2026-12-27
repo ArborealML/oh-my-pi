@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
+import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
@@ -22,6 +24,8 @@ import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-
 import { type FileDiagnosticsResult, FileFormatResult } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { type ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { commitFiles, initRepo } from "../helpers/tcodingagen38";
+import { fileToolSession } from "../helpers/Ucodingagen26";
 
 const TEST_SERVER: ServerConfig = { command: "test-lsp", fileTypes: ["ts"], rootMarkers: [] };
 const FORMATTED = "export const value = 1;\n";
@@ -253,6 +257,51 @@ describe("LSP diagnostics freshness", () => {
 		expect(failed).toEqual({ content: UNFORMATTED, failed: true, unsupported: false });
 		expect(unsupported).toEqual({ content: UNFORMATTED, failed: false, unsupported: true });
 		expect(sendRequest).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps URI formatting after failed sync out of the tool's selective patch", async () => {
+		const target = file("a.ts");
+		const baseline = "export const value = 0;\n";
+		const foreign = "/* another writer during failed synchronization */";
+		const returned = `${UNFORMATTED}${foreign}\n`;
+		await initRepo(cwd);
+		await commitFiles(cwd, { "a.ts": baseline });
+		const client = createClient(cwd, TEST_SERVER);
+		client.serverCapabilities = { documentFormattingProvider: true };
+		mockServers([["test-lsp", TEST_SERVER]]);
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "syncContent").mockRejectedValue(new Error("document synchronization failed"));
+		vi.spyOn(lspClient, "notifySaved").mockResolvedValue();
+		vi.spyOn(lspClient, "sendRequest").mockImplementation((async () => {
+			await Bun.write(target, returned);
+			const fromDisk = await Bun.file(target).text();
+			await Bun.write(target, UNFORMATTED);
+			return [{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: fromDisk }];
+		}) as typeof lspClient.sendRequest);
+		const journal = new ChangeJournal(file("artifacts"));
+		const session = fileToolSession(cwd, {
+			enableLsp: true,
+			settings: Settings.isolated({ "lsp.formatOnWrite": true, "lsp.diagnosticsOnWrite": false }),
+			bindFileChanges: () => async intent => ({
+				confirm: await journal.beginChange({
+					...intent,
+					agent: "Main",
+					execution: { session: "test", host: "local", kind: "main", cwd },
+				}),
+				recordForCommit: (before, after) => {
+					const observed = { ...intent, agent: "Main" };
+					if (before === undefined || after === undefined) journal.recordUnstored(observed);
+					else journal.recordChange({ ...observed, before, after });
+				},
+			}),
+		});
+		await new WriteTool(session).execute("write", { path: target, content: UNFORMATTED });
+		expect(await Bun.file(target).text()).toBe(returned);
+		const draft = await createDraft({ cwd, journal, caller: "Main" });
+		expect(draft.selection()).toMatchObject([{ path: "a.ts", after: { text: UNFORMATTED } }]);
+		expect(await journal.snapshots(await journal.read())).toEqual([
+			{ agent: "Main", before: baseline, after: UNFORMATTED },
+		]);
 	});
 
 	it("prefers a dedicated isLinter formatter over a co-located type-checker for formatting", async () => {

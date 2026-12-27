@@ -26,7 +26,7 @@ import {
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
-import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
+import { captureFileChange } from "./file-change";
 import {
 	extractUriScheme,
 	InternalUrlRouter,
@@ -47,7 +47,7 @@ import { notifyWorkspaceWatchedFiles } from "../lsp/client";
 import { FileChangeType } from "../lsp/types";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
-import type { ToolSession } from "../tools";
+import type { BeginFileChange, ToolSession } from "../tools/registry";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
 import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
 import { approvalTargetKey } from "../tools/approval-targets";
@@ -792,6 +792,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		_onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
+		const primaryCall = context?.primarySessionToolCall && !context.parentToolCallId ? context.toolCall : undefined;
+		const begin = this.session.bindFileChanges?.("edit", toolCallId, primaryCall, this.customWireName);
 		// After the batch's earlier commands and its earlier calls on these files (or on files they cannot name);
 		// edits to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
 		// flush covers their files.
@@ -803,15 +805,16 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				input: params.input,
 				signal,
 				apply: (path, edits, rawSnapshot) =>
-					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
+					this.#execute(toolCallId, { path, edits }, begin, signal, context, rawSnapshot),
 			});
 		}
-		return this.#execute(toolCallId, params, signal, context);
+		return this.#execute(toolCallId, params, begin, signal, context);
 	}
 
 	async #execute(
 		toolCallId: string,
 		params: EditParams,
+		begin: BeginFileChange | undefined,
 		signal?: AbortSignal,
 		context?: AgentToolContext,
 		rawSnapshot?: string,
@@ -853,7 +856,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 							path: request.path,
 						});
 					}
-					const response = await this.#write(request, current, signal);
+					const response = await this.#write(request, current, signal, begin);
 					const notice = resolveCheckoutNotice?.({
 						path: request.path,
 						moveTo: request.moveTo,
@@ -923,6 +926,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 					snapshot,
 					writethrough: createEditWritethrough(this.session),
 					signal,
+					begin,
 				});
 				if (repaired) getEditStore(this.session).invalidate(snapshot.path);
 			} catch (error) {
@@ -1263,7 +1267,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return { written: request.content };
 	}
 
-	async #write(request: EditWriteRequest, call: EditCall, signal?: AbortSignal): Promise<EditWriteResponse> {
+	async #write(
+		request: EditWriteRequest,
+		call: EditCall,
+		signal: AbortSignal | undefined,
+		begin: BeginFileChange | undefined,
+	): Promise<EditWriteResponse> {
 		const fetched = call.fetched.get(request.path);
 		if (fetched) return this.#writeRemote(fetched, request, signal);
 		const unfetched = remoteMirrorUrl(request.path);
@@ -1272,20 +1281,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				path: request.path,
 			});
 		}
-		const journaled = this.session.recordFileChange !== undefined;
-		const before = journaled ? await readSnapshot(request.path) : undefined;
-		const journal = (file: string, after: string | null, snapshot: FileSnapshot | undefined = before) => {
-			if (!snapshot) return;
-			this.session.recordFileChange?.({
-				path: file,
-				tool: "edit",
-				before: snapshot.text,
-				after,
-			});
-		};
+		const capture = (file: string, op: "write" | "delete") =>
+			captureFileChange(this.session, { path: file, tool: "edit", op }, begin, signal);
 		if (request.op === "delete") {
+			const mutation = await capture(request.path, "delete");
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
-			journal(request.path, null);
+			await mutation?.finish(null);
 			if (this.session.enableLsp ?? true) {
 				await notifyWorkspaceWatchedFiles(
 					this.session.cwd,
@@ -1313,13 +1314,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				throw new ToolError("Native edit move request omitted destination", { path: request.path });
 			}
 			const mode = await movedFileMode(request.path);
-			const destination = journaled ? await readSnapshot(request.moveTo) : undefined;
+			const source = await capture(request.path, "delete");
+			const destination = await capture(request.moveTo, "write");
 			await mkdirAllowingFallback(path.dirname(request.moveTo));
 			await writeFileWithFallback(request.moveTo, request.content);
+			await destination?.finish(request.content);
 			if (mode !== undefined) await chmodMovedFile(request.moveTo, mode);
+			signal?.throwIfAborted();
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
-			journal(request.path, null);
-			journal(request.moveTo, request.content, destination);
+			await source?.finish(null);
 			if (this.session.enableLsp ?? true) {
 				await notifyWorkspaceWatchedFiles(
 					this.session.cwd,
@@ -1342,6 +1345,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			};
 		}
 
+		const mutation = await capture(request.path, "write");
 		const bridge = await routeWriteThroughBridge(
 			this.session,
 			request.displayPath,
@@ -1350,7 +1354,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			signal,
 		);
 		if (bridge) {
-			journal(request.path, bridge.text);
+			if (!bridge.driftedFromRequest) await mutation?.finish(request.content, true);
 			return { written: bridge.text };
 		}
 
@@ -1379,8 +1383,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				? {
 						id: request.lspBatchId,
 						flush: request.flushLsp,
-						onFormatted: (formattedFrom, formatted) =>
-							journal(request.path, formatted, before && { text: formattedFrom }),
 					}
 				: undefined,
 			destination => {
@@ -1388,6 +1390,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				began = true;
 				return this.#deferredDiagnostics.begin(request.path);
 			},
+			undefined,
+			mutation,
 		);
 
 		if (preWriteBytes !== undefined) {
@@ -1416,7 +1420,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 
 		if (!began) this.session.bumpFileMutationVersion?.(request.path);
-		journal(request.path, diagnostics.finalContent);
 		return {
 			written: diagnostics.finalContent,
 			diagnosticsJson: diagnostics.diagnostics ? JSON.stringify(diagnostics.diagnostics) : undefined,

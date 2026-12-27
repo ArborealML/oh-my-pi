@@ -134,6 +134,13 @@ export interface WritethroughResult {
  */
 export type WritethroughCommitHook = (finalContent: string) => Promise<void>;
 
+/** Optional evidence sink. Formatters can edit in place, so check their input just before committing their output. */
+interface WritethroughEvidence {
+	finish(content: string): Promise<void>;
+	canRecordFormatting(before: string): Promise<boolean>;
+	observeFormat(before: string, after: string): Promise<void>;
+}
+
 /** Callback type for the LSP writethrough */
 export type WritethroughCallback = (
 	dst: string,
@@ -143,6 +150,7 @@ export type WritethroughCallback = (
 	batch?: LspWritethroughBatchRequest,
 	getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
 	onCommitted?: WritethroughCommitHook,
+	evidence?: WritethroughEvidence,
 ) => Promise<WritethroughResult>;
 
 /** No-op writethrough callback */
@@ -154,8 +162,10 @@ export async function writethroughNoop(
 	_batch?: LspWritethroughBatchRequest,
 	_getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
 	onCommitted?: WritethroughCommitHook,
+	evidence?: WritethroughEvidence,
 ): Promise<WritethroughResult> {
 	await writeFileWithFallback(dst, content, file);
+	await evidence?.finish(content);
 	await onCommitted?.(content);
 	return { finalContent: content };
 }
@@ -170,27 +180,18 @@ interface PendingWritethrough {
 	 * back to these when that read is denied.
 	 */
 	content: string;
-	/** The batch's {@link LspWritethroughBatchRequest.onFormatted} of the call that wrote this entry. */
-	onFormatted?: WritethroughFormatHook;
+	evidence?: WritethroughEvidence;
 }
 
 interface RunLspWritethroughOptions {
 	contentAlreadyWritten?: boolean;
 	onCommitted?: WritethroughCommitHook;
+	evidence?: WritethroughEvidence;
 }
-
-/**
- * Reports a batch flush's formatting of a file whose call already returned the unformatted bytes, so the
- * rewrite can be journaled as that call's own (as a single formatted write journals its final bytes).
- * Receives the bytes the flush formatted and the bytes it committed.
- */
-export type WritethroughFormatHook = (before: string, after: string) => void;
 
 interface LspWritethroughBatchRequest {
 	id: string;
 	flush: boolean;
-	/** Runs when a flush other than this call's own formats this call's file. */
-	onFormatted?: WritethroughFormatHook;
 }
 
 interface LspWritethroughBatchState {
@@ -440,9 +441,21 @@ async function runLspWritethrough(
 	// Bytes this operation has committed to disk; `undefined` until they land
 	// there (the caller already wrote `content` when `contentAlreadyWritten`).
 	let diskContent = contentAlreadyWritten ? content : undefined;
+	let formattedFromSuppliedText = false;
+	const evidence = runOptions?.evidence;
 	const writeContent = async (value: string) => {
+		const previous = diskContent;
+		// Seeing the original bytes on disk cannot prove what the formatter read earlier.
+		// Require a transformation of supplied text in addition to checking the current input.
+		const recordFormat =
+			evidence &&
+			previous !== undefined &&
+			formattedFromSuppliedText &&
+			(await evidence.canRecordFormatting(previous));
 		await writeFileWithFallback(dst, value, file);
 		diskContent = value;
+		if (previous === undefined && (value === content || formattedFromSuppliedText)) await evidence?.finish(value);
+		else if (recordFormat) await evidence?.observeFormat(previous, value);
 	};
 	/** Commit {@link finalContent} unless those exact bytes are already on disk. */
 	const commitWrite = async () => {
@@ -539,6 +552,7 @@ async function runLspWritethrough(
 					minVersionsPromise,
 				]);
 				finalContent = formattedContent.content;
+				formattedFromSuppliedText = formattedContent.fromSuppliedText === true;
 				minVersions = capturedVersions;
 				if (formattedContent.failed) {
 					formatter = FileFormatResult.FAILED;
@@ -564,6 +578,10 @@ async function runLspWritethrough(
 					await commitWrite();
 					await notifyWriteCommitted(operationSignal);
 					await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, operationSignal);
+				} else if (enableFormat && evidence && diskContent === undefined) {
+					// Keep the requested write separate from the URI-only formatter response.
+					// The response can change the final file, but cannot prove this tool's patch.
+					await writeContent(content);
 				}
 
 				// 1. Sync original content to LSP servers
@@ -573,6 +591,7 @@ async function runLspWritethrough(
 				if (enableFormat) {
 					const formatted = await formatContent(documentPath, content, cwd, lspServers, operationSignal);
 					finalContent = formatted.content;
+					formattedFromSuppliedText = formatted.fromSuppliedText === true;
 					if (formatted.failed) {
 						formatter = FileFormatResult.FAILED;
 					} else if (formatted.unsupported) {
@@ -718,14 +737,14 @@ async function flushWritethroughBatch(
 			entry.file,
 			deferredInner,
 			// Earlier entries ran their own calls' hooks when those calls wrote them.
-			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
+			{
+				contentAlreadyWritten: true,
+				onCommitted: entry.dst === requestedDst ? onCommitted : undefined,
+				evidence: entry.evidence,
+			},
 		);
 		finalContents.set(entry.dst, diag.finalContent);
-		if (diag.formatted) {
-			// The requested entry's caller journals its own final bytes from the returned result.
-			if (entry.dst === requestedDst) requestedFormatted = true;
-			else entry.onFormatted?.(content, diag.finalContent);
-		}
+		if (diag.formatted && entry.dst === requestedDst) requestedFormatted = true;
 		bundle?.finalize(diag.diagnostics);
 		results.push(diag.diagnostics);
 	}
@@ -756,6 +775,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		batch?: LspWritethroughBatchRequest,
 		getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
 		onCommitted?: WritethroughCommitHook,
+		evidence?: WritethroughEvidence,
 	) => {
 		const changeType = (await Bun.file(dst).exists()) ? FileChangeType.Changed : FileChangeType.Created;
 		if (!batch) {
@@ -775,7 +795,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 				signal,
 				file,
 				deferredInner,
-				{ onCommitted },
+				{ onCommitted, evidence },
 			);
 			bundle?.finalize(diagnostics.diagnostics);
 			return diagnostics;
@@ -784,7 +804,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		// File commits are never deferred: the batch owns only LSP post-processing,
 		// so a later flush cannot replay an obsolete whole-file snapshot.
 		try {
-			await writethroughNoop(dst, content, signal, file);
+			await writethroughNoop(dst, content, signal, file, undefined, undefined, undefined, evidence);
 		} catch (error) {
 			if (batch.flush) {
 				const pending = writethroughBatches.get(batch.id);
@@ -811,7 +831,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		}
 
 		const state = getOrCreateWritethroughBatch(batch.id, resolvedOptions);
-		state.entries.set(dst, { dst, file, changeType, content, onFormatted: batch.onFormatted });
+		state.entries.set(dst, { dst, file, changeType, content, evidence });
 		if (!batch.flush) {
 			// The flush formats and diagnoses this entry after this call returns, so
 			// these bytes are the call's result: run its hook on them now.

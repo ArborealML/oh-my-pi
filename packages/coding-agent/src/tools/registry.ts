@@ -1,4 +1,11 @@
-import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentOptions,
+	AgentTelemetryConfig,
+	AgentTool,
+	AgentToolContext,
+	ToolCallContext,
+} from "@oh-my-pi/pi-agent-core";
+import type { ChangeIntent, ConfirmChange } from "../commit/selective/journal";
 import type { ToolConversationState } from "./tool-state";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -169,6 +176,14 @@ export interface FileChangeReport {
 	/** Agent whose work this is, when not the reporting session's own (isolated subagent merge-back). */
 	agent?: { agent: string; parent?: string };
 }
+
+export type FileChangeIntent = Pick<ChangeIntent, "path" | "tool" | "op" | "automated">;
+export interface BoundFileChange {
+	confirm: ConfirmChange;
+	/** Keep a selective-commit record without asserting Companion provenance. */
+	recordForCommit(before: string | null | undefined, after: string | null | undefined): void;
+}
+export type BeginFileChange = (intent: FileChangeIntent) => Promise<BoundFileChange | undefined>;
 
 /** Session context for tool factories */
 export interface ToolSession {
@@ -615,6 +630,13 @@ export interface ToolSession {
 	 * Never throws.
 	 */
 	recordFileChange?(change: FileChangeReport): void;
+	/** Bind the owning session and message before a tool waits on other calls. */
+	bindFileChanges?(
+		tool: FileChangeIntent["tool"],
+		id: string,
+		call?: ToolCallContext,
+		wireName?: string,
+	): BeginFileChange | undefined;
 	/** Get the active OpenTelemetry config so subagent dispatch can forward
 	 *  the parent's tracer/hooks with the subagent's own identity stamped. */
 	getTelemetry?: () => AgentTelemetryConfig | undefined;

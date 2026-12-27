@@ -270,6 +270,7 @@ import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-over
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
 import { CompanionBridge, companionOptions } from "./companion-bridge";
+import { companionChanges } from "./companion-changes";
 import { completeCompanionSlashArgument } from "./companion-completion";
 import {
 	createCompanionControls,
@@ -6467,6 +6468,27 @@ export class InteractiveMode implements InteractiveModeContext {
 						keepInFlightToolCalls: true,
 					}).messages,
 				imageRoot: () => process.cwd(),
+				changes: async (mask, path, record) => {
+					const dir = this.sessionManager.getArtifactsDir();
+					if (
+						!dir ||
+						this.collabGuest ||
+						this.viewSession !== this.session ||
+						this.sessionManager.getCwd() !== process.cwd()
+					)
+						return undefined;
+					const leaf = this.sessionManager.getLeafId();
+					const result = await companionChanges(dir, process.cwd(), this.sessionManager, mask, path, record);
+					if (
+						this.collabGuest ||
+						this.viewSession !== this.session ||
+						dir !== this.sessionManager.getArtifactsDir() ||
+						leaf !== this.sessionManager.getLeafId() ||
+						this.sessionManager.getCwd() !== process.cwd()
+					)
+						return undefined;
+					return result;
+				},
 				todos: () => this.session.getTodoPhases(),
 				commands: () => this.#companionCommandNames(),
 				turns: createCompanionTurns(this, {

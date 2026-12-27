@@ -30,7 +30,7 @@ import {
 	writeArchive,
 } from "@oh-my-pi/pi-utils/ar";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
-import { readSnapshot } from "../commit/selective/journal";
+import { captureFileChange } from "../edit/file-change";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
 import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
 import { createLspWritethrough, type WritethroughCallback, writethroughNoop } from "../lsp";
@@ -613,6 +613,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		onUpdate?: AgentToolUpdateCallback<WriteToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<WriteToolDetails>> {
+		const primaryCall = context?.primarySessionToolCall && !context.parentToolCallId ? context.toolCall : undefined;
+		const begin = this.session.bindFileChanges?.("write", toolCallId, primaryCall);
 		// After the batch's earlier commands and its earlier calls on this file (or on files they cannot name);
 		// writes to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
 		// flush covers their files.
@@ -767,7 +769,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const writeBytes = writeContent === cleanContent ? cleanBytes : Buffer.byteLength(writeContent, "utf8");
 			emitWriteProgress(writeBytes, displayPath, absolutePath);
 
-			const before = this.session.recordFileChange ? await readSnapshot(absolutePath) : undefined;
+			const mutation = await captureFileChange(
+				this.session,
+				{ path: absolutePath, tool: "write", op: "write" },
+				begin,
+				signal,
+			);
 			const fileResult = (
 				finalContent: string,
 				bytes: number,
@@ -775,14 +782,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				conventionNote?: string,
 				diagnostics?: WriteToolDetails["diagnostics"],
 			): AgentToolResult<WriteToolDetails> => {
-				if (before) {
-					this.session.recordFileChange?.({
-						path: absolutePath,
-						tool: "write",
-						before: before.text,
-						after: finalContent,
-					});
-				}
 				const lines = [
 					maybeWriteSnapshotHeader(this.session, absolutePath, finalContent, displayPath),
 					`Successfully wrote ${bytes} bytes to ${displayPath}`,
@@ -808,6 +807,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			// Editor-visible paths go through the ACP bridge; internal artifacts (local:// plans) are OMP's.
 			const bridgeWrite = await routeWriteThroughBridge(this.session, path, absolutePath, cleanContent, signal);
 			if (bridgeWrite) {
+				if (!bridgeWrite.driftedFromRequest) await mutation?.finish(cleanContent, true);
 				// Key the header and executable bit on the verified post-write content so a drifted
 				// write (client format-on-save) still hands back a tag that matches the disk.
 				const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, bridgeWrite.text);
@@ -825,22 +825,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				writeContent,
 				signal,
 				undefined,
-				batchRequest && {
-					...batchRequest,
-					onFormatted: (formattedFrom, formatted) => {
-						if (!before) return;
-						this.session.recordFileChange?.({
-							path: absolutePath,
-							tool: "write",
-							before: formattedFrom,
-							after: formatted,
-						});
-					},
-				},
+				batchRequest,
 				dst => deferred?.begin(dst),
 				async committed => {
 					madeExecutable = await maybeMarkExecutableForShebang(absolutePath, committed);
 				},
+				mutation,
 			);
 			if (!deferred || batchRequest?.flush === false) {
 				this.session.bumpFileMutationVersion?.(absolutePath);

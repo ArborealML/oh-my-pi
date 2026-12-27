@@ -19,7 +19,10 @@ import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir as repoDir } from "../helpers/tcodingagen38";
 
-function createFormatter(format: (filePath: string, content: string) => Promise<string>): ServerConfig {
+function createFormatter(
+	format: (filePath: string, content: string) => Promise<string>,
+	formatsSuppliedText?: true,
+): ServerConfig {
 	return {
 		command: "test-formatter",
 		fileTypes: ["ts"],
@@ -27,6 +30,7 @@ function createFormatter(format: (filePath: string, content: string) => Promise<
 		createClient: () =>
 			({
 				format,
+				formatsSuppliedText,
 				lint: async () => [],
 			}) satisfies LinterClient,
 	};
@@ -138,7 +142,7 @@ describe("write tool batch flush under lsp.formatOnWrite", () => {
 		sessionManager = SessionManager.inMemory(os.tmpdir());
 		authStorage = await AuthStorage.create(":memory:");
 		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		const formatter = createFormatter(async (_filePath, content) => content.replaceAll("=1", " = 1;"));
+		const formatter = createFormatter(async (_filePath, content) => content.replaceAll("=1", " = 1;"), true);
 		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["formatter", formatter]]);
 	});
 
@@ -147,6 +151,96 @@ describe("write tool batch flush under lsp.formatOnWrite", () => {
 		authStorage.close();
 		await sessionManager.close();
 		await cleanupTempDirs();
+	});
+
+	function evidenceSession(root: string, journal: ChangeJournal): ToolSession {
+		return {
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			enableLsp: true,
+			settings: Settings.isolated({ "lsp.formatOnWrite": true, "lsp.diagnosticsOnWrite": false }),
+			bindFileChanges: () => async intent => ({
+				confirm: await journal.beginChange({
+					...intent,
+					agent: "Main",
+					execution: { session: "test", host: "local", kind: "main", cwd: root },
+				}),
+				recordForCommit: (before, after) => {
+					const observed = { ...intent, agent: "Main" };
+					if (before === undefined || after === undefined) journal.recordUnstored(observed);
+					else journal.recordChange({ ...observed, before, after });
+				},
+			}),
+		};
+	}
+
+	it.each([
+		["still visible", false],
+		["restored before attribution", true],
+	] as const)(
+		"excludes an in-place formatter's ambient readback with the intervening save %s",
+		async (_case, restore) => {
+			const root = await repoDir("omp-formatter-readback-");
+			const file = path.join(root, "a.ts");
+			await initRepo(root);
+			await commitFiles(root, { "a.ts": "const a = 0;\n" });
+			const foreign = "/* later external save */\n";
+			const formatter = createFormatter(async (target, requested) => {
+				await Bun.write(target, `const a=1\n${foreign}`);
+				const readback = await Bun.file(target).text();
+				if (restore) await Bun.write(target, requested);
+				return readback;
+			});
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["formatter", formatter]]);
+			const journal = new ChangeJournal(await repoDir());
+			await new WriteTool(evidenceSession(root, journal)).execute("write", { path: file, content: "const a=1\n" });
+			expect(await Bun.file(file).text()).toContain(foreign);
+			const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+			expect(draft.diff()).not.toContain(foreign.trim());
+			expect(await journal.snapshots(await journal.read())).toEqual([
+				{ agent: "Main", before: "const a = 0;\n", after: "const a=1\n" },
+			]);
+		},
+	);
+
+	it("does not select foreign lines seen during the requested entry's formatter flush", async () => {
+		const root = await repoDir("omp-batch-foreign-lines-");
+		await initRepo(root);
+		await commitFiles(root, { "a.ts": "const a = 0;\n", "b.ts": "const b = 0;\n" });
+		const journal = new ChangeJournal(await repoDir());
+		const foreign = "/* external editor line */";
+		const formatter = createFormatter(async (file, content) => {
+			if (path.basename(file) === "a.ts") await Bun.write(path.join(root, "b.ts"), `const b=1\n${foreign}\n`);
+			return content.replaceAll("=1", " = 1;");
+		}, true);
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["formatter", formatter]]);
+		const tool = new WriteTool(evidenceSession(root, journal));
+		const calls = [
+			{ id: "a", name: "write" },
+			{ id: "b", name: "write" },
+		];
+		const batchId = `journal-foreign-${crypto.randomUUID()}`;
+		for (const [index, { id }] of calls.entries()) {
+			const context: AgentToolContext = {
+				sessionManager,
+				modelRegistry: new ModelRegistry(authStorage, path.join(root, ".models.yml")),
+				model: undefined,
+				isIdle: () => true,
+				hasQueuedMessages: () => false,
+				abort: () => {},
+				toolCall: { batchId, index, total: calls.length, toolCalls: calls },
+			};
+			await tool.execute(id, { path: `${id}.ts`, content: `const ${id}=1\n` }, undefined, undefined, context);
+		}
+		expect(await Bun.file(path.join(root, "b.ts")).text()).toContain(foreign);
+		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+		expect(draft.diff()).not.toContain(foreign);
+		const records = (await journal.read()).filter(record => record.path === path.join(root, "b.ts"));
+		expect(await journal.snapshots(records)).toEqual([
+			{ agent: "Main", before: "const b = 0;\n", after: "const b=1\n" },
+		]);
 	});
 
 	it("journals the formatting of earlier entries, so commit.draft selects them whole", async () => {
@@ -187,8 +281,10 @@ describe("write tool batch flush under lsp.formatOnWrite", () => {
 
 		expect(await Bun.file(path.join(root, "a.ts")).text()).toBe("const a = 1;\n");
 		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
-		expect(draft.selection().map(change => change.path)).toEqual(["a.ts", "b.ts"]);
-		expect(draft.summary()).not.toContain("unrecorded change");
+		expect(draft.selection()).toMatchObject([
+			{ path: "a.ts", after: { text: "const a = 1;\n" } },
+			{ path: "b.ts", after: { text: "const b = 1;\n" } },
+		]);
 	});
 });
 

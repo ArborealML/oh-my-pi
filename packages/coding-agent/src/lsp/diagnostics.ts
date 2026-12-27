@@ -723,6 +723,8 @@ export type FormatContentResult = {
 	content: string;
 	failed: boolean;
 	unsupported: boolean;
+	/** Positive provenance: the selected formatter transformed the supplied text. */
+	fromSuppliedText?: true;
 };
 
 /**
@@ -767,7 +769,12 @@ export async function formatContent(
 			if (serverConfig.createClient) {
 				const linterClient = getLinterClient(serverName, serverConfig, cwd);
 				const formattedContent = await linterClient.format(absolutePath, content);
-				return { content: formattedContent, failed: false, unsupported: false };
+				return {
+					content: formattedContent,
+					failed: false,
+					unsupported: false,
+					...(linterClient.formatsSuppliedText && { fromSuppliedText: true }),
+				};
 			}
 
 			// Default: use LSP. Initialization failures are formatter failures;
@@ -781,7 +788,7 @@ export async function formatContent(
 				continue;
 			}
 
-			// Request formatting (content already synced)
+			// A URI-only request does not say which document version the formatter saw.
 			const edits = (await sendRequest(
 				client,
 				"textDocument/formatting",
@@ -796,7 +803,7 @@ export async function formatContent(
 				return { content, failed: false, unsupported: false };
 			}
 
-			// Apply edits in-memory and return
+			// Apply the edits for the tool's result, but do not claim their provenance.
 			return { content: applyTextEditsToString(content, edits), failed: false, unsupported: false };
 		} catch {
 			// A formatter was available but the request failed;

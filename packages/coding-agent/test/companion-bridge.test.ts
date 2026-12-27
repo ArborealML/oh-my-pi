@@ -70,6 +70,7 @@ type Frame =
 	| StateFrame
 	| { type: "receipt"; id: string; request: string; command: string; status: string }
 	| { type: "history"; messages: StateFrame["state"]["messages"]; history: StateFrame["state"]["history"] }
+	| { type: "explorer"; request: string; reply: { kind: string; truncated?: boolean } }
 	| {
 			type: "agentchat";
 			id: string;
@@ -104,6 +105,7 @@ function link(
 		receipts?: CompanionReceipts;
 		activity?: () => string | undefined;
 		journalRevision?: () => Promise<string | undefined>;
+		changes?: () => Promise<{ edits: []; truncated: boolean }>;
 		controls?: CompanionControls;
 		mask?: (text: string) => string;
 		context?: () => StateFrame["state"]["context"];
@@ -213,6 +215,53 @@ function link(
 		},
 	};
 }
+
+it("does not deliver a pending Explorer read to another branch or start a turn", async () => {
+	const reading = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let submitted = false;
+	let reads = 0;
+	const connection = link(
+		async () => {
+			submitted = true;
+		},
+		{
+			changes: async () => {
+				reads++;
+				reading.resolve();
+				await release.promise;
+				return { edits: [], truncated: false };
+			},
+		},
+	);
+	try {
+		const { branch } = (await connection.next("state")).state;
+		const query = {
+			type: "explorer",
+			id: "first",
+			request: "old",
+			project: "/test",
+			branch,
+			query: { op: "changes" },
+		};
+		connection.send(query);
+		await reading.promise;
+		connection.session.navigation++;
+		release.resolve();
+		expect((await connection.next("explorer")).reply.kind).toBe("error");
+		connection.bridge.changed();
+		const next = (await connection.next("state", f => f.state.branch !== branch)).state;
+		connection.send({ ...query, request: "different", branch: next.branch, project: "/other" });
+		expect((await connection.next("explorer")).reply.kind).toBe("error");
+		connection.send({ ...query, request: "new", branch: next.branch });
+		expect((await connection.next("explorer")).reply).toMatchObject({ kind: "changes", truncated: false });
+		expect(reads).toBe(2);
+		expect(submitted).toBe(false);
+	} finally {
+		release.resolve();
+		connection.close();
+	}
+});
 
 it("publishes a clone revision only for the still-idle branch whose journal was checked", async () => {
 	const stale = Promise.withResolvers<string>();

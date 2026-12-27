@@ -278,6 +278,9 @@ export interface LinterClient {
 	/** Format file content. Returns formatted content. */
 	format(filePath: string, content: string): Promise<string>;
 
+	/** Set only when format transforms the supplied text, never a readback of the workspace file. */
+	readonly formatsSuppliedText?: true;
+
 	/** Get diagnostics for a file. Content should already be written to disk. */
 	lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]>;
 

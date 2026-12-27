@@ -18,6 +18,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { gunzipSync } from "node:zlib";
 import type { ShellFileChange } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "../../session/artifacts-dir-entries";
@@ -25,6 +26,8 @@ import { changedRegionsWithin, fromLines, toLines } from "./attribution";
 
 /** Larger snapshots are not stored; their record leaves the path without replayable history. */
 const MAX_SNAPSHOT_CHARS = 8 * 1024 * 1024;
+/** Reads are bounded in bytes before decoding, including after a write. */
+export const MAX_SNAPSHOT_BYTES = MAX_SNAPSHOT_CHARS;
 /** Deltas whose JSON is longer go to the blob store instead of the journal line. */
 const INLINE_DELTA_CHARS = 4096;
 /** Added or removed lines up to which a write is diffed exactly; a larger rewrite is one replaced block. */
@@ -33,6 +36,12 @@ const MAX_DELTA_EDITS = 1024;
 const TIP_CACHE_CHARS = 32 * 1024 * 1024;
 /** Decodes snapshots byte for byte: a leading UTF-8 BOM stays part of the text, as it is on disk. */
 const UTF8 = new TextDecoder("utf-8", { ignoreBOM: true });
+const STRICT_UTF8 = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
+const EVIDENCE_TAIL_BYTES = 2 * 1024 * 1024;
+const EVIDENCE_PATCH_BYTES = 128 * 1024;
+const EVIDENCE_REPLAY_BYTES = 4 * 1024 * 1024;
+const EVIDENCE_REPLAY_RECORDS = 512;
+const BLOB_KEY = /^[0-9a-z]{1,8}-[0-9a-z]{1,13}$/u;
 
 /** Identity of the agent a record belongs to. */
 export interface JournalAgent {
@@ -40,6 +49,43 @@ export interface JournalAgent {
 	agent: string;
 	/** Parent agent id; absent for the root agent. */
 	parent?: string;
+}
+
+/** Execution facts captured at dispatch; not sent to Companion. */
+export interface ChangeExecution {
+	session: string;
+	host: string;
+	cwd: string;
+	worktree?: string;
+	revision?: string;
+	kind: "main" | "sub" | "advisor";
+	requester?: "user" | "agent" | "automation";
+	automated?: boolean;
+	/** False when a target resolves outside the execution workspace. */
+	shareable?: boolean;
+	turn?: string;
+	call?: string;
+	callName?: string;
+	/** Timestamp of the assistant message whose batch is executing. */
+	messageAt?: number;
+}
+
+export interface ChangeIntent extends JournalAgent {
+	tool: "edit" | "write";
+	path: string;
+	op: "write" | "delete";
+	automated?: boolean;
+	execution: ChangeExecution;
+}
+
+type IntentRecord = ChangeIntent & { type: "edit-intent" | "edit-noop"; id: string; at: number };
+
+/** Finishes a known mutation. Leaving the callback uncalled records an unknown outcome. */
+export type ConfirmChange = (before: string | null | undefined, after: string | null) => Promise<void>;
+
+export interface EvidenceRow {
+	record: ChangeRecord | IntentRecord;
+	id: string;
 }
 
 /**
@@ -76,6 +122,12 @@ export interface ChangeRecord extends JournalAgent {
 	edit?: StoredDelta;
 	/** Hash of the content after the write, checked on replay. */
 	sum?: string;
+	beforeSum?: string;
+	/** Pairs this observation with an earlier intent. */
+	intent?: string;
+	/** Only a supported writer can confirm its own bytes. Observations are not proof. */
+	verified?: true;
+	execution?: ChangeExecution;
 }
 
 /** Content snapshot passed to {@link ChangeJournal.recordChange}; `null` = file absent. */
@@ -84,6 +136,7 @@ export interface ChangeInput extends JournalAgent {
 	path: string;
 	before: string | null;
 	after: string | null;
+	execution?: ChangeExecution;
 }
 
 /** One recorded write with the content around it, as replayed by {@link ChangeJournal.snapshots}. */
@@ -99,15 +152,61 @@ export interface RecordedWrite {
 export interface FileSnapshot {
 	/** Content; `null` when the file does not exist. */
 	text: string | null;
+	inode?: { dev: number; ino: number };
 }
 
-/** Read `file` before writing it; `undefined` when it cannot be read (the write then goes unjournaled). */
+/** Read a bounded text snapshot. An absent file is distinct from unreadable or unsupported content. */
 export async function readSnapshot(file: string): Promise<FileSnapshot | undefined> {
 	try {
-		return { text: UTF8.decode(await Bun.file(file).bytes()) };
+		const fileBytes = await readRegular(file, MAX_SNAPSHOT_BYTES, false);
+		if (!fileBytes || fileBytes.bytes.includes(0)) return undefined;
+		return { text: STRICT_UTF8.decode(fileBytes.bytes), inode: fileBytes.inode };
 	} catch (error) {
 		return isEnoent(error) ? { text: null } : undefined;
 	}
+}
+
+async function readRegular(
+	file: string,
+	limit: number,
+	evidence: boolean,
+	tail = false,
+): Promise<{ bytes: Buffer; start: number; inode: { dev: number; ino: number } } | undefined> {
+	const parent = evidence ? await fs.lstat(path.dirname(file)) : undefined;
+	if (parent && !parent.isDirectory()) return;
+	const observed = evidence ? await fs.lstat(file) : await fs.stat(file);
+	if (!observed.isFile() || (evidence && observed.nlink !== 1) || (!tail && observed.size > limit)) return;
+	await using handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+	const opened = await handle.stat();
+	if (!opened.isFile() || opened.dev !== observed.dev || opened.ino !== observed.ino) return;
+	if ((!tail && opened.size > limit) || (evidence && opened.nlink !== 1)) return;
+	if (parent) {
+		const [currentParent, current] = await Promise.all([fs.lstat(path.dirname(file)), fs.lstat(file)]);
+		if (
+			!currentParent.isDirectory() ||
+			currentParent.dev !== parent.dev ||
+			currentParent.ino !== parent.ino ||
+			!current.isFile() ||
+			current.dev !== opened.dev ||
+			current.ino !== opened.ino
+		)
+			return;
+	}
+	const start = tail ? Math.max(0, opened.size - limit) : 0;
+	const bytes = Buffer.allocUnsafe(opened.size - start);
+	let count = 0;
+	while (count < bytes.length) {
+		const { bytesRead } = await handle.read(bytes, count, bytes.length - count, start + count);
+		if (!bytesRead) return;
+		count += bytesRead;
+	}
+	const end = await handle.stat();
+	if (
+		end.size < opened.size ||
+		(!tail && (end.size !== opened.size || end.mtimeMs !== opened.mtimeMs || end.ctimeMs !== opened.ctimeMs))
+	)
+		return;
+	return { bytes, start, inode: { dev: opened.dev, ino: opened.ino } };
 }
 
 /**
@@ -201,8 +300,40 @@ export class ChangeJournal {
 	 */
 	recordChange(input: ChangeInput): void {
 		if (input.before === input.after) return;
-		const at = Date.now();
-		this.#enqueue(async () => {
+		this.#record(input, Date.now());
+	}
+
+	/** Retain a selective-commit review marker without retaining any text or claiming exact bytes. */
+	recordUnstored(input: Omit<ChangeInput, "before" | "after">): void {
+		this.#record({ ...input, before: undefined, after: undefined }, Date.now());
+	}
+
+	/** Wait for intent to reach the journal before allowing the caller to mutate the file. */
+	async beginChange(input: ChangeIntent): Promise<ConfirmChange> {
+		const intent: IntentRecord = { ...input, type: "edit-intent", id: crypto.randomUUID(), at: Date.now() };
+		try {
+			await this.#enqueue(() => this.#append(intent, true), true);
+		} catch {
+			throw new Error("Could not persist the file change intent; no write was started.");
+		}
+		return async (before, after) => {
+			if (before === after) {
+				await this.#enqueue(() => this.#append({ ...intent, type: "edit-noop" }, true));
+			} else {
+				await this.#record({ ...input, before, after }, Date.now(), intent.id);
+			}
+		};
+	}
+
+	#record(
+		input: Omit<ChangeInput, "before" | "after"> & {
+			before: string | null | undefined;
+			after: string | null | undefined;
+		},
+		at: number,
+		intent?: string,
+	) {
+		return this.#enqueue(async () => {
 			const record: ChangeRecord = {
 				type: "change",
 				at,
@@ -210,26 +341,35 @@ export class ChangeJournal {
 				parent: input.parent,
 				tool: input.tool,
 				path: input.path,
+				execution: input.execution,
+				intent,
+				verified: intent === undefined ? undefined : true,
 			};
 			// The tip returns only once this record is in the file: after a failed or unstored
 			// record the next one carries a base instead of changes against content nobody can replay.
 			const tip = this.#takeTip(input.path);
 			// Oversized and binary snapshots are not stored; drafts commit such files whole anyway.
-			const stored = [input.before, input.after].every(
-				text => text === null || (text.length <= MAX_SNAPSHOT_CHARS && !text.includes("\0")),
-			);
-			if (stored) {
-				const before = toLines(input.before);
+			const preimage = input.before;
+			const after = input.after;
+			if (
+				preimage !== undefined &&
+				after !== undefined &&
+				[preimage, after].every(
+					text => text === null || (text.length <= MAX_SNAPSHOT_CHARS && !text.includes("\0")),
+				)
+			) {
+				const before = toLines(preimage);
 				if (tip === undefined) {
-					record.base = input.before === null ? null : await this.#storeBlob(input.before);
-				} else if (tip !== input.before) {
+					record.base = preimage === null ? null : await this.#storeBlob(preimage);
+				} else if (tip !== preimage) {
 					record.gap = await this.#storeDelta(lineDelta(toLines(tip), before));
 				}
-				record.edit = await this.#storeDelta(lineDelta(before, toLines(input.after)));
-				record.sum = contentSum(input.after);
+				record.edit = await this.#storeDelta(lineDelta(before, toLines(after)));
+				record.sum = contentSum(after);
+				record.beforeSum = contentSum(preimage);
 			}
-			await this.#append(record);
-			if (stored) this.#setTip(input.path, input.after);
+			await this.#append(record, intent !== undefined);
+			if (after !== undefined && record.edit !== undefined) this.#setTip(input.path, after);
 		});
 	}
 
@@ -279,6 +419,128 @@ export class ChangeJournal {
 		return writes.length > 0 ? writes : undefined;
 	}
 
+	/** Read a bounded recent window without opening any file named by a journal row. */
+	async evidence(): Promise<{ rows: EvidenceRow[]; truncated: boolean }> {
+		let source: { bytes: Buffer; start: number } | undefined;
+		try {
+			if (!(await fs.lstat(this.dir)).isDirectory()) return { rows: [], truncated: false };
+			source = await readRegular(path.join(this.dir, CHANGE_JOURNAL_FILE), EVIDENCE_TAIL_BYTES, true, true);
+		} catch (error) {
+			return { rows: [], truncated: !isEnoent(error) };
+		}
+		if (!source) return { rows: [], truncated: true };
+		const { bytes, start } = source;
+		const rows: EvidenceRow[] = [];
+		let offset = start === 0 ? 0 : bytes.indexOf(10) + 1;
+		if (start > 0 && offset === 0) return { rows, truncated: true };
+		for (let end = bytes.indexOf(10, offset); end >= 0; end = bytes.indexOf(10, offset)) {
+			const line = bytes.subarray(offset, end);
+			const absoluteOffset = start + offset;
+			offset = end + 1;
+			if (!line.length) continue;
+			let record: EvidenceRow["record"];
+			try {
+				record = JSON.parse(STRICT_UTF8.decode(line));
+			} catch {
+				continue;
+			}
+			if (record?.type !== "change" && record?.type !== "edit-intent" && record?.type !== "edit-noop") continue;
+			if (
+				typeof record.path !== "string" ||
+				typeof record.agent !== "string" ||
+				typeof record.tool !== "string" ||
+				!Number.isSafeInteger(record.at) ||
+				record.at < 0
+			)
+				continue;
+			const id = record.type === "change" ? record.intent : record.id;
+			if (id !== undefined && (typeof id !== "string" || !/^[a-f0-9-]{36}$/u.test(id))) continue;
+			rows.push({ record, id: id ?? `${absoluteOffset.toString(36)}-${Bun.hash(line).toString(36)}` });
+		}
+		return { rows, truncated: start !== 0 || offset < bytes.length };
+	}
+
+	/** Replay through the selected observation only, with a separate Companion read budget. */
+	async evidencePatch(records: readonly ChangeRecord[]): Promise<RecordedWrite | undefined> {
+		if (records.length > EVIDENCE_REPLAY_RECORDS || records.length === 0) return;
+		let budget = EVIDENCE_REPLAY_BYTES;
+		let tip: Content | undefined;
+		const blobDir = path.join(this.dir, CHANGE_BLOBS_DIR);
+		const load = async (key: string): Promise<string | undefined> => {
+			if (typeof key !== "string" || !BLOB_KEY.test(key)) return;
+			const size = Number.parseInt(key, 36);
+			if (size > EVIDENCE_PATCH_BYTES || size > budget) return;
+			try {
+				if (!(await fs.lstat(blobDir)).isDirectory()) return;
+				const packed = await readRegular(path.join(blobDir, key), Math.min(EVIDENCE_PATCH_BYTES, budget), true);
+				if (!packed) return;
+				budget -= size + packed.bytes.length;
+				if (budget < 0) return;
+				const bytes = gunzipSync(packed.bytes, { maxOutputLength: Math.max(1, size) });
+				if (key !== `${bytes.length.toString(36)}-${Bun.hash(bytes).toString(36)}`) return;
+				return STRICT_UTF8.decode(bytes);
+			} catch {
+				return;
+			}
+		};
+		const apply = async (from: Content | undefined, value: StoredDelta | undefined): Promise<Content | undefined> => {
+			if (!from || value === undefined) return;
+			let delta: unknown = value;
+			if (typeof value === "string") {
+				const json = await load(value);
+				if (json === undefined) return;
+				try {
+					delta = JSON.parse(json);
+				} catch {
+					return;
+				}
+			}
+			if (!Array.isArray(delta)) return;
+			for (const part of delta) {
+				if (
+					!Array.isArray(part) ||
+					part.length !== 3 ||
+					!Number.isSafeInteger(part[0]) ||
+					part[0] < 0 ||
+					!Number.isSafeInteger(part[1]) ||
+					part[1] < 0 ||
+					!Array.isArray(part[2]) ||
+					!part[2].every(line => typeof line === "string" && !line.includes("\n"))
+				)
+					return;
+			}
+			const lines = applyDelta(from.lines, delta);
+			if (!lines) return;
+			const text = fromLines(lines);
+			const size = Buffer.byteLength(text ?? "");
+			budget -= size;
+			if (size > EVIDENCE_PATCH_BYTES || budget < 0) return;
+			return { lines, text };
+		};
+		for (const [index, record] of records.entries()) {
+			let before: Content | undefined = tip;
+			if (record.base !== undefined) {
+				const text = record.base === null ? null : await load(record.base);
+				before = text === undefined ? undefined : { lines: toLines(text), text };
+			} else if (record.gap !== undefined) {
+				before = await apply(tip, record.gap);
+			}
+			tip = undefined;
+			if (!before || (record.beforeSum !== undefined && contentSum(before.text) !== record.beforeSum)) continue;
+			const after = await apply(before, record.edit);
+			if (!after || contentSum(after.text) !== record.sum) continue;
+			if (index === records.length - 1) {
+				// Old chained records did not check their pre-image. Reaching the expected
+				// after-image cannot prove which content a concurrent writer replaced.
+				if (record.base === undefined && record.beforeSum === undefined) return;
+				if (Buffer.byteLength(before.text ?? "") + Buffer.byteLength(after.text ?? "") > EVIDENCE_PATCH_BYTES)
+					return;
+				return { agent: record.agent, before: before.text, after: after.text };
+			}
+			tip = after;
+		}
+	}
+
 	/** Content `record`'s write replaced: its `base`, else what the previous record left (`tip`) plus its `gap`. */
 	async #contentBefore(record: ChangeRecord, tip: Content | undefined): Promise<Content | undefined> {
 		if (record.base !== undefined) {
@@ -291,20 +553,31 @@ export class ChangeJournal {
 		return lines && { lines, text: fromLines(lines) };
 	}
 
-	#enqueue(task: () => Promise<void>): void {
-		this.#queue = this.#queue.then(task).catch(error => {
+	#enqueue(task: () => Promise<void>, requireSuccess = false): Promise<void> {
+		const pending = this.#queue.then(task);
+		this.#queue = pending.catch(error => {
 			logger.warn("Change journal append failed", { dir: this.dir, error: String(error) });
 		});
+		return requireSuccess ? pending : this.#queue;
 	}
 
-	async #append(record: ChangeRecord): Promise<void> {
+	async #append(record: ChangeRecord | IntentRecord, sync: boolean): Promise<void> {
 		await this.#ensureDir();
-		await fs.appendFile(path.join(this.dir, CHANGE_JOURNAL_FILE), `${JSON.stringify(record)}\n`);
+		const file = path.join(this.dir, CHANGE_JOURNAL_FILE);
+		const line = `${JSON.stringify(record)}\n`;
+		if (!sync) {
+			await fs.appendFile(file, line, { mode: 0o600 });
+			return;
+		}
+		await using handle = await fs.open(file, "a", 0o600);
+		// A previous process can leave a torn trailing line. It must not swallow a new intent.
+		await handle.writeFile(`\n${line}`);
+		await handle.sync();
 	}
 
 	async #ensureDir(): Promise<void> {
 		if (this.#dirReady) return;
-		await fs.mkdir(path.join(this.dir, CHANGE_BLOBS_DIR), { recursive: true });
+		await fs.mkdir(path.join(this.dir, CHANGE_BLOBS_DIR), { recursive: true, mode: 0o700 });
 		this.#dirReady = true;
 	}
 
@@ -348,7 +621,7 @@ export class ChangeJournal {
 		const key = `${bytes.byteLength.toString(36)}-${Bun.hash(bytes).toString(36)}`;
 		if (this.#storedBlobs.has(key)) return key;
 		await this.#ensureDir();
-		await Bun.write(path.join(this.dir, CHANGE_BLOBS_DIR, key), Bun.gzipSync(bytes));
+		await Bun.write(path.join(this.dir, CHANGE_BLOBS_DIR, key), Bun.gzipSync(bytes), { mode: 0o600 });
 		this.#storedBlobs.add(key);
 		return key;
 	}

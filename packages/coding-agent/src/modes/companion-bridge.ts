@@ -10,6 +10,7 @@ import { truncateHeadBytes, truncateTailBytes } from "../tools/streaming-output"
 import type { OverlayProjection } from "../ui/shell/shell";
 import { commandOutput, type CommandOutput, type CommandOutputReply } from "./command-output";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
+import type { CompanionChanges } from "./companion-changes";
 import { type CompanionControls, type ControlAction, type ControlState, QUEUE_EDIT_BYTES } from "./companion-controls";
 import { COMPANION_MAX_ATTACHMENTS, type CompanionFile } from "./companion-files";
 import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
@@ -146,6 +147,7 @@ interface CompanionHost {
 	context?(): Context | undefined;
 	compactedAt?(): number | undefined;
 	imageRoot?(): string;
+	changes?(mask: (text: string) => string, path?: string, record?: string): Promise<CompanionChanges | undefined>;
 	controls?: CompanionControls;
 	overlay?(): OverlayProjection | undefined;
 	managedDialog?():
@@ -172,6 +174,7 @@ type InputAttachments = { images?: ImageContent[]; files?: CompanionFile[] };
 type Action = { id: string; request: string; command?: string } & (
 	| { type: "receipt"; command: string }
 	| { type: "history"; branch: string; before: Cursor }
+	| { type: "explorer"; branch: string; project: string; path?: string; record?: string }
 	| { type: "agentchat"; target?: string; query?: AgentChatQuery }
 	| { type: "turns"; revision: string; before?: string }
 	| { type: "turnControl"; revision: string; action?: CompanionTurnAction }
@@ -373,6 +376,7 @@ export class CompanionBridge {
 	#reasoningDirty = true;
 	#activeReasoning?: number;
 	#transcript = new TranscriptProjection(text => this.#masked(text));
+	#readingChanges = false;
 	#agentChats = new Map<string, CompanionAgentChat>();
 
 	constructor(
@@ -1212,6 +1216,34 @@ export class CompanionBridge {
 		const view = this.host.view();
 		const { id, request, command } = action;
 		const receipts = this.host.receipts;
+		if (action.type === "explorer") {
+			const current = () => {
+				const state = this.host.view();
+				return (
+					!state.transitioning &&
+					state.id === id &&
+					state.project === action.project &&
+					this.#branch(state) === action.branch &&
+					socket === this.#socket
+				);
+			};
+			const unavailable = { kind: "error", message: "Edit history is unavailable." };
+			if (command !== undefined || this.#readingChanges || !this.host.changes || !current()) {
+				this.#send(socket, { type: "explorer", request, reply: unavailable });
+				return;
+			}
+			this.#readingChanges = true;
+			try {
+				const changes = await this.host.changes(text => this.#masked(text), action.path, action.record);
+				const reply = changes && current() ? { kind: "changes", ...changes } : unavailable;
+				this.#send(socket, { type: "explorer", request, reply });
+			} catch {
+				this.#send(socket, { type: "explorer", request, reply: unavailable });
+			} finally {
+				this.#readingChanges = false;
+			}
+			return;
+		}
 		if (id !== view.id || view.transitioning) {
 			error = id !== view.id ? "The terminal switched to another session." : "The terminal is switching sessions.";
 			this.#send(socket, { type: "result", id, request, error });
@@ -1622,6 +1654,7 @@ export class CompanionBridge {
 					messages,
 					history,
 					imageRoot: this.host.imageRoot?.(),
+					editHistory: this.host.changes !== undefined,
 					todos,
 					commands,
 					turns,
@@ -2405,6 +2438,15 @@ function parseFields(value: Record<string, unknown>, id: string, request: string
 			return { type: "turnControl", id, request, revision, action: { op, target } };
 		if (op === "editTurn" || op === "rewind" || op === "forkTurn")
 			return { type: "turnControl", id, request, revision };
+	}
+	if (type === "explorer" && typeof value.branch === "string" && typeof value.project === "string") {
+		const { query } = value;
+		if (!isRecord(query) || query.op !== "changes") return undefined;
+		const path = query.path ?? undefined;
+		const record = query.record ?? undefined;
+		if (path !== undefined && (typeof path !== "string" || path.length > 1024)) return undefined;
+		if (record !== undefined && (typeof record !== "string" || record.length > 256 || !path)) return undefined;
+		return { type, id, request, branch: value.branch, project: value.project, path, record };
 	}
 	if (type === "history" && typeof value.branch === "string") {
 		const cursor = transcriptCursor(value.before);

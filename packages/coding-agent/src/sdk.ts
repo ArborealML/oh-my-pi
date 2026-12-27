@@ -1,5 +1,7 @@
+import * as os from "node:os";
 import * as path from "node:path";
-import { ChangeJournal } from "./commit/selective/journal";
+import { type ChangeExecution, ChangeJournal } from "./commit/selective/journal";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
 import { cfgDisasmBackend } from "./disasm/active";
 import { createDsmPrelude, releaseDsmReferences } from "./disasm/prelude-definition";
@@ -380,6 +382,7 @@ import {
 	resolveBuiltinToolPlan,
 	SETTINGS_GATED_BUILTIN_TOOL_NAMES,
 	type Tool,
+	type FileChangeReport,
 	type ToolSession,
 } from "./tools/registry";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "./tools/special-tools";
@@ -413,7 +416,7 @@ import { isIrcEnabled } from "./irc/messaging";
 import { imageGenTool } from "./tools/image-gen";
 import { isFindEnabled } from "./tools/jfind";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
-import { isFilesystemSourcePath } from "./tools/path-utils";
+import { confineToWorkspace, isFilesystemSourcePath } from "./tools/path-utils";
 import { isAutoQaEnabled } from "./tools/report-tool-issue";
 import { queueResolveHandler } from "./tools/resolve";
 import { ttsTool } from "./tools/tts";
@@ -2943,6 +2946,30 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const dir = sessionManager.getArtifactsDir();
 		return dir ? ChangeJournal.at(dir) : null;
 	};
+	const executionHost = os.hostname();
+	const changeExecution = (): ChangeExecution => ({
+		session: sessionManager.getSessionId(),
+		host: executionHost,
+		cwd: sessionManager.getCwd(),
+		kind: agentKind,
+	});
+	const recordObservedChange = (
+		change: FileChangeReport,
+		owner = journalAgent,
+		execution = changeExecution(),
+	): void => {
+		const journal = changeJournal();
+		// Session artifacts (local:// plans, outputs) are never commit material.
+		if (!journal || change.path.startsWith(`${journal.dir}${path.sep}`)) return;
+		journal.recordChange({
+			...(change.agent ?? owner),
+			tool: change.tool,
+			path: change.path,
+			before: change.before,
+			after: change.after,
+			execution,
+		});
+	};
 	const resolvedAgentDisplayName = options.agentDisplayName ?? agentKind;
 	let registeredAgentRef: AgentRef | undefined;
 	/**
@@ -3145,19 +3172,83 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return next;
 			},
 			getFileMutationVersion: path => fileMutationVersions.get(path) ?? 0,
-			recordFileChange: change => {
+			recordFileChange: recordObservedChange,
+			bindFileChanges(tool, id, context, wireName) {
 				const journal = changeJournal();
-				// Session artifacts (local:// plans, outputs) are never commit material.
-				if (!journal || change.path.startsWith(`${journal.dir}${path.sep}`)) return;
-				const owner = change.agent ?? journalAgent;
-				journal.recordChange({
-					agent: owner.agent,
-					parent: owner.parent,
-					tool: change.tool,
-					path: change.path,
-					before: change.before,
-					after: change.after,
-				});
+				if (!journal) return;
+				const origin = changeExecution();
+				let owner = journalAgent;
+				if (this.advisor) {
+					owner = { agent: this.getAgentId?.() ?? "Advisor", parent: journalAgent.agent };
+					origin.kind = "advisor";
+					origin.session = this.getSessionId?.() ?? origin.session;
+				}
+				const call = context?.toolCalls[context.index];
+				// The main loop keys the batch by its own assistant timestamp and first call id.
+				// Side requests and eval bridge calls don't use that identity; don't guess a turn.
+				if (context && call?.id === id && (call.name === tool || call.name === wireName)) {
+					const at = Number(context.batchId.slice(0, context.batchId.indexOf("_")));
+					if (at > 0 && Number.isSafeInteger(at) && context.batchId === `${at}_${context.toolCalls[0]?.id}`) {
+						origin.call = call.id;
+						origin.callName = call.name === tool ? undefined : call.name;
+						origin.messageAt = at;
+						const branch = sessionManager.getBranchView();
+						const index = branch.findLastIndex(
+							entry =>
+								entry.type === "message" &&
+								entry.message.role === "assistant" &&
+								entry.message.timestamp === at &&
+								entry.message.content.some(
+									block => block.type === "toolCall" && block.id === call.id && block.name === call.name,
+								),
+						);
+						if (index >= 0) {
+							origin.turn = branch[index]?.id;
+							for (let before = index - 1; before >= 0; before--) {
+								const entry = branch[before];
+								if (entry?.type !== "message") continue;
+								if (entry.message.role === "user" || entry.message.role === "developer") {
+									origin.requester =
+										entry.message.attribution ??
+										(entry.message.synthetic
+											? "automation"
+											: entry.message.role === "user"
+												? "user"
+												: undefined);
+									break;
+								}
+							}
+						}
+					}
+				}
+				return async intent => {
+					if (intent.path.startsWith(`${journal.dir}${path.sep}`)) return;
+					const execution = { ...origin, automated: intent.automated };
+					// Read only the execution cwd's checkout identity, never a repo rooted at a tool argument.
+					try {
+						const repo = vcs.git(execution.cwd);
+						execution.worktree = repo?.info().repoRoot;
+						execution.revision = repo?.headSync()?.commit ?? undefined;
+					} catch {
+						// Non-Git or unavailable checkout: the cwd is still the execution's location.
+					}
+					const relative = path.relative(execution.cwd, intent.path);
+					execution.shareable = (await confineToWorkspace(relative, execution.cwd)) !== null;
+					const confirm = await journal.beginChange({ ...intent, ...owner, execution });
+					return {
+						confirm,
+						recordForCommit: (before, after) => {
+							const observed = {
+								...owner,
+								tool,
+								path: intent.path,
+								execution: { ...execution, shareable: false },
+							};
+							if (before === undefined || after === undefined) journal.recordUnstored(observed);
+							else journal.recordChange({ ...observed, before, after });
+						},
+					};
+				};
 			},
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),
@@ -6029,6 +6120,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}: typeof CursorBridgeTools = require("./cursor-bridge-tools");
 				const advisorSession = createAdvisorToolSession();
 				advisorSession.getAgentId = () => agent.id;
+				advisorSession.recordFileChange = change =>
+					recordObservedChange(
+						change,
+						{ agent: agent.id, parent: journalAgent.agent },
+						{
+							...changeExecution(),
+							kind: "advisor",
+							session: advisorSession.getSessionId?.() ?? sessionManager.getSessionId(),
+						},
+					);
 				// Descriptions, schemas, and execute-time gates read this live. A name
 				// is active only once its factory returns a tool, so a grant for an
 				// unavailable built-in (lsp with language servers off) is not advertised.

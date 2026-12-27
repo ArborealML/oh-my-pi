@@ -20,9 +20,10 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleSelection } from "../config/model-resolver";
 import type { WritethroughCallback } from "../lsp";
 import { journalCompletion } from "../session/model-usage-journal";
-import type { ToolSession } from "../tools";
+import type { BeginFileChange, ToolSession } from "../tools/registry";
 import repairPromptSource from "./auto-repair.md" with { type: "text" };
 import type { AppliedEditSnapshot } from "./blackbox";
+import { captureFileChange } from "./file-change";
 
 import { cfgEditAutoRepairEnabled } from "./settings";
 
@@ -360,6 +361,7 @@ export async function attemptEditAutoRepair(options: {
 	snapshot: AppliedEditSnapshot;
 	writethrough: WritethroughCallback;
 	signal?: AbortSignal;
+	begin?: BeginFileChange;
 }): Promise<EditAutoRepairOutcome | undefined> {
 	const { session, snapshot, writethrough } = options;
 	if (!cfgEditAutoRepairEnabled.get(session.settings)) return undefined;
@@ -462,8 +464,19 @@ export async function attemptEditAutoRepair(options: {
 	}
 	if (!repair) return undefined;
 
-	const written = await writethrough(snapshot.path, repair.content, options.signal, file);
-	session.recordFileChange?.({ path: snapshot.path, tool: "edit", before: current, after: written.finalContent });
+	const mutation = await captureFileChange(
+		session,
+		{ path: snapshot.path, tool: "edit", op: "write", automated: true },
+		options.begin,
+		options.signal,
+	);
+	if (mutation) {
+		const bom = currentBytes[0] === 0xef && currentBytes[1] === 0xbb && currentBytes[2] === 0xbf;
+		if (mutation.before?.text !== (bom ? `\uFEFF${current}` : current)) {
+			return { status: "skipped", reason: "changed" };
+		}
+	}
+	await writethrough(snapshot.path, repair.content, options.signal, file, undefined, undefined, undefined, mutation);
 	logger.debug("Edit auto-repair applied", {
 		path: snapshot.path,
 		attempts: repair.attempts,
