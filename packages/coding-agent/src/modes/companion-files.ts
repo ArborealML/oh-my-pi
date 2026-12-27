@@ -5,6 +5,9 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { truncateHeadBytes } from "../tools/streaming-output";
 import type { MediaFileSession } from "../utils/media-file";
 
+export const COMPANION_MAX_ATTACHMENTS = 4;
+export const COMPANION_FILE_HEADING = "Attached files:";
+
 export interface CompanionFile {
 	name: string;
 	data: string;

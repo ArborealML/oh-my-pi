@@ -6515,7 +6515,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						current: () => this.#companionGoal(),
 						execute: (verb, admission) => this.#handleCompanionGoalAction(verb, admission),
 					},
-					submitRunning: (text, id, run) => submit(text, id, undefined, undefined, run),
+					submitRunning: (text, id, run, images, files) => submit(text, id, images, files, run),
 					submitImmediate: (text, id, input) =>
 						submit(text, id, undefined, undefined, undefined, undefined, input),
 					isCompactionDispatching: item => this.#uiHelpers.isCompactionDispatching(item),

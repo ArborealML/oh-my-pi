@@ -10,7 +10,7 @@ import type { OverlayProjection } from "../ui/shell/shell";
 import { commandOutput, type CommandOutput, type CommandOutputReply } from "./command-output";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import { type CompanionControls, type ControlAction, type ControlState, QUEUE_EDIT_BYTES } from "./companion-controls";
-import type { CompanionFile } from "./companion-files";
+import { COMPANION_MAX_ATTACHMENTS, type CompanionFile } from "./companion-files";
 import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
 import type { Admission, CompanionReceipts } from "./companion-receipts";
 import {
@@ -25,7 +25,6 @@ import {
 const FRAME_BYTES = 16 * 1024 * 1024;
 const SNAPSHOT_TEXT_BYTES = 512 * 1024;
 const ATTACHMENT_BYTES = 6 * 1024 * 1024;
-const SUBMIT_ATTACHMENTS = 4;
 const SUBMIT_FILE_NAME_BYTES = 1024;
 const MESSAGE_BYTES = 8 * 1024;
 const STREAM_BYTES = 32 * 1024;
@@ -123,6 +122,12 @@ interface CompanionHost {
 	maskGoalInput?(text: string): string;
 }
 
+type AttachedControl = Extract<ControlAction, { op: "steerAttached" | "followUpAttached" }>;
+type WireAttachedControl = {
+	[Op in AttachedControl["op"]]: { op: Op; text: string; images?: unknown; files?: unknown };
+}[AttachedControl["op"]];
+type InputAttachments = { images?: ImageContent[]; files?: CompanionFile[] };
+
 type Action = { id: string; request: string; command?: string } & (
 	| { type: "receipt"; command: string }
 	| { type: "history"; branch: string; before: Cursor }
@@ -135,7 +140,8 @@ type Action = { id: string; request: string; command?: string } & (
 			type: "control";
 			revision: string;
 			action:
-				| ControlAction
+				| Exclude<ControlAction, AttachedControl>
+				| WireAttachedControl
 				| DialogAction
 				| { op: "notify"; policy: CompanionAlertPolicy }
 				| { op: "reply"; target: string; text: string }
@@ -267,7 +273,7 @@ export class CompanionBridge {
 	#goalRequest?: { controller: AbortController; sessionId: string; branch: string };
 	#turnLeaf: string | null | undefined;
 	#controls?: ControlState;
-	#immediateRun?: object;
+	#inputRun?: object;
 	#output?: {
 		id: string;
 		branch: string;
@@ -636,9 +642,9 @@ export class CompanionBridge {
 
 	#observeControls(view: SessionView): ControlState | undefined {
 		let next = this.host.controls?.snapshot();
-		const immediateRun = next?.immediate && this.host.controls?.immediateRun?.();
-		if (immediateRun !== this.#immediateRun) {
-			this.#immediateRun = immediateRun;
+		const inputRun = (next?.immediate || next?.runningAttachments) && this.host.controls?.inputRun?.();
+		if (inputRun !== this.#inputRun) {
+			this.#inputRun = inputRun;
 			this.#generation++;
 		}
 		if (next?.model !== undefined && !this.#safeModelId(next.model)) next = { ...next, model: undefined };
@@ -665,14 +671,17 @@ export class CompanionBridge {
 		if (next?.queueTargets) {
 			next = {
 				...next,
-				queueTargets: next.queueTargets.map(target =>
-					target?.text !== undefined && this.#masked(target.text) !== target.text ? { id: target.id } : target,
-				),
+				queueTargets: next.queueTargets.map(target => {
+					if (target?.text !== undefined && this.#masked(target.text) !== target.text) return { id: target.id };
+					return target?.attachments
+						? { ...target, attachments: target.attachments.map(label => this.#text(label, 128) || "Attachment") }
+						: target;
+				}),
 			};
 			cached = {
 				...next,
 				queueTargets: next.queueTargets?.map(target =>
-					target?.text === undefined ? target : { id: target.id, text: "" },
+					target?.text === undefined ? target : { ...target, text: "" },
 				),
 			};
 		}
@@ -686,6 +695,7 @@ export class CompanionBridge {
 				!Bun.deepEquals(next?.effort, this.#controls?.effort) ||
 				next?.images !== this.#controls?.images ||
 				next?.files !== this.#controls?.files ||
+				next?.runningAttachments !== this.#controls?.runningAttachments ||
 				next?.immediate !== this.#controls?.immediate ||
 				next?.recall !== this.#controls?.recall ||
 				next?.steering !== this.#controls?.steering ||
@@ -721,6 +731,7 @@ export class CompanionBridge {
 		command: Extract<Action, { type: "control" | "complete" | "models" }>,
 		view: SessionView,
 		admission?: Admission,
+		attachments?: InputAttachments,
 	): Promise<boolean> {
 		const controls = this.host.controls;
 		if (
@@ -811,7 +822,9 @@ export class CompanionBridge {
 			if (!overlay.source.dispatch(event)) throw new Error("The dialog changed. Review it before trying again.");
 			return false;
 		}
-		const action = command.action;
+		const raw = command.action;
+		const attached = raw.op === "steerAttached" || raw.op === "followUpAttached";
+		const action = attached ? { op: raw.op, text: raw.text, ...attachments } : raw;
 		if (action.op === "goal") {
 			if (this.#dialogs.size || view.terminalOnly) throw new Error(TERMINAL_DIALOG_NOTICE);
 			if (this.#controlling || this.#submitting || this.#goalRequest)
@@ -849,20 +862,41 @@ export class CompanionBridge {
 			return true;
 		}
 		const immediate = action.op === "immediate";
-		const input = immediate || action.op === "steer" || action.op === "followUp";
-		const queueAction = action.op === "cancelQueued" || action.op === "editQueued";
+		const input = immediate || attached || action.op === "steer" || action.op === "followUp";
+		const queueAction =
+			action.op === "cancelQueued" || action.op === "editQueued" || action.op === "editQueuedAttached";
 		if ((input || queueAction || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
 			throw new Error(TERMINAL_DIALOG_NOTICE);
-		if (this.#controlling || ((queueAction || immediate) && this.#submitting) || (immediate && this.#goalRequest))
+		if (
+			this.#controlling ||
+			((queueAction || immediate || attached) && this.#submitting) ||
+			(immediate && this.#goalRequest)
+		)
 			throw new Error("Another control action is pending.");
 		if (immediate && (!this.#controls?.immediate || !this.#controls.running))
 			throw new Error("Send Immediate requires an active run.");
+		if (attached) {
+			if (
+				!this.#last?.controls?.runningAttachments ||
+				!this.#controls?.runningAttachments ||
+				!this.#controls.running
+			)
+				throw new Error("Running attachments require an active run that accepts attachments.");
+			this.#verifyAttachments(attachments);
+			if (!attachments?.images && !attachments?.files) throw new Error("Add an attachment first.");
+		}
 		// Stop is not an answer to the goal dialog. Cancel it without taking a choice, then stop the run.
 		if (action.op === "interrupt" && this.#controls?.running) this.#goalRequest?.controller.abort();
 		if (queueAction) {
 			const target = this.#last?.controls?.queueTargets?.find(item => item?.id === action.target);
-			if (!target || (action.op === "editQueued" && target.text === undefined))
+			const attachmentCount = target?.attachments?.length ?? 0;
+			if (
+				!target ||
+				(action.op !== "cancelQueued" && target.text === undefined) ||
+				(action.op === "editQueuedAttached" && action.remove.some(index => index >= attachmentCount))
+			) {
 				throw new Error("That queued message is no longer available for this action.");
+			}
 		}
 		if (action.op === "effort") {
 			this.#verifyModelIdle(verify());
@@ -906,7 +940,7 @@ export class CompanionBridge {
 				await this.#dispatchInput(socket, view, () =>
 					controls.execute(action, () => {
 						const current = verify();
-						if (immediate && (this.#dialogs.size || current.terminalOnly))
+						if ((immediate || attached) && (this.#dialogs.size || current.terminalOnly))
 							throw new Error(TERMINAL_DIALOG_NOTICE);
 					}),
 				);
@@ -1014,24 +1048,35 @@ export class CompanionBridge {
 		}
 
 		let admission: Admission | undefined;
-		let attachments: { images?: ImageContent[]; files?: CompanionFile[] } | undefined;
+		let attachments: InputAttachments | undefined;
 		try {
 			if (action.type === "submit" && (action.images !== undefined || action.files !== undefined)) {
 				this.#observeControls(view);
 				attachments = parseSubmitAttachments(action.images, action.files, this.options.token);
+			} else if (
+				action.type === "control" &&
+				(action.action.op === "steerAttached" || action.action.op === "followUpAttached")
+			) {
+				attachments = parseSubmitAttachments(action.action.images, action.action.files, this.options.token);
 			}
 			// Recover an existing result before checking the *current* busy state,
 			// dialog or revision. Only a new admission may enter a handler.
 			if (command !== undefined) {
 				const input =
 					action.type === "submit"
-						? { op: "submit", text: action.text, ...attachments }
+						? { op: "submit" as const, text: action.text }
 						: action.type === "control" || action.type === "turnControl"
 							? action.action
 							: undefined;
 				if (!receipts || !input || !("text" in input) || typeof input.text !== "string")
 					throw new Error("This action cannot use a command ID.");
-				const prepared = receipts.prepare(command, view, { ...input, text: input.text });
+				const prepared = receipts.prepare(command, view, {
+					op: input.op,
+					text: input.text,
+					target: "target" in input ? input.target : undefined,
+					remove: input.op === "editQueuedAttached" ? input.remove : undefined,
+					...attachments,
+				});
 				if (typeof prepared === "string") {
 					if (prepared === "failed") error = "OMP reported an error for this command. It was not repeated.";
 					else if (prepared !== "settled")
@@ -1079,7 +1124,7 @@ export class CompanionBridge {
 			this.#flush();
 		} else if (action.type === "control" || action.type === "complete" || action.type === "models") {
 			try {
-				if (await this.#control(socket, action, view, admission)) return;
+				if (await this.#control(socket, action, view, admission, attachments)) return;
 			} catch (cause) {
 				error = this.#text(cause instanceof Error ? cause.message : String(cause));
 			}
@@ -1128,9 +1173,7 @@ export class CompanionBridge {
 		} else {
 			try {
 				const { images, files } = attachments ?? {};
-				if (images && !this.#controls?.images)
-					throw new Error("The current session cannot accept image attachments.");
-				if (files && !this.#controls?.files) throw new Error("The current session cannot accept file attachments.");
+				this.#verifyAttachments(attachments);
 				const text = action.text.trim();
 				if (files && text.startsWith("/")) throw new Error("Send files with a prompt, not a command.");
 				if (!text && !images && !files) {
@@ -1417,6 +1460,13 @@ export class CompanionBridge {
 			}
 		}
 		return todos;
+	}
+
+	#verifyAttachments(attachments: InputAttachments | undefined): void {
+		if (attachments?.images && !this.#controls?.images)
+			throw new Error("The current session cannot accept image attachments.");
+		if (attachments?.files && !this.#controls?.files)
+			throw new Error("The current session cannot accept file attachments.");
 	}
 
 	#masked(text: string): string {
@@ -1816,16 +1866,13 @@ function boundedImage(value: unknown, remaining: number): ImageContent | undefin
 	return { type: "image", mimeType, data: padding ? data + "=".repeat(padding) : data };
 }
 
-function parseSubmitAttachments(
-	imageField: unknown,
-	fileField: unknown,
-	token: string,
-): { images?: ImageContent[]; files?: CompanionFile[] } {
+function parseSubmitAttachments(imageField: unknown, fileField: unknown, token: string): InputAttachments {
 	const imageItems = imageField === undefined ? [] : imageField;
 	const fileItems = fileField === undefined ? [] : fileField;
 	if (!Array.isArray(imageItems)) throw new Error("Send image attachments as a list.");
 	if (!Array.isArray(fileItems)) throw new Error("Send file attachments as a list.");
-	if (imageItems.length + fileItems.length > SUBMIT_ATTACHMENTS) throw new Error("Attach up to four files or images.");
+	if (imageItems.length + fileItems.length > COMPANION_MAX_ATTACHMENTS)
+		throw new Error("Attach up to four files or images.");
 
 	const images: ImageContent[] = [];
 	const files: CompanionFile[] = [];
@@ -1933,11 +1980,24 @@ function parseFields(value: Record<string, unknown>, id: string, request: string
 				return { type, id, request, revision, action: { op } };
 			case "cancelQueued":
 			case "editQueued":
+			case "editQueuedAttached": {
 				if (typeof target !== "string" || target.length === 0 || Buffer.byteLength(target) > 128) break;
 				if (op === "cancelQueued") return { type, id, request, revision, action: { op, target } };
-				if (typeof body === "string" && body.trim() && Buffer.byteLength(body) <= QUEUE_EDIT_BYTES)
-					return { type, id, request, revision, action: { op, target, text: body } };
+				if (typeof body !== "string" || Buffer.byteLength(body) > QUEUE_EDIT_BYTES) break;
+				const { remove } = value.action;
+				if (op === "editQueued") {
+					if (remove === undefined) return { type, id, request, revision, action: { op, target, text: body } };
+				} else if (
+					Array.isArray(remove) &&
+					remove.length > 0 &&
+					remove.length <= COMPANION_MAX_ATTACHMENTS &&
+					remove.every(i => typeof i === "number" && Number.isSafeInteger(i) && i >= 0) &&
+					new Set(remove).size === remove.length
+				) {
+					return { type, id, request, revision, action: { op, target, text: body, remove } };
+				}
 				break;
+			}
 			case "inspect":
 			case "stop":
 			case "revive":
@@ -1974,7 +2034,19 @@ function parseFields(value: Record<string, unknown>, id: string, request: string
 				break;
 			case "steer":
 			case "followUp":
-				if (typeof body === "string") return { type, id, request, revision, action: { op, text: body } };
+				if (typeof body === "string" && !("images" in value.action) && !("files" in value.action))
+					return { type, id, request, revision, action: { op, text: body } };
+				break;
+			case "steerAttached":
+			case "followUpAttached":
+				if (typeof body === "string")
+					return {
+						type,
+						id,
+						request,
+						revision,
+						action: { op, text: body, images: value.action.images, files: value.action.files },
+					};
 				break;
 			case "notify":
 				if (

@@ -1,4 +1,5 @@
 import { type AgentMessage, isSyntheticToolResultMessage, type QueuedMessageQueue } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { richTextToPlainCopy } from "../atoms";
@@ -21,7 +22,12 @@ import { SessionSecrets } from "../secrets/session-secrets";
 import type { AgentSession } from "../session/agent-session";
 import { isAgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
 import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages";
-import { isUserAuthoredQueuedMessage, queuedTextRegion, replaceQueuedTextRegion } from "../session/queued-messages";
+import {
+	companionQueuedAttachmentLabels,
+	companionQueuedDraft,
+	isUserAuthoredQueuedMessage,
+	replaceCompanionQueuedDraft,
+} from "../session/queued-messages";
 import { buildSessionContext } from "../session/session-context";
 import type { SessionEntry } from "../session/session-entries";
 import { resolveThinkingArgument } from "../slash-commands/helpers/effort";
@@ -35,6 +41,7 @@ import type { Goal, GoalStatus } from "../tools/details/goal";
 import { truncateHeadBytes } from "../tools/streaming-output";
 import type { CommandOutput } from "./command-output";
 import type { AgentChatTranscript, RemoteAgentChatTranscript } from "./companion-bridge";
+import type { CompanionFile } from "./companion-files";
 import type { InteractiveMode } from "./interactive-mode";
 import type { CompactionQueuedMessage } from "./types";
 import { continuesConversation } from "./utils/conversation-position";
@@ -48,12 +55,13 @@ export interface ControlState {
 	images?: true;
 	files?: true;
 	runningInput?: true;
+	runningAttachments?: true;
 	runningCompletion?: true;
 	immediate?: true;
 	goal?: GoalControlState;
 	output?: CommandOutput;
 	queue: string[];
-	queueTargets?: (null | { id: string; text?: string })[];
+	queueTargets?: (null | { id: string; text?: string; attachments?: string[] })[];
 	steering?: number;
 	recall?: number;
 	agents: AgentControl[];
@@ -74,7 +82,16 @@ export interface GoalControlAdmission extends GoalMutationAdmission {
 	prefill?: string;
 }
 
-export type ControlAction = GoalControlAction | GeneralControlAction;
+export type ControlAction =
+	| GoalControlAction
+	| GeneralControlAction
+	| {
+			op: "steerAttached" | "followUpAttached";
+			text: string;
+			images?: ImageContent[];
+			files?: readonly CompanionFile[];
+	  }
+	| { op: "editQueuedAttached"; target: string; text: string; remove: readonly number[] };
 
 interface GeneralControlAction {
 	op:
@@ -107,8 +124,8 @@ interface AgentControl {
 
 export interface CompanionControls {
 	snapshot(): ControlState;
-	/** Local identity only: invalidate the wire revision when the active run changes. */
-	immediateRun?(): object | undefined;
+	/** Local identity only: invalidate the wire revision when a run or its active user prompt changes. */
+	inputRun?(): object | undefined;
 	models?(): Iterable<readonly [id: string, contextWindow: number]>;
 	agentChat?(target: string, verify: () => void): Promise<AgentChatTranscript | RemoteAgentChatTranscript>;
 	execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void>;
@@ -134,7 +151,13 @@ interface ControlOptions {
 		current(): Goal | null | undefined;
 		execute(verb: GoalControlAction["verb"], admission: GoalControlAdmission): Promise<void>;
 	};
-	submitRunning?: (text: string, id: string, run: RunningInput) => Promise<void>;
+	submitRunning?: (
+		text: string,
+		id: string,
+		run: RunningInput,
+		images?: ImageContent[],
+		files?: readonly CompanionFile[],
+	) => Promise<void>;
 	submitImmediate?: (text: string, id: string, input: ImmediateInput) => Promise<void>;
 	isCompactionDispatching?: (item: CompactionQueuedMessage | AgentMessage) => boolean;
 }
@@ -157,10 +180,10 @@ interface Scope extends ScopeKey {
 	chats: Map<string, ChatIdentity>;
 	transcripts: Map<Target, AgentTranscript>;
 	queueIdentities: WeakMap<AgentMessage | CompactionQueuedMessage, QueueTarget>;
-	queueTargets: Map<string, { target: QueueTarget; editable: boolean }>;
+	queueTargets: Map<string, { target: QueueTarget; editable: boolean; attachments?: number }>;
 	goalTarget?: { token: string; id?: string; status?: GoalStatus; budget?: number };
 	goalText?: { raw: string; maskKey?: object; text: string };
-	immediateRun?: object;
+	inputRun?: object;
 	unsubscribe: () => void;
 	scanned: boolean;
 	inspection?: ControlState["inspection"];
@@ -213,6 +236,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 	let disposed = false;
 	const token = options.bridgeToken ?? process.env.OMP_BRIDGE_TOKEN;
 	const stopping = new WeakSet<AgentRef>();
+	const runningAttachments = options.submitRunning && (options.imageInput || options.fileInput);
+	const trackInputRun = options.submitImmediate || runningAttachments;
 
 	const currentScope = (): Scope => {
 		const key = scopeKey(mode);
@@ -243,14 +268,14 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			}
 		});
 		const unsubscribeEvents =
-			(options.goal || options.submitImmediate) &&
+			(options.goal || trackInputRun) &&
 			!key.guest &&
 			key.session.subscribe(event => {
 				if (scope !== next) return;
 				if (event.type === "goal_updated" && !sameGoalTarget(next, event.goal)) next.goalTarget = undefined;
-				// A queued prompt can start inside the same run while an input hook awaits.
-				if (options.submitImmediate && event.type === "message_start" && isUserAuthoredMessage(event.message)) {
-					next.immediateRun = {};
+				// A queued prompt can start inside the same run while input is being prepared.
+				if (trackInputRun && event.type === "message_start" && isUserAuthoredMessage(event.message)) {
+					next.inputRun = {};
 				}
 			});
 		const next: Scope = {
@@ -271,12 +296,12 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			scanned: false,
 		};
 		const unsubscribeRun =
-			options.submitImmediate && !key.guest
+			trackInputRun && !key.guest
 				? key.session.subscribeRunState(state => {
-						if (state === "running") next.immediateRun = {};
+						if (state === "running") next.inputRun = {};
 					})
 				: undefined;
-		if (unsubscribeRun && key.session.isRunActive) next.immediateRun = {};
+		if (unsubscribeRun && key.session.isRunActive) next.inputRun = {};
 		return (scope = next);
 	};
 
@@ -377,6 +402,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 							}
 						: undefined,
 				runningInput: options.submitRunning && !current.guest ? true : undefined,
+				runningAttachments: runningAttachments && !current.guest ? true : undefined,
 				runningCompletion: options.submitRunning && !current.guest ? true : undefined,
 				immediate: options.submitImmediate && !current.guest ? true : undefined,
 				goal: goal !== undefined ? goalDisplay(current, goal) : undefined,
@@ -394,8 +420,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			};
 		},
 
-		immediateRun() {
-			return scope?.immediateRun;
+		inputRun() {
+			return scope?.inputRun;
 		},
 
 		async agentChat(id, verify) {
@@ -586,12 +612,12 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					const submit = options.submitImmediate;
 					if (!submit) throw new Error("Send Immediate is not available for this session.");
 					const text = requiredText(action.text);
-					const run = current.immediateRun;
+					const run = current.inputRun;
 					const verifyAbort = () => {
 						verifyScope();
 						if (
 							!run ||
-							current.immediateRun !== run ||
+							current.inputRun !== run ||
 							!session.isRunActive ||
 							session.isAborting ||
 							session.isBashRunning ||
@@ -605,7 +631,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					const verifyDestination = () => {
 						verifyScope();
 						if (
-							current.immediateRun !== run ||
+							current.inputRun !== run ||
 							session.isStreaming ||
 							session.isAborting ||
 							session.isCompacting ||
@@ -642,8 +668,12 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				}
 				case "interrupt":
 				case "steer":
-				case "followUp": {
+				case "followUp":
+				case "steerAttached":
+				case "followUpAttached": {
 					const interrupt = action.op === "interrupt";
+					const attached = action.op === "steerAttached" || action.op === "followUpAttached";
+					const inputRun = current.inputRun;
 					const runStartedAt = session.runStartedAt;
 					let ended = false;
 					const unsubscribe = session.subscribeRunState(state => {
@@ -654,6 +684,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 						if (
 							ended ||
 							session.runStartedAt !== runStartedAt ||
+							(attached && current.inputRun !== inputRun) ||
 							session.isAborting ||
 							(!session.isRunActive && !(interrupt && (session.isStreaming || mode.hasPendingSubmission())))
 						) {
@@ -679,10 +710,21 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 							}
 						} else {
 							if (!options.submitRunning) throw new Error("Running input is not available.");
-							await options.submitRunning(requiredText(action.text), current.id, {
-								behavior: action.op,
-								verify: verifyRun,
-							});
+							const { images, files } = attached ? action : {};
+							if (attached && !images?.length && !files?.length) throw new Error("Add an attachment first.");
+							if (images?.length && !options.imageInput)
+								throw new Error("Running image input is not available.");
+							if (files?.length && !options.fileInput) throw new Error("Running file input is not available.");
+							await options.submitRunning(
+								attached ? action.text.trim() : requiredText(action.text),
+								current.id,
+								{
+									behavior: action.op === "steer" || action.op === "steerAttached" ? "steer" : "followUp",
+									verify: verifyRun,
+								},
+								images,
+								files,
+							);
 						}
 					} finally {
 						unsubscribe();
@@ -690,23 +732,34 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					return;
 				}
 				case "cancelQueued":
-				case "editQueued": {
+				case "editQueued":
+				case "editQueuedAttached": {
 					const selection = action.target && current.queueTargets.get(action.target);
 					if (!selection || session.isAborting) throw new Error("That queued message is no longer available.");
-					const { target, editable } = selection;
+					const { target, editable, attachments = 0 } = selection;
+					const remove = action.op === "editQueuedAttached" ? action.remove : undefined;
 					let text: string | undefined;
-					if (action.op === "editQueued") {
+					if (action.op !== "cancelQueued") {
 						text = action.text;
 						if (!editable) throw new Error("Edit this queued message from the terminal.");
 						if (
+							remove &&
+							(!remove.length ||
+								remove.length > attachments ||
+								new Set(remove).size !== remove.length ||
+								remove.some(i => !Number.isSafeInteger(i) || i < 0 || i >= attachments))
+						)
+							throw new Error("Those queued attachments are no longer available.");
+						if (
 							text === undefined ||
-							!text.trim() ||
 							text.length > QUEUE_EDIT_BYTES ||
 							Buffer.byteLength(text) > QUEUE_EDIT_BYTES ||
 							maskText(current, text, QUEUE_EDIT_BYTES) !== text
 						) {
 							throw new Error("Enter plain message text. Use the terminal for commands or structured input.");
 						}
+						if (!text.trim() && attachments === (remove?.length ?? 0))
+							throw new Error("Keep an attachment or enter a message.");
 					}
 					if (target.queue === "compaction") {
 						const entry = target.item.deref();
@@ -723,16 +776,25 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 						if (text === undefined) {
 							queue.splice(index, 1);
 						} else {
-							const region = queuedTextRegion(entry.text, entry.richText);
+							const draft = companionQueuedDraft(entry.text, entry.richText);
 							if (
-								!region ||
-								!session.isPlainQueueEdit(region.text) ||
+								!draft ||
+								!session.isPlainQueueEdit(draft.text) ||
 								!session.isPlainQueueEdit(text) ||
-								maskText(current, region.text, QUEUE_EDIT_BYTES) !== region.text
+								maskText(current, draft.text, QUEUE_EDIT_BYTES) !== draft.text ||
+								(remove && !companionQueuedAttachmentLabels(draft, entry.images?.length ?? 0, true))
 							)
 								throw new Error("Edit this queued message from the terminal.");
-							const richText = entry.richText && replaceQueuedTextRegion(entry.richText, region, text);
-							queue[index] = { ...entry, text: richText ? richTextToPlainCopy(richText) : text, richText };
+							const revised = replaceCompanionQueuedDraft(draft, text, entry.images?.length ?? 0, false, remove);
+							if (!revised) throw new Error("Those queued attachments are no longer available.");
+							const { richText, removed } = revised;
+							const kept = removed ? entry.images?.filter((_, i) => !removed.has(i)) : entry.images;
+							queue[index] = {
+								...entry,
+								text: richText ? richTextToPlainCopy(richText) : text,
+								richText,
+								images: kept?.length ? kept : undefined,
+							};
 						}
 						mode.updatePendingMessagesDisplay();
 					} else {
@@ -740,7 +802,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 						if (
 							!item ||
 							options.isCompactionDispatching?.(item) ||
-							!session.changeCompanionQueuedMessage(target.queue, item, text)
+							!session.changeCompanionQueuedMessage(target.queue, item, text, remove)
 						)
 							throw new Error("That queued message is no longer available.");
 					}
@@ -1146,7 +1208,7 @@ function queueDisplay(
 	const targets: NonNullable<ControlState["queueTargets"]> = [];
 	let remaining = QUEUE_EDIT_BUDGET;
 	scope.queueTargets.clear();
-	const add = (text: string, target?: QueueTarget, editText?: string) => {
+	const add = (text: string, target?: QueueTarget, editText?: string, attachments?: string[]) => {
 		if (result.length >= 128) {
 			if (result.length === 128) {
 				result.push("More queued messages omitted.");
@@ -1165,8 +1227,9 @@ function queueDisplay(
 			bytes <= remaining &&
 			bytes <= QUEUE_EDIT_BYTES &&
 			maskText(scope, editText, QUEUE_EDIT_BYTES) === editText;
-		scope.queueTargets.set(target.id, { target, editable });
-		targets.push(editable ? { id: target.id, text: editText } : { id: target.id });
+		const labels = editable ? attachments?.map(label => maskText(scope, label, 128) || "Attachment") : undefined;
+		scope.queueTargets.set(target.id, { target, editable, attachments: labels?.length });
+		targets.push(editable ? { id: target.id, text: editText, attachments: labels } : { id: target.id });
 		if (editable) remaining -= bytes;
 	};
 	type QueueRow = (typeof queued.steering)[number];
@@ -1180,22 +1243,26 @@ function queueDisplay(
 				scope.queueIdentities.set(item, target);
 			}
 		}
-		add(row.text, target, row.editText);
+		add(row.text, target, row.editText, row.attachments);
 	};
 	const canWriteCompaction = canWrite && compactionQueueCurrent(mode);
 	const addCompaction = (entry: CompactionQueuedMessage) => {
 		let target: QueueTarget | undefined;
 		let editText: string | undefined;
+		let attachments: string[] | undefined;
 		if (canWriteCompaction && result.length < 128 && !isCompactionDispatching?.(entry)) {
 			target = scope.queueIdentities.get(entry);
 			if (!target) {
 				target = { id: crypto.randomUUID(), queue: "compaction", item: new WeakRef(entry) };
 				scope.queueIdentities.set(entry, target);
 			}
-			const region = queuedTextRegion(entry.text, entry.richText);
-			if (region && scope.session.isPlainQueueEdit(region.text)) editText = region.text;
+			const draft = companionQueuedDraft(entry.text, entry.richText);
+			if (draft && scope.session.isPlainQueueEdit(draft.text)) {
+				editText = draft.text;
+				attachments = companionQueuedAttachmentLabels(draft, entry.images?.length ?? 0, true);
+			}
 		}
-		add(entry.text, target, editText);
+		add(entry.text, target, editText, attachments);
 	};
 	for (const row of queued.steering) addSession(row, "steering");
 	for (const entry of mode.compactionQueuedMessages) if (entry.mode === "steer") addCompaction(entry);

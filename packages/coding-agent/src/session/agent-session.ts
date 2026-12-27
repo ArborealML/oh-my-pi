@@ -573,6 +573,9 @@ import {
 	refusalReportFileName,
 } from "./provider-refusal";
 import {
+	companionQueuedAttachmentLabels,
+	companionQueuedDraft,
+	companionQueuePreview,
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
 	isHiddenUserCompanion,
@@ -582,9 +585,8 @@ import {
 	queueChipRichText,
 	queueChipText,
 	queuedSubmissionQuery,
-	queuedTextRegion,
 	readMessageRichText,
-	replaceQueuedTextRegion,
+	replaceCompanionQueuedDraft,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
@@ -14072,15 +14074,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Listed queue records and, for unclaimed user input, the identity Companion can change. */
-	getCompanionQueue(): {
-		steering: { text: string; pending?: AgentMessage; editText?: string }[];
-		followUp: { text: string; pending?: AgentMessage; editText?: string }[];
-		liveSteered: number;
-	} {
+	getCompanionQueue() {
 		const rows = (queue: QueuedMessageQueue, delivering: AgentMessage[]) => {
-			const result: { text: string; pending?: AgentMessage; editText?: string }[] = [];
+			const result: { text: string; pending?: AgentMessage; editText?: string; attachments?: string[] }[] = [];
 			for (const message of delivering) {
-				if (isUserAuthoredQueuedMessage(message)) result.push({ text: queueChipText(message) });
+				if (isUserAuthoredQueuedMessage(message)) result.push({ text: companionQueuePreview(message) });
 			}
 			const active = result.length;
 			const all = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
@@ -14088,7 +14086,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (let i = 0; i < all.length; i++) {
 				const message = all[i];
 				if (!isUserAuthoredQueuedMessage(message)) continue;
-				const row: (typeof result)[number] = { text: queueChipText(message) };
+				const row: (typeof result)[number] = { text: companionQueuePreview(message) };
 				if (
 					result.length < 128 &&
 					isUserWrittenPrompt(message) &&
@@ -14097,7 +14095,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const start = this.#queuedUserGroupStart(all, i);
 					if (start >= claimed && all.indexOf(message) === i && all.lastIndexOf(message) === i) {
 						row.pending = message;
-						row.editText = this.#companionQueueTextRegion(all, start, i)?.text;
+						const edit = this.#companionQueueDraft(all, start, i);
+						if (edit) {
+							row.editText = edit.draft.text;
+							row.attachments = companionQueuedAttachmentLabels(edit.draft, edit.images, edit.canRemoveImages);
+						}
 					}
 				}
 				result.push(row);
@@ -14138,7 +14140,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	#companionQueueTextRegion(queue: readonly AgentMessage[], start: number, index: number) {
+	#companionQueueDraft(queue: readonly AgentMessage[], start: number, index: number) {
 		const message = queue[index];
 		if (message.role !== "user" || message.providerPayload) return undefined;
 		for (let i = start; i < index; i++) if (!isQueuedAttachmentCompanion(queue[i])) return undefined;
@@ -14148,19 +14150,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (raw?.trimStart().startsWith("/")) return undefined;
 		const { content } = message;
 		let text = "";
+		let images = 0;
+		let hasAudio = false;
+		let canRemoveImages = start === index;
 		if (typeof content === "string") text = content;
 		else {
 			let foundText = false;
 			for (const part of content) {
-				if (part.type !== "text") continue;
-				if (foundText) return undefined;
-				foundText = true;
-				text = part.text;
+				if (part.type === "image") {
+					images++;
+					if (canRemoveImages && imageAttachmentSource(part)) canRemoveImages = false;
+				} else if (part.type === "audio") {
+					hasAudio = true;
+				} else if (part.type === "text") {
+					if (foundText) return undefined;
+					foundText = true;
+					text = part.text;
+				}
 			}
 		}
-		const region = queuedTextRegion(text, message.richText);
-		if (!region || !this.isPlainQueueEdit(region.text)) return undefined;
-		if (raw !== undefined && raw !== text && raw !== region.text) {
+		const draft = companionQueuedDraft(text, message.richText);
+		if (!draft || !this.isPlainQueueEdit(draft.text)) return undefined;
+		if (raw !== undefined && raw !== text && raw !== draft.text) {
 			const rich = message.richText;
 			if (!rich) return undefined;
 			// Submission binds draft-local media numbers to session-scoped wire IDs.
@@ -14171,11 +14182,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			if (raw !== richTextToLlmText(rich).trim() && raw !== richTextToLlmText(draft).trim()) return undefined;
 		}
-		return region;
+		return { draft, images, hasAudio, canRemoveImages };
 	}
 
 	/** Change one still-pending user message by identity without restoring drafts or requeuing a claim. */
-	changeCompanionQueuedMessage(queue: QueuedMessageQueue, message: AgentMessage, text?: string): boolean {
+	changeCompanionQueuedMessage(
+		queue: QueuedMessageQueue,
+		message: AgentMessage,
+		text?: string,
+		remove?: readonly number[],
+	): boolean {
 		if (!isUserWrittenPrompt(message) || (message.role === "user" && message.parentIrc)) return false;
 		const all = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
 		const index = all.indexOf(message);
@@ -14188,13 +14204,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#reconcileQueuedMessageDrain();
 			return true;
 		}
-		const region = this.#companionQueueTextRegion(all, start, index);
-		if (message.role !== "user" || !region || !text.trim() || !this.isPlainQueueEdit(text)) return false;
-		const richText = message.richText && replaceQueuedTextRegion(message.richText, region, text);
+		const edit = this.#companionQueueDraft(all, start, index);
+		if (message.role !== "user" || !edit || !this.isPlainQueueEdit(text)) return false;
+		if (remove && !companionQueuedAttachmentLabels(edit.draft, edit.images, edit.canRemoveImages)) return false;
+		const revised = replaceCompanionQueuedDraft(edit.draft, text, edit.images, edit.hasAudio, remove);
+		if (!revised) return false;
+		const { richText, removed } = revised;
 		const display = richText ? richTextToPlainCopy(richText) : text;
 		let content: typeof message.content = display;
 		if (typeof message.content !== "string") {
-			content = message.content.slice();
+			let image = 0;
+			content = removed
+				? message.content.filter(part => part.type !== "image" || !removed.has(image++))
+				: message.content.slice();
 			const at = content.findIndex(part => part.type === "text");
 			content.splice(Math.max(0, at), at < 0 ? 0 : 1, { type: "text", text: display });
 		}

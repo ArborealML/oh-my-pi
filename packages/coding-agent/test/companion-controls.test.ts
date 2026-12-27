@@ -1,4 +1,5 @@
 import { afterEach, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
@@ -6,6 +7,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import type { CollabGuestLink } from "../src/collab/guest";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { InternalUrlRouter, sessionLocalProtocolOptions } from "../src/internal-urls";
 import { type CompanionControls, createCompanionControls } from "../src/modes/companion-controls";
 import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveMode } from "../src/modes/interactive-mode";
@@ -89,7 +91,14 @@ function interruptibleResponse(): { entered: Promise<void>; response: MockHandle
 	};
 }
 
-function immediateFixture(options: TestSessionOptions, terminalOnly = () => false, beforeSubmit?: () => Promise<void>) {
+function submissionFixture(
+	options: TestSessionOptions,
+	{
+		terminalOnly = () => false,
+		beforeImmediate,
+		immediate = true,
+	}: { terminalOnly?: () => boolean; beforeImmediate?: () => Promise<void>; immediate?: boolean } = {},
+) {
 	initTheme();
 	const fixture = harness.create(options);
 	const { session, sessionManager, settings } = fixture;
@@ -112,10 +121,15 @@ function immediateFixture(options: TestSessionOptions, terminalOnly = () => fals
 	const mode = Object.assign(ctx, { hasPendingSubmission: () => false });
 	const controls = createCompanionControls(mode as unknown as InteractiveMode, {
 		terminalOnly,
-		submitImmediate: async (text, id, input) => {
-			await beforeSubmit?.();
-			return submit(text, id, undefined, undefined, undefined, undefined, input);
-		},
+		imageInput: true,
+		fileInput: true,
+		submitRunning: (text, id, run, images, files) => submit(text, id, images, files, run),
+		submitImmediate: immediate
+			? async (text, id, input) => {
+					await beforeImmediate?.();
+					return submit(text, id, undefined, undefined, undefined, undefined, input);
+				}
+			: undefined,
 	});
 	controlsToDispose.push(controls);
 	return { ...fixture, controls, ctx };
@@ -234,7 +248,7 @@ it.each(["steer", "followUp"] as const)("refuses stale %s after preparing the te
 
 it("interrupts once, sends the replacement before queued input, and keeps the terminal draft", async () => {
 	const { entered, response } = interruptibleResponse();
-	const { controls, ctx, session, mock } = immediateFixture({
+	const { controls, ctx, session, mock } = submissionFixture({
 		mock: {
 			responses: [response, { content: ["Replacement answered"] }, { content: ["Follow-up answered"] }],
 		},
@@ -268,7 +282,7 @@ it.each(["text", "skill"])("refuses to interrupt a %s follow-up delivered during
 	const release = Promise.withResolvers<void>();
 	const first = Promise.withResolvers<void>();
 	const next = interruptibleResponse();
-	const { controls, session, mock } = immediateFixture(
+	const { controls, session, mock } = submissionFixture(
 		{
 			mock: {
 				responses: [
@@ -282,10 +296,11 @@ it.each(["text", "skill"])("refuses to interrupt a %s follow-up delivered during
 				],
 			},
 		},
-		undefined,
-		async () => {
-			release.resolve();
-			await next.entered;
+		{
+			beforeImmediate: async () => {
+				release.resolve();
+				await next.entered;
+			},
 		},
 	);
 	const original = session.prompt("First");
@@ -311,11 +326,88 @@ it.each(["text", "skill"])("refuses to interrupt a %s follow-up delivered during
 	}
 });
 
+const attachedSendCases = [
+	{ op: "steerAttached", immediate: true },
+	{ op: "followUpAttached", immediate: true },
+	{ op: "steerAttached", immediate: false },
+	{ op: "followUpAttached", immediate: false },
+] as const;
+
+it.each(attachedSendCases)(
+	"rejects $op and removes staged files when the next prompt starts (Immediate: $immediate)",
+	async ({ op, immediate }) => {
+		using dir = TempDir.createSync("omp-companion-stale-running-upload-");
+		const first = Promise.withResolvers<void>();
+		const finishFirst = Promise.withResolvers<void>();
+		const next = interruptibleResponse();
+		const { controls, ctx, session, sessionManager } = submissionFixture(
+			{
+				mock: {
+					responses: [
+						async () => {
+							first.resolve();
+							await finishFirst.promise;
+							return { content: ["First answer"] };
+						},
+						next.response,
+					],
+				},
+			},
+			{ immediate },
+		);
+		spyOn(sessionManager, "getArtifactsDir").mockReturnValue(dir.path());
+		const staged = Promise.withResolvers<void>();
+		const dispatch = Promise.withResolvers<void>();
+		ctx.withLocalSubmission = async (_text, send) => {
+			staged.resolve();
+			await dispatch.promise;
+			return send();
+		};
+
+		const original = session.prompt("First");
+		await first.promise;
+		const startedAt = session.runStartedAt;
+		let upload: Promise<void> | undefined;
+		try {
+			await session.followUp("Second");
+			upload = controls.execute({
+				op,
+				text: "Inspect this file",
+				files: [{ name: "notes.txt", data: "aGVsbG8=" }],
+			});
+			await Promise.race([staged.promise, upload]);
+			const [folder] = await fs.readdir(dir.join("local"));
+			expect(await Bun.file(dir.join("local", folder!, "1-notes.txt")).text()).toBe("hello");
+
+			finishFirst.resolve();
+			await next.entered;
+			expect(session.runStartedAt).toBe(startedAt);
+			expect(session.isRunActive).toBe(true);
+			dispatch.resolve();
+
+			await expect(upload).rejects.toThrow("active run changed");
+			expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [] });
+			expect(await fs.readdir(dir.join("local"))).toEqual([]);
+		} finally {
+			finishFirst.resolve();
+			dispatch.resolve();
+			await upload?.catch(() => {});
+			await session.abort({ deliverQueuedMessages: false });
+			await original;
+		}
+	},
+);
+
 it("refuses Immediate before abort when a terminal command starts during preflight", async () => {
 	const { entered, response } = interruptibleResponse();
-	const { controls, session } = immediateFixture({ mock: { responses: [response] } }, undefined, async () => {
-		Object.defineProperty(session, "isBashRunning", { value: true, configurable: true });
-	});
+	const { controls, session } = submissionFixture(
+		{ mock: { responses: [response] } },
+		{
+			beforeImmediate: async () => {
+				Object.defineProperty(session, "isBashRunning", { value: true, configurable: true });
+			},
+		},
+	);
 	const original = session.prompt("First");
 	await entered;
 	const abort = spyOn(session, "abort");
@@ -335,9 +427,9 @@ it.each(["decision", "session"] as const)(
 	async changed => {
 		const { entered, response } = interruptibleResponse();
 		let terminalOnly = false;
-		const { controls, session, sessionManager, mock } = immediateFixture(
+		const { controls, session, sessionManager, mock } = submissionFixture(
 			{ mock: { responses: [response] } },
-			() => terminalOnly,
+			{ terminalOnly: () => terminalOnly },
 		);
 		const abort = session.abort.bind(session);
 		const sessionId = spyOn(sessionManager, "getSessionId");
@@ -589,6 +681,94 @@ it("separates live and compaction steering from subsequent queued follow-ups", (
 	expect(queue[recall!]).toBe("Steer next");
 });
 
+it("keeps uploaded input in its selected queue and removes only the chosen original attachments", async () => {
+	using dir = TempDir.createSync("omp-companion-running-uploads-");
+	const { entered, response } = interruptibleResponse();
+	const { controls, ctx, session, sessionManager, agent } = submissionFixture({
+		settings: { "images.noAutoResize": true },
+		mock: { responses: [response] },
+	});
+	spyOn(sessionManager, "getArtifactsDir").mockReturnValue(dir.path());
+	const image: ImageContent = {
+		type: "image",
+		mimeType: "image/png",
+		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+	};
+	const notes = { name: "notes.txt", data: "aGVsbG8=" };
+	const binary = { name: "../separate.bin", data: "AP8=" };
+	ctx.composer.setText("Terminal draft");
+	const running = session.prompt("First prompt");
+	await entered;
+	try {
+		expect(controls.snapshot().runningAttachments).toBe(true);
+		await expect(controls.execute({ op: "steerAttached", text: "? side question", images: [image] })).rejects.toThrow(
+			/not a command/,
+		);
+		await controls.execute({ op: "steerAttached", text: "", images: [image] });
+		await controls.execute({ op: "followUpAttached", text: "Compare", images: [image], files: [notes, binary] });
+		const before = controls.snapshot();
+		expect(before.steering).toBe(1);
+		expect(before.queue).toEqual(["[Attachment]", "Compare"]);
+		const [steer, initial] = before.queueTargets!;
+		expect(steer).toMatchObject({ text: "", attachments: ["Image #1"] });
+		expect(initial).toMatchObject({ text: "Compare", attachments: ["Image #1", "notes.txt", "separate.bin"] });
+		expect(JSON.stringify(before)).not.toMatch(/local:\/\/upload-|AP8=|iVBOR/);
+		const steered = agent.peekSteeringQueue()[0]!;
+		expect(steered).toMatchObject({ role: "user", content: [{ type: "text", text: "" }, image] });
+
+		await controls.execute({ op: "editQueued", target: initial!.id, text: "Use these files" });
+		const edited = controls.snapshot().queueTargets![1]!;
+		expect(edited.id).not.toBe(initial!.id);
+		expect(edited.attachments).toEqual(initial!.attachments);
+		await expect(
+			controls.execute({
+				op: "editQueuedAttached",
+				target: initial!.id,
+				text: "",
+				remove: [2, 0],
+			}),
+		).rejects.toThrow(/no longer available/);
+		await expect(
+			controls.execute({
+				op: "editQueuedAttached",
+				target: edited.id,
+				text: "",
+				remove: [1, 1],
+			}),
+		).rejects.toThrow(/attachments.*no longer available/);
+		await controls.execute({ op: "editQueuedAttached", target: edited.id, text: "", remove: [2, 0] });
+		const retained = controls.snapshot().queueTargets![1]!;
+		expect(retained).toMatchObject({ text: "", attachments: ["notes.txt"] });
+		expect(retained.id).not.toBe(edited.id);
+		await expect(
+			controls.execute({
+				op: "editQueuedAttached",
+				target: retained.id,
+				text: "",
+				remove: [0],
+			}),
+		).rejects.toThrow(/keep an attachment/i);
+
+		const queued = agent.peekFollowUpQueue()[0];
+		if (queued?.role !== "user") throw new Error("Expected the edited follow-up");
+		const content = queued.content;
+		if (!Array.isArray(content) || content[0]?.type !== "text") throw new Error("Expected file references");
+		expect(content).toEqual([
+			{ type: "text", text: expect.stringMatching(/^Attached files:\nlocal:\/\/upload-.+\/1-notes\.txt$/u) },
+		]);
+		const localUrl = content[0].text.split("\n")[1]!;
+		const localPath = InternalUrlRouter.instance().locateSync(localUrl, {
+			localProtocolOptions: sessionLocalProtocolOptions(sessionManager),
+		});
+		expect(await Bun.file(localPath!).text()).toBe("hello");
+		expect(agent.peekSteeringQueue()).toEqual([steered]);
+		expect(ctx.composer.text()).toBe("Terminal draft");
+	} finally {
+		await session.abort({ deliverQueuedMessages: false });
+		await running;
+	}
+});
+
 it("changes only the chosen duplicate and never removes the other message's attachments or hidden context", async () => {
 	const { session, sessionManager, agent } = harness.create();
 	const token = "QueueFixtureToken01234567890123456789";
@@ -664,6 +844,9 @@ it("keeps compaction-held queue slots and media, and refuses a target already ta
 	expect(mode.compactionQueuedMessages).toEqual([first, { ...attachment, text: "Use the attachment" }, last]);
 	await controls.execute({ op: "cancelQueued", target: before.queueTargets![2]!.id });
 	expect(mode.compactionQueuedMessages).toEqual([first, { ...attachment, text: "Use the attachment" }]);
+	const edited = controls.snapshot().queueTargets![0]!;
+	await controls.execute({ op: "editQueuedAttached", target: edited.id, text: "Without the image", remove: [0] });
+	expect(mode.compactionQueuedMessages).toEqual([first, { mode: "steer", text: "Without the image" }]);
 	const handoff = controls.snapshot().queueTargets![1]!.id;
 	mode.compactionQueuedMessages = [{ ...first }];
 	await expect(controls.execute({ op: "cancelQueued", target: handoff })).rejects.toThrow("no longer available");

@@ -11,7 +11,7 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
-import type { CompanionControls, ControlState } from "../src/modes/companion-controls";
+import type { CompanionControls, ControlAction, ControlState } from "../src/modes/companion-controls";
 import type { CompanionFile } from "../src/modes/companion-files";
 import { CompanionReceipts } from "../src/modes/companion-receipts";
 import type { CompanionTurns } from "../src/modes/companion-turns";
@@ -963,6 +963,75 @@ it("rejects invalid file batches without sending any part of them and accepts a 
 	}
 });
 
+it("requires running upload support and binds retries to the validated attachment bytes", async () => {
+	using dir = TempDir.createSync("companion-running-receipts-");
+	const receipts = new CompanionReceipts(dir.path());
+	const calls: ControlAction[] = [];
+	let supported = false;
+	let run = {};
+	const connection = link(
+		async () => {
+			throw new Error("A running upload must not dispatch as an idle prompt");
+		},
+		{
+			receipts,
+			controls: {
+				snapshot: () => ({
+					running: true,
+					runningInput: true,
+					runningAttachments: supported ? true : undefined,
+					images: true,
+					files: true,
+					queue: [],
+					agents: [],
+				}),
+				inputRun: () => run,
+				execute: async action => {
+					calls.push(action);
+				},
+				dispose: () => {},
+			},
+		},
+	);
+	try {
+		const { state: old } = await connection.next("state");
+		const file = { name: connection.token, data: "AP8=" };
+		const upload = { op: "steerAttached" as const, text: "", images: [pixel], files: [file] };
+		const command = `${receipts.scope}:${crypto.randomUUID()}`;
+		const send = (request: string, revision: string, action: object, id?: string) => {
+			connection.send({ type: "control", id: "first", request, revision, action, command: id });
+			return connection.next("result", frame => frame.request === request);
+		};
+		expect((await send("unsupported", old.revision, upload)).error).toMatch(/running attachments/i);
+		supported = true;
+		connection.bridge.changed();
+		const { state: latest } = await connection.next(
+			"state",
+			frame => frame.state.controls?.runningAttachments === true,
+		);
+		expect((await send("stale", old.revision, upload)).error).toMatch(/session changed/i);
+		expect((await send("invalid", latest.revision, { ...upload, files: [{ ...file, data: "AR==" }] })).error).toMatch(
+			/base64/i,
+		);
+		expect((await send("empty", latest.revision, { op: "followUpAttached", text: "Do not send" })).error).toMatch(
+			/add an attachment/i,
+		);
+		run = {};
+		expect((await send("replaced-run", latest.revision, upload)).error).toMatch(/session changed/i);
+		expect(calls).toEqual([]);
+
+		const { state: current } = await connection.next("state", frame => frame.state.revision !== latest.revision);
+		expect((await send("accepted", current.revision, upload, command)).error).toBeUndefined();
+		expect((await send("retry", current.revision, upload, command)).error).toBeUndefined();
+		expect(
+			(await send("changed", current.revision, { ...upload, files: [{ ...file, data: "AP4=" }] }, command)).error,
+		).toMatch(/different submission/i);
+		expect(calls).toEqual([{ ...upload, files: [{ name: "file", data: file.data }] }]);
+	} finally {
+		connection.close();
+	}
+});
+
 it("does not discard a file while still accepting the text when file support is absent", async () => {
 	const submit = Promise.withResolvers<string>();
 	const connection = link(async text => {
@@ -1303,7 +1372,7 @@ it("refuses immediate input for a replaced run and never repeats a request at th
 	const connection = link(async () => {}, {
 		controls: {
 			snapshot: () => ({ running: true, immediate: true, queue: [], agents: [] }),
-			immediateRun: () => run,
+			inputRun: () => run,
 			execute: async action => {
 				if (action.op === "immediate" && action.text) submissions.push(action.text);
 			},
@@ -1370,20 +1439,26 @@ it("fences queue edits by the published target even when a replacement has the s
 	let target = "first-target";
 	let body = "";
 	let queued = true;
+	let attachments = ["Image #1", "private-filename"];
 	let calls = 0;
 	const connection = link(async () => {}, {
+		mask: text => text.replaceAll("private-filename", "[redacted]"),
 		controls: {
 			snapshot: () => ({
 				running: true,
 				agents: [],
 				queue: queued ? ["Same preview"] : [],
-				queueTargets: queued ? [{ id: target, text: body }] : undefined,
+				queueTargets: queued ? [{ id: target, text: body, attachments }] : undefined,
 			}),
 			execute: async action => {
 				calls++;
 				if (action.op === "editQueued") {
 					target = "replacement-target";
 					body = action.text!;
+				} else if (action.op === "editQueuedAttached") {
+					target = "removed-target";
+					attachments = attachments.filter((_, i) => !action.remove.includes(i));
+					body = action.text;
 				} else if (action.op === "cancelQueued") queued = false;
 			},
 			dispose: () => {},
@@ -1391,7 +1466,9 @@ it("fences queue edits by the published target even when a replacement has the s
 	});
 	try {
 		const { state: initial } = await connection.next("state");
-		expect(initial.controls?.queueTargets).toEqual([{ id: target, text: "" }]);
+		expect(initial.controls?.queueTargets).toEqual([
+			{ id: target, text: "", attachments: ["Image #1", "[redacted]"] },
+		]);
 		connection.send({
 			type: "control",
 			id: "first",
@@ -1402,7 +1479,9 @@ it("fences queue edits by the published target even when a replacement has the s
 		expect((await connection.next("result")).error).toBeUndefined();
 		const { state: edited } = await connection.next("state");
 		expect(edited.controls?.queue).toEqual(initial.controls?.queue);
-		expect(edited.controls?.queueTargets).toEqual([{ id: target, text: body }]);
+		expect(edited.controls?.queueTargets).toEqual([
+			{ id: target, text: body, attachments: ["Image #1", "[redacted]"] },
+		]);
 		connection.send({
 			type: "control",
 			id: "first",
@@ -1411,7 +1490,21 @@ it("fences queue edits by the published target even when a replacement has the s
 			action: { op: "cancelQueued", target: "first-target" },
 		});
 		expect((await connection.next("result")).error).toMatch(/no longer available/i);
+		const remove = (request: string, index: number) => {
+			connection.send({
+				type: "control",
+				id: "first",
+				request,
+				revision: edited.revision,
+				action: { op: "editQueuedAttached", target, text: "", remove: [index] },
+			});
+			return connection.next("result", frame => frame.request === request);
+		};
+		expect((await remove("invalid-index", 2)).error).toMatch(/no longer available/i);
 		expect(calls).toBe(1);
+		expect((await remove("remove-original-image", 0)).error).toBeUndefined();
+		const { state: removed } = await connection.next("state");
+		expect(removed.controls?.queueTargets).toEqual([{ id: target, text: "", attachments: ["[redacted]"] }]);
 
 		queued = false;
 		connection.bridge.changed();
@@ -1421,11 +1514,11 @@ it("fences queue edits by the published target even when a replacement has the s
 			type: "control",
 			id: "first",
 			request: "delivered-target",
-			revision: edited.revision,
+			revision: removed.revision,
 			action: { op: "cancelQueued", target },
 		});
 		expect((await connection.next("result")).error).toMatch(/session changed/i);
-		expect(calls).toBe(1);
+		expect(calls).toBe(2);
 	} finally {
 		connection.close();
 	}

@@ -339,6 +339,39 @@ describe("interactive native input ingress", () => {
 		expect(await fs.readdir(dir.join("local"))).toEqual([]);
 	});
 
+	it("discards staged running uploads if their run changes before file admission", async () => {
+		using dir = TempDir.createSync("omp-companion-stale-upload-");
+		const h = await createHarness(() => {});
+		const manager = h.ctx.sessionManager;
+		let active = true;
+		vi.spyOn(manager, "getArtifactsDir").mockImplementation(() => {
+			active = false;
+			return dir.path();
+		});
+		h.draftWithImage();
+		const sending = h.companionSubmit("", manager.getSessionId(), undefined, [{ name: "binary.bin", data: "AP8=" }], {
+			behavior: "followUp",
+			verify() {
+				if (!active) throw new Error("Run changed");
+			},
+		});
+		await expect(sending).rejects.toThrow("Run changed");
+		expect(await fs.readdir(dir.join("local"))).toEqual([]);
+		expect(h.prompt).not.toHaveBeenCalled();
+		expect(h.draft()).toEqual(ORIGINAL);
+	});
+
+	it("does not queue an empty prompt when an extension removes an image-only running upload", async () => {
+		const h = await createHarness(pi => pi.on("input", () => ({ images: [] })));
+		await expect(
+			h.companionSubmit("", h.ctx.sessionManager.getSessionId(), [uploadedImage], undefined, {
+				behavior: "steer",
+				verify() {},
+			}),
+		).rejects.toThrow(/extension cancelled/);
+		expect(h.prompt).not.toHaveBeenCalled();
+	});
+
 	it("returns image decoding and dispatch failures to Companion without replacing the terminal draft", async () => {
 		const h = await createHarness(() => {});
 		h.session.isStreaming = false;

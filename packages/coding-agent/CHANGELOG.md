@@ -29,6 +29,7 @@
 - Check advisor status and configure advisors from Companion without returning to the terminal.
 - Use Send Immediate in Companion to interrupt the active turn and send a new prompt.
 - Change reasoning effort in Companion. The selector lists the levels available for the session model.
+- Attach images and files to a steer or queued follow-up in Companion. Edit the text or remove individual attachments before delivery.
 
 ### Fixed
 

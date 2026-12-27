@@ -90,7 +90,7 @@ import { audioMimeForPath, isAudioPath } from "../../utils/audio-preview";
 import { persistSessionMediaFile } from "../../utils/media-file";
 import { isVideoPath } from "../../utils/video-preview";
 import type { ImmediateInput, RunningInput } from "../companion-controls";
-import { type CompanionFile, persistCompanionFiles } from "../companion-files";
+import { COMPANION_FILE_HEADING, type CompanionFile, persistCompanionFiles } from "../companion-files";
 import { CompanionTurnError } from "../companion-turns";
 import { openLocalFileInEditor } from "../local-file-editor";
 import { createModelBrowserSource } from "../model-browser-source";
@@ -1775,12 +1775,7 @@ export class InputController {
 				if (verifyEdit) this.validateCompanionEditText(text, richText);
 				if (immediate) this.#validateImmediateText(text, richText);
 				if (!uploadedImages?.length && !hasFiles) return;
-				if (
-					text.startsWith("/") ||
-					isCommandDraft(text, richText) ||
-					parseQueueShorthand(text) !== undefined ||
-					isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())
-				)
+				if (!this.#isCompanionPromptText(text, richText))
 					throw new Error(
 						hasFiles ? "Send files with a prompt, not a command." : "Send images with a prompt, not a command.",
 					);
@@ -1790,6 +1785,16 @@ export class InputController {
 					throw new Error("The current session cannot accept file attachments.");
 			};
 			verifyAttachmentPrompt();
+			const dispatchRun =
+				run && (hasFiles || uploadedImages?.length)
+					? {
+							behavior: run.behavior,
+							verify: () => {
+								verifyDestination();
+								verifyAttachmentPrompt();
+							},
+						}
+					: run;
 
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
@@ -1857,7 +1862,7 @@ export class InputController {
 				return;
 			}
 
-			if (run && !text) throw new Error("Enter a message first.");
+			if (run && !text && !hasPendingImages && !hasFiles) throw new Error("Enter a message first.");
 			// Empty submit while streaming with queued (or live-steered) messages:
 			// abort the active turn and let the post-unwind drain deliver the
 			// agent-core queue.
@@ -1919,7 +1924,8 @@ export class InputController {
 					if (!input) {
 						if (verifyEdit) throw new CompanionTurnError("An extension cancelled the edit.");
 						if (immediate) throw new Error("An extension cancelled the submission.");
-						if (hasFiles) throw new Error("An extension cancelled the file prompt.");
+						if (hasFiles || (run && uploadedImages?.length))
+							throw new Error("An extension cancelled the attachment prompt.");
 						// The handler consumed the submission. The editor text was reset
 						// before this callback ran, so anything in it now is a newer draft;
 						// only the submitted attachments are dropped, and only while they
@@ -1934,6 +1940,8 @@ export class InputController {
 			}
 			verifyDestination();
 			verifyAttachmentPrompt();
+			if (run && uploadedImages?.length && !text && !hasInputImages && !hasFiles)
+				throw new Error("An extension cancelled the attachment prompt.");
 			if (immediate) {
 				const started = Promise.withResolvers<void>();
 				let dispatch: Promise<void> | undefined;
@@ -2199,6 +2207,56 @@ export class InputController {
 				return;
 			}
 
+			// Files must become session-local references before either running or idle dispatch.
+			if (uploadedFiles?.length) {
+				const files = await persistCompanionFiles(
+					uploadedFiles,
+					this.ctx.sessionManager,
+					name => this.ctx.session.obfuscator?.obfuscate(name) ?? name,
+				);
+				let admitted = false;
+				try {
+					verifyDestination();
+					verifyAttachmentPrompt();
+					const document = [
+						...(richText ?? [text]),
+						text ? `\n\n${COMPANION_FILE_HEADING}` : COMPANION_FILE_HEADING,
+						...files.references,
+					];
+					const prompt = richTextToLlmText(document);
+					if (!run && this.#capturesLoopPrompt()) this.ctx.setLoopPrompt(prompt);
+					if (!run) this.ctx.flushPendingExecRuns();
+					const parkLoop = () => {
+						if (!run && this.ctx.loopPrompt === prompt) this.ctx.pauseLoop();
+					};
+					await this.#promptSteer(
+						prompt,
+						document,
+						inputImages,
+						inputImageLinks,
+						forwarded => {
+							if (forwarded) return;
+							parkLoop();
+							throw new Error("The session did not accept the file prompt.");
+						},
+						parkLoop,
+						undefined,
+						false,
+						() => {
+							admitted = true;
+						},
+						dispatchRun,
+						companion?.dispatched,
+					);
+					admitted = true;
+					this.ctx.updatePendingMessagesDisplay();
+				} finally {
+					// Once admitted, a failed turn can still leave a transcript that refers to these files.
+					if (!admitted) await files.discard();
+				}
+				return;
+			}
+
 			// Native dispatch handles extension commands, template expansion and queue placement.
 			if (run || this.ctx.session.isStreaming) {
 				this.ctx.composer.addToHistory(text, richText);
@@ -2235,62 +2293,16 @@ export class InputController {
 					inputImageLinks,
 					forwarded => {
 						if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
+						if (run && uploadedImages?.length && !forwarded)
+							throw new Error("The session did not accept the image prompt.");
 					},
 					undefined,
 					inputAudios,
 					!remote,
 					undefined,
-					run,
+					dispatchRun,
 				);
 				this.ctx.updatePendingMessagesDisplay();
-				return;
-			}
-			if (uploadedFiles?.length) {
-				const files = await persistCompanionFiles(
-					uploadedFiles,
-					this.ctx.sessionManager,
-					name => this.ctx.session.obfuscator?.obfuscate(name) ?? name,
-				);
-				let admitted = false;
-				try {
-					verifyDestination();
-					verifyAttachmentPrompt();
-					const document = [
-						...(richText ?? [text]),
-						text ? "\n\nAttached files:" : "Attached files:",
-						...files.references,
-					];
-					const prompt = richTextToLlmText(document);
-					if (this.#capturesLoopPrompt()) this.ctx.setLoopPrompt(prompt);
-					this.ctx.flushPendingExecRuns();
-					const parkLoop = () => {
-						if (this.ctx.loopPrompt === prompt) this.ctx.pauseLoop();
-					};
-					await this.#promptSteer(
-						prompt,
-						document,
-						inputImages,
-						inputImageLinks,
-						forwarded => {
-							if (forwarded) return;
-							parkLoop();
-							throw new Error("The session did not accept the file prompt.");
-						},
-						parkLoop,
-						undefined,
-						false,
-						() => {
-							admitted = true;
-						},
-						undefined,
-						companion?.dispatched,
-					);
-					admitted = true;
-					this.ctx.updatePendingMessagesDisplay();
-				} finally {
-					// Once admitted, a failed turn can still leave a transcript that refers to these files.
-					if (!admitted) await files.discard();
-				}
 				return;
 			}
 
@@ -2375,7 +2387,9 @@ export class InputController {
 			// Uploads and verified replacements bypass the terminal's input waiter.
 			// Acknowledge actual dispatch, but track the full operation for compaction and cleanup.
 			const started =
-				images?.length || files?.length || verifyEdit || immediate ? Promise.withResolvers<void>() : undefined;
+				!run && (images?.length || files?.length || verifyEdit || immediate)
+					? Promise.withResolvers<void>()
+					: undefined;
 			const dispatch = this.#trackSubmission(transformed, [transformed], submit, {
 				sessionId,
 				images,

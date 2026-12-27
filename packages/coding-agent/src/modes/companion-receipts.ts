@@ -13,6 +13,7 @@ interface Input {
 	op: string;
 	text: string;
 	target?: string;
+	remove?: readonly number[];
 	images?: readonly { mimeType: string; data: string }[];
 	files?: readonly { name: string; data: string }[];
 }
@@ -42,6 +43,10 @@ function fingerprint(input: Input): string {
 	field(input.op);
 	field(input.target ?? "");
 	field(input.text);
+	if (input.remove) {
+		field("remove");
+		for (const index of input.remove) field(String(index));
+	}
 	for (const image of input.images ?? []) {
 		field("image");
 		field(image.mimeType);
