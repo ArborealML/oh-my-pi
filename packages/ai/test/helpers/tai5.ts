@@ -198,6 +198,23 @@ export function sseResponse(
 	return new Response(body, { status, headers: { "content-type": "text/event-stream", ...headers } });
 }
 
+/** Hold terminal frames back until the test has inspected the live stream. */
+export function pausedSse(first: readonly unknown[], last: readonly unknown[]) {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	const encoder = new TextEncoder();
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(encoder.encode(toSse(first)));
+		},
+		async pull(controller) {
+			await promise;
+			controller.enqueue(encoder.encode(toSse(last)));
+			controller.close();
+		},
+	});
+	return { response: sseResponse(body), resume: resolve };
+}
+
 export interface CapturedRequest {
 	url: string;
 	headers: Headers;

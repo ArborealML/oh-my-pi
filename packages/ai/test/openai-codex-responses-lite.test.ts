@@ -32,6 +32,7 @@ import {
 	createCodexTestToken,
 	installCodexTestHooks,
 	parseTurnMetadata,
+	pausedSse,
 	requireRecord,
 	sseResponse,
 	toSse,
@@ -661,7 +662,44 @@ describe("openai-codex concurrent reasoning summaries", () => {
 		]);
 
 		expect(thinkingDeltas(emitted)).toEqual(["Streaming ", "\n\n", "fallback"]);
-		expect(result.content.find(block => block.type === "thinking")?.thinking).toBe("Streaming \n\nfallback");
+		expect(result.content.find(block => block.type === "thinking")).toMatchObject({
+			thinking: "Streaming \n\nfallback",
+			summary: true,
+		});
+	});
+
+	it("labels atomic summary text before item completion and keeps its label", async () => {
+		const item = reasoningItem("rs_atomic");
+		const { response, resume } = pausedSse(
+			[added(item, 0), textDone(item.id, 0, 0, "Public summary")],
+			[
+				done({ ...item, content: [{ type: "reasoning_text", text: "Different terminal trace" }] }, 0),
+				...COMPLETED_EVENTS,
+			],
+		);
+		const stream = streamOpenAICodexResponses(createCodexModel("gpt-5.6-terra"), createCodexTestContext(), {
+			...summaryOptions,
+			apiKey: createCodexTestToken(),
+			fetch: async () => response,
+		});
+		try {
+			for await (const event of stream) {
+				if (event.type !== "thinking_delta") continue;
+				expect(event.delta).toBe("Public summary");
+				expect(event.partial.content[event.contentIndex]).toMatchObject({
+					thinking: "Public summary",
+					summary: true,
+				});
+				break;
+			}
+		} finally {
+			resume();
+		}
+		const result = await stream.result();
+		expect(result.content.find(block => block.type === "thinking")).toMatchObject({
+			thinking: "Public summary",
+			summary: true,
+		});
 	});
 
 	it("deduplicates cumulative atomic summaries and ignores legacy deltas under sequential cutoff", async () => {
@@ -723,7 +761,12 @@ describe("openai-codex concurrent reasoning summaries", () => {
 		]);
 
 		const thinkingBlocks = result.content.filter(block => block.type === "thinking");
-		expect(thinkingBlocks.map(block => block.thinking)).toEqual([sections[0], sections[1], "", sections[2]]);
+		expect(thinkingBlocks.map(block => [block.thinking, block.summary])).toEqual([
+			[sections[0], true],
+			[sections[1], true],
+			["", undefined],
+			[sections[2], true],
+		]);
 		// Streamed deltas match each block that streamed; the payload-only block surfaces at finalization.
 		const deltasByBlock = new Map<number, string>();
 		for (const event of emitted) {

@@ -3,12 +3,14 @@ import { readdirSync, readFileSync } from "node:fs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { CompanionAlerts } from "../src/modes/companion-alerts";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { type KeyEvent, signal, UiNode } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { completionsModel, deltaStream } from "../../ai/test/helpers/tai8";
 import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
 import type { CompanionControls, ControlAction, ControlState } from "../src/modes/companion-controls";
@@ -44,9 +46,11 @@ interface StateFrame {
 		compactedAt?: number;
 		context?: { tokens: number; window: number };
 		stream: string;
+		reasoning?: { id: string; text: string; summary: boolean; active: boolean }[];
 		messages: {
 			role: string;
 			text: string;
+			reasoningText?: string;
 			tool?: { id: string; name: string; failed?: boolean; target?: string; intent?: string };
 		}[];
 		todos?: TodoPhase[];
@@ -77,7 +81,7 @@ type Frame =
 	| { type: "forked"; id: string; request: string; session: string }
 	| { type: "result"; id: string; request: string; error?: string }
 	| { type: "completions"; id: string; request: string; items: string[]; windows?: number[] }
-	| { type: "stream"; id: string; stream: string; activity?: string };
+	| { type: "stream"; id: string; stream: string; activity?: string; reasoning?: StateFrame["state"]["reasoning"] };
 
 const pixel: ImageContent = {
 	type: "image",
@@ -187,6 +191,10 @@ function link(
 		received,
 		transitionViewed: transitionViewed.promise,
 		send: (action: object) => peer!.send(JSON.stringify(action)),
+		update: (event: Extract<AssistantMessageEvent, { partial: AssistantMessage }>) => {
+			session.partial = event.partial;
+			bridge.onSessionEvent({ type: "message_update", message: event.partial, assistantMessageEvent: event });
+		},
 		reconnect: () => {
 			frames = [];
 			peer!.close(1012);
@@ -449,7 +457,11 @@ it("pages an agent chat without resending its transcript on stream updates", asy
 		timestamp: index,
 	}));
 	const partialText = { type: "text" as const, text: "**Still working**" };
-	let partial: AgentMessage | null = assistantMessage([partialText]);
+	let partial: AgentMessage | null = assistantMessage([
+		{ type: "thinking", summary: false, thinking: "private live reasoning" },
+		{ type: "thinking", summary: true, thinking: "private live summary" },
+		partialText,
+	]);
 	let projections = 0;
 	const connection = link(
 		async () => {
@@ -493,7 +505,8 @@ it("pages an agent chat without resending its transcript on stream updates", asy
 		...messages,
 		assistantMessage([
 			{ type: "text", text: `**Visible Markdown** MASKED_TEST_VALUE ${connection.token}` },
-			{ type: "thinking", thinking: "private reasoning", thinkingSignature: "private signature" },
+			{ type: "thinking", summary: false, thinking: "private reasoning", thinkingSignature: "private signature" },
+			{ type: "thinking", summary: true, thinking: "private summary" },
 			{ type: "toolCall", id: toolId, name: "read", arguments: { path: "private arguments" } },
 		]),
 		{
@@ -517,7 +530,7 @@ it("pages an agent chat without resending its transcript on stream updates", asy
 			{ role: "toolCall", text: "read", tool: { id: toolId, name: "read" } },
 			{ role: "toolResult", text: "Result [hidden]", tool: { id: toolId, name: "read", failed: true } },
 		]);
-		expect(JSON.stringify(latest)).not.toMatch(/private reasoning|private signature|private arguments/);
+		expect(JSON.stringify(latest)).not.toMatch(/private (?:live )?(?:reasoning|summary|signature|arguments)/);
 		expect(latest.before).toBeDefined();
 
 		const count = projections;
@@ -1149,6 +1162,7 @@ it("projects image bytes in their own rows without leaking tool metadata or priv
 				isError: true,
 				timestamp: 6,
 			},
+			assistantMessage([{ type: "text", text: "Preview" }, pixel, { type: "text", text: "Done" }]),
 		);
 		expect((await connection.next("state")).state.messages).toEqual([
 			{ role: "user", text: "Look" },
@@ -1156,6 +1170,9 @@ it("projects image bytes in their own rows without leaking tool metadata or priv
 			{ role: "toolResult", text: "Here are two images", tool: { id: "read-id", name: "read" } },
 			{ role: "image", text: `data:image/gif;base64,${gif.data}` },
 			{ role: "image", text: `data:image/png;base64,${pixel.data}` },
+			{ role: "assistant", text: "Preview" },
+			{ role: "image", text: `data:image/png;base64,${pixel.data}` },
+			{ role: "assistant", text: "Done" },
 		]);
 	} finally {
 		connection.close();
@@ -1591,23 +1608,152 @@ it("fences queue edits by the published target even when a replacement has the s
 	}
 });
 
-it("shares only explicitly marked, masked reasoning summaries before the answer", async () => {
-	const connection = link(async () => {});
+it("shows explicitly classified, masked reasoning in completed and paged transcripts", async () => {
+	const connection = link(async () => {}, { mask: text => text.replaceAll("synthetic-secret", "[masked]") });
 	try {
 		connection.session.messages.push(
 			assistantMessage([
 				{ type: "thinking", thinking: "unclassified" },
-				{ type: "thinking", summary: false, thinking: "raw" },
-				{ type: "thinking", summary: true, thinking: `Checking ${connection.token}`, thinkingSignature: "opaque" },
-				{ type: "redactedThinking", data: "secret" },
-				{ type: "text", text: "Ready" },
+				{
+					type: "thinking",
+					summary: false,
+					thinking: "Checking synthetic-secret in [a file](./private.txt)",
+					itemId: "opaque item ID",
+				},
+				{ type: "thinking", summary: true, thinking: `Review ${connection.token}`, thinkingSignature: "opaque" },
+				{ type: "thinking", summary: false, thinking: "", thinkingSignature: "opaque only" },
+				{ type: "thinking", summary: false, thinking: "... …" },
+				{ type: "thinking", summary: true, thinking: " reasoning unavailable " },
+				{ type: "thinking", summary: false, thinking: "Signed narration", narration: true },
+				{ type: "text", text: "**Ready" },
+				{ type: "redactedThinking", data: "encrypted block" },
+				{ type: "text", text: "now**" },
 			]),
 		);
+		const expected = [
+			{ role: "reasoning", text: "", reasoningText: "Checking [masked] in [a file](./private.txt)" },
+			{ role: "reasoningSummary", text: "", reasoningText: "Review [redacted]" },
+			{ role: "assistant", text: "**Ready\nnow**" },
+		];
 		const { state } = await connection.next("state");
-		expect(state.messages).toEqual([
-			{ role: "reasoningSummary", text: "Checking [redacted]" },
-			{ role: "assistant", text: "Ready" },
-		]);
+		expect(state.messages).toEqual(expected);
+		expect(state.reasoning).toBeUndefined();
+
+		for (let index = 0; index < 200; index++) {
+			connection.session.messages.push({ role: "user", content: `Prompt ${index}`, timestamp: index + 2 });
+		}
+		connection.bridge.changed();
+		const { state: latest } = await connection.next("state");
+		connection.send({
+			type: "history",
+			id: "first",
+			request: "older",
+			branch: latest.branch,
+			before: latest.history.before,
+		});
+		const older = await connection.next("history");
+		expect(older.messages).toEqual(expected);
+		expect(older.history.before).toEqual([0, 0]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("keeps provider reasoning, tool calls, and answers in source order across a page boundary", async () => {
+	const connection = link(async () => {}, { mask: text => text.replaceAll("synthetic-secret", "[masked]") });
+	try {
+		const model = completionsModel({
+			id: "gemini-4-neon",
+			provider: "github-copilot",
+			baseUrl: "https://api.githubcopilot.com",
+			reasoning: true,
+		});
+		const call = (index: number, id: string, path: string) => ({
+			tool_calls: [{ index, id, type: "function", function: { name: "read", arguments: JSON.stringify({ path }) } }],
+		});
+		const message = await streamOpenAICompletions(
+			model,
+			{ messages: [{ role: "user", content: "Read the files.", timestamp: 0 }] },
+			{
+				apiKey: "synthetic-key",
+				fetch: async () =>
+					deltaStream(
+						[
+							{ content: "Starting." },
+							{ reasoning_text: "Check synthetic-secret first.", reasoning_opaque: "opaque state A" },
+							call(0, "call_first", "a.txt"),
+							{ content: "Now the second file." },
+							{ reasoning_text: `Check ${connection.token} next.`, reasoning_opaque: "opaque state B" },
+							call(1, "call_second", "b.txt"),
+							{ content: "Finished." },
+						],
+						"tool_calls",
+					),
+			},
+		).result();
+		expect(message.stopReason).toBe("toolUse");
+		const expected = [
+			{ role: "assistant", text: "Starting." },
+			{ role: "reasoning", text: "", reasoningText: "Check [masked] first." },
+			{ role: "toolCall", text: "read", tool: { id: "call_first", name: "read", target: "a.txt" } },
+			{ role: "assistant", text: "Now the second file." },
+			{ role: "reasoning", text: "", reasoningText: "Check [redacted] next." },
+			{ role: "toolCall", text: "read", tool: { id: "call_second", name: "read", target: "b.txt" } },
+			{ role: "assistant", text: "Finished." },
+		];
+
+		await connection.next("state");
+		connection.session.messages.push(message);
+		connection.bridge.onSessionEvent({ type: "message_end", message });
+		expect((await connection.next("state")).state.messages).toEqual(expected);
+
+		for (let index = 0; index < 197; index++) {
+			connection.session.messages.push({ role: "user", content: `Prompt ${index}`, timestamp: index + 2 });
+		}
+		connection.bridge.changed();
+		const { state } = await connection.next("state");
+		expect(state.history.before).toEqual([1, 3]);
+		const latest = state.messages.slice(1, 4);
+		expect(latest).toEqual(expected.slice(-3));
+		connection.send({
+			type: "history",
+			id: "first",
+			request: "interleaved-history",
+			branch: state.branch,
+			before: state.history.before,
+		});
+		const older = await connection.next("history");
+		expect([...older.messages, ...latest]).toEqual(expected);
+		expect(older.history.before).toEqual([0, 0]);
+		expect(JSON.stringify(connection.received)).not.toMatch(/synthetic-secret|opaque state|TestCompanionBearerToken/);
+	} finally {
+		connection.close();
+	}
+});
+
+it("charges completed reasoning bodies to the page byte limit and resumes without losing rows", async () => {
+	const connection = link(async () => {});
+	try {
+		const bodies = Array.from({ length: 65 }, (_, index) => `${String(index).padStart(4, "0")}${"é".repeat(4094)}`);
+		connection.session.messages.push(
+			assistantMessage(bodies.map(thinking => ({ type: "thinking", summary: false, thinking }))),
+		);
+		const { state } = await connection.next("state");
+		expect(state.history.before).toEqual([1, 63]);
+		expect(state.messages[0]?.text).toMatch(/omitted/i);
+		const bytes = state.messages.reduce((sum, row) => sum + Buffer.byteLength(row.reasoningText ?? row.text), 0);
+		expect(bytes).toBeLessThanOrEqual(512 * 1024);
+
+		connection.send({
+			type: "history",
+			id: "first",
+			request: "reasoning-budget-history",
+			branch: state.branch,
+			before: state.history.before,
+		});
+		const older = await connection.next("history");
+		expect([...older.messages, ...state.messages.slice(1)].map(row => row.reasoningText)).toEqual(bodies);
+		expect(older.history.before).toEqual([0, 0]);
 	} finally {
 		connection.close();
 	}
@@ -1729,19 +1875,29 @@ it("mirrors human steering but not synthetic or agent steering", async () => {
 	}
 });
 
-it("keeps the outgoing transcript when the agent clears it before adopting the next session ID", async () => {
+it("clears outgoing reasoning without replacing the archived transcript or reviving it on reconnect", async () => {
 	const connection = link(async () => {});
 	try {
 		connection.session.messages.push({ role: "user", content: "outgoing transcript", timestamp: 1 });
 		await connection.next("state");
+		const stale = assistantMessage([{ type: "thinking", summary: false, thinking: "outgoing reasoning" }]);
+		connection.update({ type: "thinking_delta", contentIndex: 0, delta: "outgoing reasoning", partial: stale });
+		expect((await connection.next("stream")).reasoning).toEqual([
+			expect.objectContaining({ text: "outgoing reasoning", summary: false, active: true }),
+		]);
+
 		connection.session.transitioning = true;
 		connection.session.messages = [];
 		connection.bridge.changed();
 		await connection.transitionViewed;
+		expect((await connection.next("stream")).reasoning).toBeUndefined();
 		connection.session.id = "next";
 		connection.session.transitioning = false;
 		connection.bridge.changed();
-		await connection.next("state", frame => frame.state.session.id === "next");
+		const { state: next } = await connection.next("state", frame => frame.state.session.id === "next");
+		expect(next.reasoning).toBeUndefined();
+		connection.reconnect();
+		expect((await connection.next("state")).state.reasoning).toBeUndefined();
 		expect(connection.received.filter(frame => frame.type === "state" && frame.state.session.id === "first")).toEqual(
 			[
 				expect.objectContaining({
@@ -2046,6 +2202,189 @@ it("sends coalesced absolute text without private thinking and clears partial te
 		const { state } = await connection.next("state");
 		expect(state.stream).toBe("");
 		expect(state.messages).toEqual([{ role: "assistant", text: "the answer is here" }]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("coalesces classified reasoning separately from the answer and collapses it at block boundaries", async () => {
+	const connection = link(async () => {}, { mask: text => text.replaceAll("synthetic-secret", "[masked]") });
+	try {
+		const { state: initial } = await connection.next("state");
+		const prefix: AssistantMessage["content"] = [
+			{ type: "thinking", thinking: "unclassified display text" },
+			{ type: "redactedThinking", data: "encrypted block" },
+			{ type: "thinking", summary: false, thinking: "", thinkingSignature: "opaque only" },
+			{ type: "thinking", summary: true, thinking: "Earlier summary" },
+			{ type: "thinking", summary: true, thinking: "reasoning unavailable" },
+			{ type: "thinking", summary: false, thinking: "Signed narration", narration: true },
+		];
+		const index = prefix.length;
+		const message = (thinking: string, summary = false) =>
+			assistantMessage([
+				...prefix,
+				{ type: "thinking", thinking, summary, itemId: `opaque item ${thinking.length}` },
+			]);
+		const start = message("");
+		connection.session.partial = start;
+		connection.bridge.onSessionEvent({ type: "message_start", message: start });
+		const incomplete = connection.token.slice(0, 18);
+		let thinking = "Check ";
+		connection.update({ type: "thinking_delta", contentIndex: index, delta: thinking, partial: message(thinking) });
+		const first = (await connection.next("stream")).reasoning!;
+		const earlierId = first[0]!.id;
+		const currentId = first[1]!.id;
+		expect(first).toEqual([
+			{ id: expect.any(String), text: "Earlier summary", summary: true, active: false },
+			{ id: expect.any(String), text: "Check ", summary: false, active: true },
+		]);
+		expect(currentId).not.toBe(earlierId);
+		for (const delta of ["synthetic-secret ", incomplete]) {
+			thinking += delta;
+			connection.update({ type: "thinking_delta", contentIndex: index, delta, partial: message(thinking) });
+		}
+		const open = [
+			{ id: earlierId, text: "Earlier summary", summary: true, active: false },
+			{ id: currentId, text: "Check [masked] ", summary: false, active: true },
+		];
+		expect(await connection.next("stream")).toEqual({ type: "stream", id: "first", stream: "", reasoning: open });
+		connection.reconnect();
+		const { state: reconnected } = await connection.next("state");
+		expect(reconnected.revision).toBe(initial.revision);
+		expect(reconnected.reasoning).toEqual(open);
+
+		const corrected = message(`Corrected ${connection.token}`, true);
+		connection.update({
+			type: "thinking_end",
+			contentIndex: index,
+			content: `Corrected ${connection.token}`,
+			partial: corrected,
+		});
+		const closed = [
+			{ id: earlierId, text: "Earlier summary", summary: true, active: false },
+			{ id: currentId, text: "Corrected [redacted]", summary: true, active: false },
+		];
+		expect(await connection.next("stream")).toEqual({ type: "stream", id: "first", stream: "", reasoning: closed });
+
+		const answer = assistantMessage([...corrected.content, { type: "text", text: "The answer" }]);
+		connection.update({ type: "text_delta", contentIndex: index + 1, delta: "The answer", partial: answer });
+		expect(await connection.next("stream")).toEqual({
+			type: "stream",
+			id: "first",
+			stream: "The answer",
+			reasoning: closed,
+		});
+		connection.session.partial = null;
+		connection.session.messages.push(answer);
+		connection.bridge.onSessionEvent({ type: "message_end", message: answer });
+		const { state: final } = await connection.next("state");
+		expect(final.revision).toBe(initial.revision);
+		expect(final.reasoning).toBeUndefined();
+		expect(final.stream).toBe("");
+		expect(final.messages).toEqual([
+			{ role: "reasoningSummary", text: "", reasoningText: "Earlier summary" },
+			{ role: "reasoningSummary", text: "", reasoningText: "Corrected [redacted]" },
+			{ role: "assistant", text: "The answer" },
+		]);
+		expect(JSON.stringify(connection.received)).not.toMatch(/opaque|unclassified|encrypted|synthetic-secret/);
+		expect(JSON.stringify(connection.received)).not.toContain(incomplete);
+	} finally {
+		connection.close();
+	}
+});
+
+it("gives fresh reasoning identities to provider retries, new turns, and new bridge instances", async () => {
+	const connection = link(async () => {});
+	const block = { type: "thinking" as const, summary: false, thinking: "Checking", itemId: "reused-provider-id" };
+	const start = (bridgeLink: typeof connection) => {
+		const message = assistantMessage([]);
+		bridgeLink.session.partial = message;
+		bridgeLink.bridge.onSessionEvent({ type: "message_start", message });
+	};
+	const open = async (bridgeLink: typeof connection) => {
+		bridgeLink.update({
+			type: "thinking_delta",
+			contentIndex: 0,
+			delta: block.thinking,
+			partial: assistantMessage([block]),
+		});
+		const reasoning = (await bridgeLink.next("stream")).reasoning!;
+		expect(reasoning).toEqual([{ id: expect.any(String), text: block.thinking, summary: false, active: true }]);
+		return reasoning[0]!.id;
+	};
+	try {
+		const { state: initial } = await connection.next("state");
+		start(connection);
+		const first = await open(connection);
+
+		connection.update({ type: "start", partial: assistantMessage([]) });
+		expect((await connection.next("stream")).reasoning).toBeUndefined();
+		connection.reconnect();
+		const { state: restarted } = await connection.next("state");
+		expect(restarted.revision).toBe(initial.revision);
+		expect(restarted.reasoning).toBeUndefined();
+
+		const retried = await open(connection);
+		const tool = { type: "toolCall" as const, id: "test", name: "read", arguments: {} };
+		const answer = assistantMessage([block, tool]);
+		connection.update({ type: "toolcall_start", contentIndex: 1, partial: answer });
+		expect((await connection.next("stream")).reasoning).toEqual([
+			{ id: retried, text: block.thinking, summary: false, active: false },
+		]);
+		connection.session.partial = null;
+		connection.session.messages.push(answer);
+		connection.bridge.onSessionEvent({ type: "message_end", message: answer });
+		expect((await connection.next("state")).state.reasoning).toBeUndefined();
+
+		start(connection);
+		const next = await open(connection);
+		const replacement = link(async () => {});
+		try {
+			await replacement.next("state");
+			start(replacement);
+			const other = await open(replacement);
+			expect(new Set([first, retried, next, other]).size).toBe(4);
+		} finally {
+			replacement.close();
+		}
+		expect(JSON.stringify(connection.received)).not.toContain(block.itemId);
+	} finally {
+		connection.close();
+	}
+});
+
+it("bounds live reasoning by bytes and block count without dropping an interleaved active block", async () => {
+	const connection = link(async () => {});
+	try {
+		await connection.next("state");
+		const active = { type: "thinking" as const, summary: false, thinking: "Current reasoning" };
+		const content = [
+			active,
+			...Array.from({ length: 80 }, (_, index) => ({
+				type: "thinking" as const,
+				summary: true,
+				thinking: `Earlier ${index}`,
+			})),
+		];
+		connection.update({
+			type: "thinking_delta",
+			contentIndex: 0,
+			delta: active.thinking,
+			partial: assistantMessage(content),
+		});
+		const first = (await connection.next("stream")).reasoning!;
+		expect(first.length).toBeLessThanOrEqual(32);
+		expect(first[0]).toEqual(expect.objectContaining({ text: active.thinking, summary: false, active: true }));
+		expect(first.at(-1)).toEqual(expect.objectContaining({ text: "Earlier 79", summary: true, active: false }));
+
+		const huge = `${"界".repeat(10_000)} ${connection.token}`;
+		const long = content.map(block => ({ ...block, thinking: huge }));
+		connection.update({ type: "thinking_delta", contentIndex: 0, delta: huge, partial: assistantMessage(long) });
+		const second = (await connection.next("stream")).reasoning!;
+		expect(second.reduce((bytes, block) => bytes + Buffer.byteLength(block.text), 0)).toBeLessThanOrEqual(32 * 1024);
+		expect(second.every(block => Buffer.byteLength(block.text) <= 8 * 1024 && !block.text.includes("�"))).toBe(true);
+		expect(second.filter(block => block.active)).toEqual([second[0]!]);
+		expect(JSON.stringify(second)).not.toContain(connection.token);
 	} finally {
 		connection.close();
 	}

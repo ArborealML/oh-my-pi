@@ -11,6 +11,7 @@ import { describe, expect, test } from "bun:test";
 import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -98,7 +99,7 @@ const customCall = (id: string, input: unknown): Ev => ({
 	name: "apply_patch",
 	input,
 });
-const reasoning = (id?: string, summary: string[] = []): Ev => ({
+const reasoning = (id?: string, summary: readonly string[] = []): Ev => ({
 	type: "reasoning",
 	id,
 	summary: summary.map(value => ({ type: "summary_text", text: value })),
@@ -602,16 +603,83 @@ describe("processResponsesStream: payloadless proxy frames", () => {
 		expect(output.content).toEqual([readCall("README.md")]);
 	});
 
-	test("ignores missing raw reasoning deltas while retaining the final reasoning snapshot", async () => {
+	test.each([
+		{ name: "trace with no summary", summary: [], thinking: "Plan the next step", isSummary: false },
+		{
+			name: "trace replaced by the final summary",
+			summary: ["Made a plan"],
+			thinking: "Made a plan",
+			isSummary: true,
+		},
+	])("labels the first live reasoning delta before finalizing a $name", async ({ summary, thinking, isSummary }) => {
+		const output = makeOutput();
+		const events = new AssistantMessageEventStream();
+		const resume = Promise.withResolvers<void>();
+		async function* wire(): AsyncIterable<ResponseStreamEvent> {
+			yield* source([
+				added(reasoning("rs_raw")),
+				ev("reasoning_text.delta"),
+				ev("reasoning_text.delta", { delta: "Plan" }),
+			]);
+			await resume.promise;
+			yield* source([
+				itemDone({
+					...reasoning("rs_raw", summary),
+					content: [{ type: "reasoning_text", text: "Plan the next step" }],
+				}),
+				completed(),
+			]);
+		}
+		const processing = processResponsesStream(wire(), output, events, model);
+		const iterator = events[Symbol.asyncIterator]();
+		try {
+			expect((await iterator.next()).value?.type).toBe("thinking_start");
+			const live = (await iterator.next()).value;
+			expect(live).toMatchObject({
+				type: "thinking_delta",
+				delta: "Plan",
+				partial: { content: [{ type: "thinking", thinking: "Plan", summary: false }] },
+			});
+		} finally {
+			resume.resolve();
+			await processing;
+		}
+		expect((await iterator.next()).value).toMatchObject({
+			type: "thinking_end",
+			content: thinking,
+			partial: { content: [{ type: "thinking", thinking, summary: isSummary }] },
+		});
+	});
+
+	test("keeps a streamed trace labeled as reasoning when a summary snapshot cannot be appended", async () => {
+		const item = reasoning("rs_raw");
 		const { output, emitted } = await run([
-			added(reasoning("rs_raw")),
-			ev("reasoning_text.delta"),
-			ev("reasoning_text.delta", { delta: "Plan" }),
-			itemDone({ ...reasoning("rs_raw"), content: [{ type: "reasoning_text", text: "Plan" }] }),
+			added(item),
+			ev("reasoning_text.delta", { delta: "Public trace" }),
+			ev("reasoning_summary_part.added", { part: { type: "summary_text", text: "Original summary" } }),
+			ev("reasoning_summary_text.done", { text: "Revised summary" }),
+			itemDone(reasoning("rs_raw")),
 			completed(),
 		]);
-		expect(deltasOf(emitted, "thinking_delta")).toEqual(["Plan"]);
-		expect(output.content).toEqual([thinkingBlock("Plan")]);
+		expect(deltasOf(emitted, "thinking_delta")).toEqual(["Public trace"]);
+		expect(output.content[0]).toMatchObject({ type: "thinking", thinking: "Public trace", summary: false });
+	});
+
+	test("does not classify opaque reasoning as displayable text", async () => {
+		const item = { ...reasoning("rs_opaque"), encrypted_content: "synthetic-opaque-reasoning" };
+		const { output, emitted } = await run([
+			added(item),
+			ev("reasoning_text.delta", { delta: "" }),
+			itemDone({
+				...item,
+				summary: [{ type: "unknown_summary", text: "synthetic-unknown-summary" }],
+				content: [{ type: "unknown_reasoning", text: "synthetic-unknown-reasoning" }],
+			}),
+			completed(),
+		]);
+		expect(emitted.map(event => event.type)).toEqual(["thinking_start", "thinking_end"]);
+		expect(output.content[0]).toMatchObject({ type: "thinking", thinking: "" });
+		expect(output.content[0]).not.toHaveProperty("summary");
 	});
 
 	test("keeps completed custom input when the terminal item repeats an empty input", async () => {

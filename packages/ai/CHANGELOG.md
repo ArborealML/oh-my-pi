@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Show public reasoning from Responses providers while it streams, and keep Codex reasoning summaries labeled as summaries.
+- Preserve redacted provider blocks for replay when repairing streamed markup.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

@@ -54,6 +54,7 @@ import {
 	MockWebSocket,
 	nextTurn,
 	parseTurnMetadata,
+	pausedSse,
 	replyWithAnswer,
 	requireRecord,
 	runCodex,
@@ -692,25 +693,37 @@ describe("openai-codex streaming", () => {
 	});
 
 	it.each([
-		[
-			"summary deltas when the done item has no summary text",
-			{
-				type: "response.reasoning_summary_text.delta",
-				output_index: 0,
-				item_id: "rs_1",
-				summary_index: 0,
-				delta: "streamed",
-			},
-		],
-		[
-			"raw reasoning text deltas",
-			{ type: "response.reasoning_text.delta", output_index: 0, item_id: "rs_1", delta: "streamed" },
-		],
-	])("preserves streamed reasoning from %s", async (_name, delta) => {
-		const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
-		const { result } = await runCodexSseEvents([itemAdded(reasoning, 0), delta, itemDone(reasoning, 0), completed()]);
-		expect(result.content.find(block => block.type === "thinking")?.thinking).toBe("streamed");
-	});
+		["response.reasoning_summary_text.delta", true],
+		["response.reasoning_text.delta", false],
+	] as const)(
+		"labels %s live and preserves its label when the final item has no public text",
+		async (type, summary) => {
+			const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
+			const { response, resume } = pausedSse(
+				[itemAdded(reasoning, 0), { type, output_index: 0, item_id: "rs_1", summary_index: 0, delta: "streamed" }],
+				[itemDone({ ...reasoning, encrypted_content: "synthetic-opaque-reasoning" }, 0), completed()],
+			);
+			const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				fetch: async () => response,
+			});
+			try {
+				for await (const event of stream) {
+					if (event.type !== "thinking_delta") continue;
+					expect(event.delta).toBe("streamed");
+					expect(event.partial.content[event.contentIndex]).toMatchObject({ thinking: "streamed", summary });
+					break;
+				}
+			} finally {
+				resume();
+			}
+			const result = await stream.result();
+			expect(result.content.find(block => block.type === "thinking")).toMatchObject({
+				thinking: "streamed",
+				summary,
+			});
+		},
+	);
 
 	it("maps end_turn=false on the terminal event to a pause_turn stop", async () => {
 		const commentary = {

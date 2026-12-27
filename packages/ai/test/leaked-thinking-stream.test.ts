@@ -373,6 +373,21 @@ describe("wrapLeakedThinkingStream", () => {
 		expect(result.content[3]).toEqual(call);
 	});
 
+	it("keeps redacted replay blocks in source order without emitting them as visible deltas", async () => {
+		const opaque = { type: "redactedThinking" as const, data: "sealed-replay-data" };
+		const { result, events } = await run(s => {
+			s.emit("thinking_delta", 0, "Check", { summary: false }).emit("thinking_end", 0);
+			s.content.push(opaque);
+			s.emit("text_delta", 2, "Ready").done();
+		});
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Check" },
+			opaque,
+			{ type: "text", text: "Ready" },
+		]);
+		expect(JSON.stringify(events.filter(event => event.type !== "done"))).not.toContain(opaque.data);
+	});
+
 	it("captures a native thinking signature delivered at thinking_end, not on the delta", async () => {
 		// Anthropic sends thinking_delta first, then signature_delta; the signature lands on thinking_end.
 		const signature = `SIG_${"x".repeat(400)}`;
@@ -581,6 +596,35 @@ describe("wrapLeakedThinkingStream", () => {
 		},
 	);
 
+	it("keeps healed reasoning separate from a native block that receives a final summary", async () => {
+		const { result } = await run(s =>
+			s
+				.emit("text_delta", 0, "<think>Leaked before.")
+				.emit("thinking_delta", 1, "Plan", { summary: false })
+				.emit("text_delta", 0, "Leaked after.</think>")
+				.emit("thinking_end", 1, "", { thinking: "Made a plan", summary: true, thinkingSignature: "rs" })
+				.done(),
+		);
+
+		expect(thinks(result).map(block => [block.thinking, block.summary, block.thinkingSignature])).toEqual([
+			["Leaked before.", undefined, undefined],
+			["Leaked after.", undefined, undefined],
+			["Made a plan", true, "rs"],
+		]);
+	});
+
+	it("does not label a terminal replacement as a trace when the provider leaves it unclassified", async () => {
+		const { events, result } = await run(s =>
+			s
+				.emit("thinking_delta", 0, "Plan", { summary: false })
+				.done(msg({ content: [{ type: "thinking", thinking: "Unclassified replacement" }] })),
+		);
+		expect(events.find(event => event.type === "thinking_end")?.content).toBe("Unclassified replacement");
+		expect(thinks(result).map(block => [block.thinking, block.summary])).toEqual([
+			["Unclassified replacement", undefined],
+		]);
+	});
+
 	it("keeps a thinking block's summary state on every projection path", async () => {
 		const signature = JSON.stringify({ id: "rs_1", type: "reasoning", summary: [] });
 		const { result } = await run(s => {
@@ -785,6 +829,87 @@ describe("leaked thinking healing through stream()", () => {
 	const zai = { provider: "zai", baseUrl: "https://api.z.ai/api/anthropic" };
 	const leaked = "```thinking\nDeliberate.\n```\nFinal answer.";
 	const context: Context = { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] };
+
+	it.each([
+		{ name: "a longer trace", summary: [], thinking: "Plan the next step", isSummary: false },
+		{
+			name: "a replacement summary",
+			summary: [{ type: "summary_text", text: "Made a plan" }],
+			thinking: "Made a plan",
+			isSummary: true,
+		},
+	])("projects a live Responses trace and finalizes it as $name", async ({ summary, thinking, isSummary }) => {
+		const model = buildModel({
+			api: "openai-responses",
+			id: "gpt-test",
+			name: "GPT Test",
+			provider: "openai",
+			baseUrl: "https://responses-proxy.example.test/v1",
+			contextWindow: 8_192,
+			maxTokens: 2_048,
+			input: ["text"],
+			reasoning: true,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		const item = { type: "reasoning", id: "rs_raw", summary: [] };
+		const finalItem = { ...item, summary, content: [{ type: "reasoning_text", text: "Plan the next step" }] };
+		const resume = Promise.withResolvers<void>();
+		const encoder = new TextEncoder();
+		const frames = (...events: Record<string, unknown>[]) =>
+			encoder.encode(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(
+					frames(
+						{ type: "response.output_item.added", item },
+						{ type: "response.reasoning_text.delta" },
+						{ type: "response.reasoning_text.delta", delta: "Plan" },
+					),
+				);
+			},
+			async pull(controller) {
+				await resume.promise;
+				controller.enqueue(
+					frames(
+						{ type: "response.output_item.done", item: finalItem },
+						{ type: "response.completed", response: { status: "completed" } },
+					),
+				);
+				controller.close();
+			},
+		});
+		const fetch: FetchImpl = async () => new Response(body, { headers: { "content-type": "text/event-stream" } });
+		const output = stream(model, context, { apiKey: "test", fetch });
+		const events = output[Symbol.asyncIterator]();
+		try {
+			expect((await events.next()).value?.type).toBe("start");
+			expect((await events.next()).value?.type).toBe("thinking_start");
+			expect((await events.next()).value).toMatchObject({
+				type: "thinking_delta",
+				delta: "Plan",
+				partial: { content: [{ type: "thinking", thinking: "Plan", summary: false }] },
+			});
+		} finally {
+			resume.resolve();
+		}
+
+		function expectFinalized(message: AssistantMessage | undefined): void {
+			const block = message?.content[0];
+			expect(block?.type === "thinking" && [block.thinking, block.summary]).toEqual([thinking, isSummary]);
+			expect(block?.type === "thinking" && JSON.parse(block.thinkingSignature ?? "null")).toEqual(finalItem);
+		}
+
+		if (!isSummary) {
+			const tail = (await events.next()).value;
+			expect(tail).toMatchObject({ type: "thinking_delta", delta: " the next step" });
+			expectFinalized(tail?.type === "thinking_delta" ? tail.partial : undefined);
+		}
+		const end = (await events.next()).value;
+		expect(end).toMatchObject({ type: "thinking_end", content: thinking });
+		expectFinalized(end?.type === "thinking_end" ? end.partial : undefined);
+		const done = (await events.next()).value;
+		expectFinalized(done?.type === "done" ? done.message : undefined);
+	});
 
 	// Issue #10571: a local host serving a `<think>`-prefilling template streams reasoning inline.
 	it("recovers template-prefilled reasoning from a local openai-completions host", async () => {

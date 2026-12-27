@@ -145,6 +145,7 @@ import {
 	appendReasoningSummaryPart,
 	appendReasoningSummaryPartDone,
 	appendReasoningSummaryTextDelta,
+	appendReasoningTextDelta,
 	appendResponsesImageResult,
 	appendResponsesToolResultMessages,
 	applyOpenAIServiceTier,
@@ -176,7 +177,6 @@ import {
 	promoteResponsesToolUseStopReason,
 	type ResponsesCacheWriteTtlDetails,
 	type ResponsesVideoCallIds,
-	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
 	computerCallStreamingBlock,
 	customToolCallStreamingBlock,
@@ -2315,13 +2315,7 @@ class CodexStreamProcessor {
 			const entry = this.runtime.openItemForEvent(rawEvent);
 			const delta = typeof rawEvent.delta === "string" ? rawEvent.delta : "";
 			if (entry?.item.type === "reasoning" && entry.block?.type === "thinking") {
-				entry.block.thinking += delta;
-				stream.push({
-					type: "thinking_delta",
-					contentIndex: entry.contentIndex,
-					delta,
-					partial: output,
-				});
+				appendReasoningTextDelta(entry.block, delta, stream, output, entry.contentIndex);
 			}
 			return firstTokenTime;
 		}
@@ -2541,13 +2535,8 @@ class CodexStreamProcessor {
 
 		if (item.type === "reasoning" && block?.type === "thinking") {
 			this.#flushSummaryDeltas(entry);
-			block.thinking = finalizeReasoningThinking(
-				item,
-				block.thinking,
-				this.#sequentialCutoffSummaries ? this.runtime.cutoffSummaries : undefined,
-			);
+			finalizeReasoningThinking(item, block, this.#sequentialCutoffSummaries ? runtime.cutoffSummaries : undefined);
 			block.thinkingSignature = JSON.stringify(item);
-			settleReasoningSummary(item, block);
 			stream.push({
 				type: "thinking_end",
 				contentIndex,

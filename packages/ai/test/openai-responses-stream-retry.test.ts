@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
@@ -13,6 +14,18 @@ const noWait = async () => {};
 
 const sseBody = (events: ResponsesWireEvent[]) => events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
 const created = (id: string) => ({ type: "response.created", response: { id, status: "in_progress" } });
+const summaryItem = { type: "reasoning", id: "rs_snapshot", summary: [] };
+const summarySnapshot = (text?: string): ResponsesWireEvent[] => [
+	created("resp_snapshot"),
+	{ type: "response.output_item.added", output_index: 0, item: summaryItem },
+	{
+		type: "response.reasoning_summary_text.done",
+		item_id: summaryItem.id,
+		output_index: 0,
+		summary_index: 0,
+		text,
+	},
+];
 const text = (value: string, id: string) => sse(textEvents(value, id));
 const pendingCall = (id: string) => ({
 	type: "function_call",
@@ -108,6 +121,21 @@ describe("OpenAI Responses transient stream retry", () => {
 			1,
 			["start", "thinking_start", "thinking_delta", "error"],
 		],
+		[
+			"does not retry after a standalone reasoning summary snapshot emitted thinking",
+			() => sse(summarySnapshot("Checked the file")),
+			1,
+			["start", "thinking_start", "thinking_delta", "error"],
+		],
+		...[
+			{ label: "empty", value: "" },
+			{ label: "payloadless", value: undefined },
+		].map(({ label, value }) => [
+			`retries a dropped stream after a ${label} reasoning summary snapshot`,
+			() => sse(summarySnapshot(value)),
+			2,
+			["start", "text_start", "text_delta", "text_end", "done"],
+		]),
 	] as Array<[string, () => Response, number, string[]?]>) {
 		it(label, async () => {
 			// A retry of the corrupted stream corrupts again; every other retry succeeds.
@@ -273,6 +301,70 @@ describe("OpenAI Responses transient stream retry", () => {
 		const result = await stream.result();
 		expect(result.stopReason).toBe("toolUse");
 		expect(JSON.parse(JSON.stringify(result.content[1]))).toEqual(liveCall({ path: "README.md" }));
+	});
+
+	it("forwards a standalone reasoning summary snapshot before the reasoning item completes", async () => {
+		const summary = "Checked the file";
+		const item = { ...summaryItem, summary: [{ type: "summary_text", text: summary }] };
+		const terminal = [
+			{ type: "response.output_item.done", output_index: 0, item },
+			{
+				type: "response.completed",
+				response: {
+					id: "resp_snapshot",
+					status: "completed",
+					output: [item],
+					usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+				},
+			},
+		];
+		const terminalRequested = Promise.withResolvers<void>();
+		const terminalGate = Promise.withResolvers<void>();
+		const encoder = new TextEncoder();
+		const response = new Response(
+			new ReadableStream<Uint8Array>(
+				{
+					start(controller) {
+						controller.enqueue(encoder.encode(sseBody(summarySnapshot(summary))));
+					},
+					async pull(controller) {
+						terminalRequested.resolve();
+						await terminalGate.promise;
+						controller.enqueue(encoder.encode(sseBody(terminal)));
+						controller.close();
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			{ headers: { "content-type": "text/event-stream" } },
+		);
+		const { fetch, bodies } = scriptedFetch(() => response);
+		const stream = streamOpenAIResponses(model, context, { apiKey: "test-key", fetch });
+		const deltas: AssistantMessageEvent[] = [];
+		const consume = (async () => {
+			for await (const event of stream) {
+				if (event.type === "thinking_delta") deltas.push(event);
+			}
+		})();
+		try {
+			await terminalRequested.promise;
+			// Let already-queued events reach the consumer while the next wire read is blocked.
+			await scheduler.yield();
+			expect(deltas).toMatchObject([
+				{
+					type: "thinking_delta",
+					delta: summary,
+					partial: { content: [{ type: "thinking", thinking: summary, summary: true }] },
+				},
+			]);
+		} finally {
+			terminalGate.resolve();
+			await consume;
+		}
+		const result = await stream.result();
+		expect(bodies).toHaveLength(1);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toMatchObject([{ type: "thinking", thinking: summary, summary: true }]);
 	});
 
 	it("honors caller abort during the retry wait", async () => {

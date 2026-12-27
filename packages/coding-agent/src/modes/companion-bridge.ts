@@ -1,5 +1,6 @@
 import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai";
+import { isReasoningPlaceholder } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord, sanitizeText, stringProperty } from "@oh-my-pi/pi-utils";
 import { base64ImageDataFailureReason, parseImageMetadata, SUPPORTED_IMAGE_MIME_TYPES } from "@oh-my-pi/pi-utils/mime";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -27,7 +28,9 @@ const SNAPSHOT_TEXT_BYTES = 512 * 1024;
 const ATTACHMENT_BYTES = 6 * 1024 * 1024;
 const SUBMIT_FILE_NAME_BYTES = 1024;
 const MESSAGE_BYTES = 8 * 1024;
+const MASK_INPUT_CHARS = 128 * 1024;
 const STREAM_BYTES = 32 * 1024;
+const MAX_REASONING_BLOCKS = 32;
 const TODO_BYTES = 64 * 1024;
 const MAX_TODO_ROWS = 256;
 const MAX_MESSAGES = 200;
@@ -61,7 +64,15 @@ interface Message {
 	tool?: ToolMetadata;
 }
 
-type TranscriptRow = Message | { image: unknown };
+type TranscriptMessage = Message & { reasoningText?: string };
+type TranscriptRow = TranscriptMessage | { image: unknown };
+
+interface ReasoningBlock {
+	id: string;
+	text: string;
+	summary: boolean;
+	active: boolean;
+}
 
 interface Todo {
 	name: string;
@@ -176,7 +187,7 @@ interface Dialog {
 }
 
 // Source message count and number of rows already consumed from its tail.
-// One assistant message can span a page boundary between parallel tools.
+// One assistant message can span a page boundary between content blocks.
 type Cursor = [number, number];
 
 export interface AgentChatQuery {
@@ -241,7 +252,7 @@ interface SentView {
 	project: string;
 	managed: boolean;
 	busy: boolean;
-	messages: Message[];
+	messages: TranscriptMessage[];
 	todos?: Todo[];
 	commands: string[];
 	turns?: boolean;
@@ -253,6 +264,7 @@ interface SentView {
 	contextUsageRevision?: number;
 	compactedAt?: number;
 	stream: string;
+	reasoning?: ReasoningBlock[];
 }
 
 export interface CompanionOptions {
@@ -312,8 +324,14 @@ export class CompanionBridge {
 	#sourceMessages: readonly AgentMessage[] | undefined;
 	#sourceTail: AgentMessage | undefined;
 	#sourceLength = 0;
+	#partialSequence = 0;
 	#partial: AgentMessage | null = null;
+	#eventPartial: AgentMessage | null = null;
+	#retiredPartial: AgentMessage | null = null;
+	#streamScope?: string;
 	#streamDirty = true;
+	#reasoningDirty = true;
+	#activeReasoning?: number;
 	#transcript = new TranscriptProjection(text => this.#masked(text));
 	#agentChats = new Map<string, CompanionAgentChat>();
 
@@ -367,23 +385,67 @@ export class CompanionBridge {
 			this.#alerts.onEvent(this.host.view().id, event);
 		}
 		switch (event.type) {
-			case "message_update":
-				if (event.assistantMessageEvent.type === "text_delta") this.#streamDirty = true;
-				else if (!event.assistantMessageEvent.type.endsWith("_start")) return;
+			case "message_update": {
+				this.#eventPartial = event.message;
+				const update = event.assistantMessageEvent;
+				switch (update.type) {
+					case "start":
+						this.#startPartial();
+						break;
+					case "thinking_start":
+					case "thinking_delta":
+						this.#activeReasoning = update.contentIndex;
+						this.#reasoningDirty = true;
+						break;
+					case "thinking_end":
+						if (this.#activeReasoning === update.contentIndex) this.#activeReasoning = undefined;
+						// The provider can correct both the text and its provenance at block end.
+						this.#reasoningDirty = true;
+						break;
+					case "text_start":
+					case "text_end":
+					case "toolcall_start":
+					case "toolcall_end":
+					case "image_end":
+						this.#reasoningDirty = true;
+						this.#streamDirty = true;
+						this.#endActiveReasoning();
+						break;
+					case "text_delta":
+						this.#streamDirty = true;
+						this.#endActiveReasoning();
+						break;
+					case "toolcall_delta":
+						if (this.#activeReasoning === undefined) return;
+						this.#endActiveReasoning();
+						break;
+					default:
+						return;
+				}
 				break;
+			}
 			case "tool_execution_start":
 			case "tool_execution_end":
+				this.#endActiveReasoning();
 				break;
 			case "message_start":
 				this.#streamDirty = true;
+				if (event.message.role === "assistant") {
+					this.#eventPartial = event.message;
+					this.#startPartial();
+				}
 				break;
 			case "message_end":
+				this.#transcriptDirty = true;
+				this.#streamDirty = true;
+				if (event.message.role === "assistant") this.#retirePartial();
+				break;
 			case "agent_end":
 			case "agent_pause":
 			case "manual_compaction_end":
 			case "auto_compaction_end":
 				this.#transcriptDirty = true;
-				this.#streamDirty = true;
+				this.#retirePartial();
 				break;
 			case "model_changed":
 				this.#generation++;
@@ -401,6 +463,34 @@ export class CompanionBridge {
 				return;
 		}
 		this.changed();
+	}
+
+	#scope(view: SessionView): string {
+		// Session IDs and branch revisions can advance independently.
+		return `${view.id}:${this.#branch(view)}`;
+	}
+
+	#startPartial(): void {
+		// A provider retry can reuse content indexes within the same session revision.
+		this.#partialSequence++;
+		this.#streamScope = this.#scope(this.host.view());
+		this.#activeReasoning = undefined;
+		this.#reasoningDirty = true;
+		this.#streamDirty = true;
+	}
+
+	#endActiveReasoning(): void {
+		if (this.#activeReasoning === undefined) return;
+		this.#activeReasoning = undefined;
+		this.#reasoningDirty = true;
+	}
+
+	#retirePartial(partial = this.#eventPartial ?? this.#partial): void {
+		this.#retiredPartial = partial ?? this.#retiredPartial;
+		this.#eventPartial = null;
+		this.#activeReasoning = undefined;
+		this.#reasoningDirty = true;
+		this.#streamDirty = true;
 	}
 
 	changed(): void {
@@ -1268,13 +1358,23 @@ export class CompanionBridge {
 		if (goal && (view.transitioning || view.id !== goal.sessionId || this.#branch(view) !== goal.branch)) {
 			goal.controller.abort();
 		}
+		const previous = this.#last;
 		// Transcript and ID may change in either order during a transition.
 		if (view.transitioning) {
 			this.#journal = undefined;
 			this.#overlay = undefined;
+			this.#retirePartial(view.partial ?? this.#eventPartial ?? this.#partial);
+			if (previous?.reasoning) {
+				previous.reasoning = undefined;
+				this.#send(socket, {
+					type: "stream",
+					id: previous.id,
+					stream: previous.stream,
+					activity: previous.activity,
+				});
+			}
 			return;
 		}
-		const previous = this.#last;
 		const controls = this.#observeControls(view);
 		const switched = previous?.id !== view.id;
 		if (this.#notice?.sessionId !== view.id) this.#notice = undefined;
@@ -1330,11 +1430,26 @@ export class CompanionBridge {
 		const phases = this.host.todos?.();
 		const todoSnapshot = phases && this.#snapshotTodos(phases);
 		const todos = Bun.deepEquals(todoSnapshot, previous?.todos) ? previous?.todos : todoSnapshot;
+		const scope = this.#scope(view);
+		if (this.#streamScope !== undefined && this.#streamScope !== scope) this.#retirePartial();
+		this.#streamScope = scope;
+		const partial = view.partial === this.#retiredPartial ? null : view.partial;
+		const content = partial?.role === "assistant" ? partial.content : undefined;
+		const partialChanged = this.#partial !== partial;
+		if (!content || (partialChanged && partial !== this.#eventPartial)) this.#endActiveReasoning();
+		this.#partial = partial;
+		let reasoning = previous?.reasoning;
+		// Known text deltas replace the assistant snapshot but leave closed reasoning
+		// blocks unchanged. Do not scan or mask those blocks again for each answer update.
+		if (switched || this.#reasoningDirty || (partialChanged && partial !== this.#eventPartial)) {
+			this.#reasoningDirty = false;
+			const next = content && this.#snapshotReasoning(content);
+			if (!Bun.deepEquals(next, reasoning)) reasoning = next;
+		}
 		let stream = previous?.stream ?? "";
-		if (switched || this.#streamDirty || this.#partial !== view.partial) {
+		if (switched || this.#streamDirty || partialChanged) {
 			this.#streamDirty = false;
-			this.#partial = view.partial;
-			stream = view.partial?.role === "assistant" ? this.#transcript.chatText(view.partial.content) : "";
+			stream = content ? this.#transcript.chatText(content) : "";
 			if (Buffer.byteLength(stream) > CHAT_PAGE_BYTES) {
 				stream = `Earlier text will be available when the reply finishes.\n\n${truncateTailBytes(stream, CHAT_PAGE_BYTES - 64).text}`;
 			}
@@ -1347,7 +1462,8 @@ export class CompanionBridge {
 		const notice = terminalOnly ? TERMINAL_DIALOG_NOTICE : this.#notice?.text;
 		const compactionNotice = terminalOnly ? undefined : this.#notice?.compactionNotice;
 		// Display-only progress must not invalidate controls or resend the transcript.
-		const activity = controls && (controls.running || view.busy) ? this.#activity(view, controls.running) : undefined;
+		const activity =
+			controls && (controls.running || view.busy) ? this.#activity(partial, controls.running) : undefined;
 		const pending = this.#hasPendingManagedWork(controls);
 		const busy =
 			this.#starting ||
@@ -1396,6 +1512,7 @@ export class CompanionBridge {
 			contextUsageRevision: view.contextUsageRevision,
 			compactedAt,
 			stream,
+			reasoning,
 		};
 		this.#last = next;
 		if (
@@ -1445,11 +1562,44 @@ export class CompanionBridge {
 					context,
 					compactedAt,
 					stream,
+					reasoning,
 				},
 			});
-		} else if (previous.stream !== stream || previous.activity !== activity) {
-			this.#send(socket, { type: "stream", id: view.id, stream, activity });
+		} else if (previous.stream !== stream || previous.activity !== activity || previous.reasoning !== reasoning) {
+			this.#send(socket, { type: "stream", id: view.id, stream, activity, reasoning });
 		}
+	}
+
+	#snapshotReasoning(content: AssistantMessage["content"]): ReasoningBlock[] | undefined {
+		const mask = (text: string) => this.#masked(text, true);
+		const activeIndex = this.#activeReasoning ?? -1;
+		const activePart = content[activeIndex];
+		let active: ReasoningBlock | undefined;
+		if (displayableThinking(activePart)) {
+			const text = boundedText(activePart.thinking, MESSAGE_BYTES, mask);
+			if (text) active = { id: this.#reasoningId(activeIndex), text, summary: activePart.summary, active: true };
+		}
+		// Keep room for the active block even if the provider streams items out of order.
+		const max = MAX_REASONING_BLOCKS - (active ? 1 : 0);
+		let remaining = STREAM_BYTES - (active ? Buffer.byteLength(active.text) : 0);
+		let blocks: ReasoningBlock[] | undefined;
+		let newer = 0;
+		for (let index = content.length - 1; index >= 0 && remaining > 0 && (blocks?.length ?? 0) < max; index--) {
+			if (index === activeIndex) continue;
+			const part = content[index];
+			if (!displayableThinking(part)) continue;
+			const text = boundedText(part.thinking, Math.min(MESSAGE_BYTES, remaining), mask);
+			if (!text) continue;
+			remaining -= Buffer.byteLength(text);
+			(blocks ??= []).push({ id: this.#reasoningId(index), text, summary: part.summary, active: false });
+			if (active && index > activeIndex) newer++;
+		}
+		if (active) (blocks ??= []).splice(newer, 0, active);
+		return blocks?.reverse();
+	}
+
+	#reasoningId(index: number): string {
+		return `${this.#incarnation}:${this.#partialSequence}:${index}`;
 	}
 
 	#observeJournal(view: SessionView, revision: string, busy: boolean, transcriptChanged: boolean): string | undefined {
@@ -1489,15 +1639,14 @@ export class CompanionBridge {
 		);
 	}
 
-	#activity(view: SessionView, running: boolean): string | undefined {
+	#activity(partial: AgentMessage | null, running: boolean): string | undefined {
 		const label = this.host.activity?.()?.trim();
 		if (label) {
 			const safe = this.#decisionText(label, 160);
 			if (safe) return safe;
 		}
 		if (!running) return undefined;
-		const message = view.partial;
-		const block = message?.role === "assistant" ? message.content.at(-1) : undefined;
+		const block = partial?.role === "assistant" ? partial.content.at(-1) : undefined;
 		switch (block?.type) {
 			case "thinking":
 				return "Reasoning";
@@ -1542,8 +1691,8 @@ export class CompanionBridge {
 			throw new Error("The current session cannot accept file attachments.");
 	}
 
-	#masked(text: string): string {
-		return this.host.mask(sanitizeText(text).replaceAll(this.options.token, "[redacted]"));
+	#masked(text: string, streaming = false): string {
+		return this.host.mask(withoutBearerToken(sanitizeText(text), this.options.token, streaming));
 	}
 
 	#safeModelId(id: string): boolean {
@@ -1696,10 +1845,10 @@ class TranscriptProjection {
 		source: readonly AgentMessage[],
 		[end, skip]: Cursor = [source.length, 0],
 	): {
-		messages: Message[];
+		messages: TranscriptMessage[];
 		history: History;
 	} {
-		const messages: Message[] = [];
+		const messages: TranscriptMessage[] = [];
 		const positions: Cursor[] = [];
 		const first = Math.max(0, end - MAX_MESSAGES);
 		let remaining = CHAT_PAGE_BYTES;
@@ -1713,15 +1862,15 @@ class TranscriptProjection {
 					continue;
 				}
 				const rowOffset = offset++;
-				let item: Message;
+				let item: TranscriptMessage;
 				if ("image" in row) {
 					const image = boundedImage(row.image, imageBytes);
 					if (!image) continue;
 					imageBytes -= image.data.length;
 					item = { role: "image", text: `data:${image.mimeType};base64,${image.data}` };
 				} else {
-					if (!row.text && !row.tool) continue;
-					remaining -= Buffer.byteLength(row.text) + (row.tool ? toolTextBytes(row.tool) : 0);
+					if (!row.text && !row.reasoningText && !row.tool) continue;
+					remaining -= Buffer.byteLength(row.reasoningText ?? row.text) + (row.tool ? toolTextBytes(row.tool) : 0);
 					item = row;
 				}
 				if (remaining < 0 || messages.length >= MAX_MESSAGES) {
@@ -1739,40 +1888,20 @@ class TranscriptProjection {
 	*#project(message: AgentMessage): IterableIterator<TranscriptRow> {
 		switch (message.role) {
 			case "assistant":
-				for (let index = message.content.length - 1; index >= 0; index--) {
-					const part = message.content[index]!;
-					if (part.type !== "toolCall") continue;
-					const tool = this.#toolIdentity(part.id, part.name);
-					const args = !this.agent && isRecord(part.arguments) ? part.arguments : undefined;
-					// Only display subjects and intent, never the argument object or arbitrary payload fields.
-					const target =
-						args &&
-						(stringProperty(args, "command") ||
-							stringProperty(args, "path") ||
-							stringProperty(args, "query") ||
-							stringProperty(args, "pattern") ||
-							stringProperty(args, "url"));
-					const intent = stringProperty(part, "intent") || (args && stringProperty(args, INTENT_FIELD));
-					if (target) tool.target = this.#text(target, 1024);
-					if (intent) tool.intent = this.#text(intent, 256);
-					yield { role: "toolCall", text: tool.name, tool };
-				}
-				yield* this.#images(message.content);
-				yield* this.#chatRows(message);
-				if (this.agent) break;
-				// Only providers that explicitly mark a public summary can supply this row.
-				// Neither raw thinking nor the provider's replay metadata leaves the terminal.
-				for (let index = message.content.length - 1; index >= 0; index--) {
-					const part = message.content[index]!;
-					if (part.type === "thinking" && part.summary === true && typeof part.thinking === "string") {
-						yield { role: "reasoningSummary", text: this.#text(part.thinking) };
+				if (this.agent) {
+					for (let index = message.content.length - 1; index >= 0; index--) {
+						const part = message.content[index]!;
+						if (part.type === "toolCall") yield this.#toolCall(part);
 					}
+					yield* this.#chatRows("assistant", this.chatText(message.content));
+				} else {
+					yield* this.#assistantRows(message.content);
 				}
 				break;
 			case "user":
 				if (!message.synthetic && message.attribution !== "agent") {
 					yield* this.#images(message.content);
-					yield* this.#chatRows(message);
+					yield* this.#chatRows("user", this.chatText(message.content));
 				}
 				break;
 			case "toolResult": {
@@ -1812,6 +1941,36 @@ class TranscriptProjection {
 		}
 	}
 
+	*#assistantRows(content: AssistantMessage["content"]): IterableIterator<TranscriptRow> {
+		// Keep a Markdown row intact until the next visible non-text block.
+		let textEnd = 0;
+		for (let index = content.length - 1; index >= 0; index--) {
+			const part = content[index]!;
+			let row: TranscriptRow;
+			if (part.type === "text") {
+				if (part.text && !textEnd) textEnd = index + 1;
+				continue;
+			} else if (part.type === "toolCall") {
+				row = this.#toolCall(part);
+			} else if (part.type === "image") {
+				row = { image: part };
+			} else if (displayableThinking(part)) {
+				const reasoningText = this.#text(part.thinking);
+				if (!reasoningText) continue;
+				// Old hubs and clients only read text, including when they scan Markdown for files.
+				row = { role: part.summary ? "reasoningSummary" : "reasoning", text: "", reasoningText };
+			} else {
+				continue;
+			}
+			if (textEnd) {
+				yield* this.#chatRows("assistant", this.chatText(content, this.mask, index + 1, textEnd));
+				textEnd = 0;
+			}
+			yield row;
+		}
+		if (textEnd) yield* this.#chatRows("assistant", this.chatText(content, this.mask, 0, textEnd));
+	}
+
 	*#images(content: string | readonly { type: string }[]): IterableIterator<TranscriptRow> {
 		if (this.agent || typeof content === "string") return;
 		for (let index = content.length - 1; index >= 0; index--) {
@@ -1825,11 +1984,35 @@ class TranscriptProjection {
 		return { id: visibleIdentity(id, 256, this.mask) === id ? id : "", name: this.#text(name, 128) };
 	}
 
-	chatText(content: string | readonly { type: string; text?: string }[], mask = this.mask): string {
+	#toolCall(part: ToolCall): Message {
+		const tool = this.#toolIdentity(part.id, part.name);
+		const args = !this.agent && isRecord(part.arguments) ? part.arguments : undefined;
+		// Only display subjects and intent, never the argument object or arbitrary payload fields.
+		const target =
+			args &&
+			(stringProperty(args, "command") ||
+				stringProperty(args, "path") ||
+				stringProperty(args, "query") ||
+				stringProperty(args, "pattern") ||
+				stringProperty(args, "url"));
+		const intent = stringProperty(part, "intent") || (args && stringProperty(args, INTENT_FIELD));
+		if (target) tool.target = this.#text(target, 1024);
+		if (intent) tool.intent = this.#text(intent, 256);
+		return { role: "toolCall", text: tool.name, tool };
+	}
+
+	chatText(
+		content: string | readonly { type: string; text?: string }[],
+		mask = this.mask,
+		start = 0,
+		end?: number,
+	): string {
 		let raw = "";
 		if (typeof content === "string") raw = content;
 		else {
-			for (const part of content) {
+			const limit = end ?? content.length;
+			for (let index = start; index < limit; index++) {
+				const part = content[index]!;
 				if (part.type !== "text" || !part.text) continue;
 				raw += (raw ? "\n" : "") + part.text;
 				if (raw.length > FRAME_BYTES) break;
@@ -1842,22 +2025,21 @@ class TranscriptProjection {
 		return raw ? mask(raw) : "";
 	}
 
-	*#chatRows(message: Extract<AgentMessage, { role: "assistant" | "user" }>): IterableIterator<Message> {
+	*#chatRows(role: "assistant" | "user", text: string): IterableIterator<Message> {
 		// Give normal replies one intact Markdown row. A reply larger than an entire
 		// snapshot uses the same reverse row cursor as parallel tool calls.
-		let text = this.chatText(message.content);
 		let bytes = Buffer.byteLength(text);
 		if (this.beforeParentMask && bytes > CHAT_PAGE_BYTES) {
-			yield { role: message.role, text: ELLIPSIS };
+			yield { role, text: ELLIPSIS };
 			return;
 		}
 		while (bytes > CHAT_PAGE_BYTES) {
 			const tail = truncateTailBytes(text, CHAT_PAGE_BYTES);
-			yield { role: message.role, text: tail.text };
+			yield { role, text: tail.text };
 			text = text.slice(0, text.length - tail.text.length);
 			bytes -= tail.bytes;
 		}
-		yield { role: message.role, text };
+		yield { role, text };
 	}
 
 	#content(content: string | readonly { type: string; text?: string }[], bytes = MESSAGE_BYTES): string {
@@ -1882,6 +2064,20 @@ class TranscriptProjection {
 	#text(raw: string, bytes = MESSAGE_BYTES): string {
 		return boundedText(raw, bytes, this.mask, this.beforeParentMask);
 	}
+}
+
+function displayableThinking(
+	part: AssistantMessage["content"][number] | undefined,
+): part is ThinkingContent & { summary: boolean } {
+	// Provider provenance is explicit. Never infer it from replay signatures or block position.
+	return (
+		part?.type === "thinking" &&
+		!part.narration &&
+		(part.summary === true || part.summary === false) &&
+		typeof part.thinking === "string" &&
+		part.thinking.length <= MASK_INPUT_CHARS &&
+		!isReasoningPlaceholder(part.thinking)
+	);
 }
 
 function withoutBearerToken(raw: string, token?: string, streaming = false): string {
@@ -1909,7 +2105,7 @@ function boundedText(raw: string, bytes: number, mask: (text: string) => string,
 	if (bytes <= 0) return "";
 	// Do not scan giant saved blobs for every live snapshot. Omitting the whole field also
 	// avoids cutting a credential in half before the masking pass could recognize it.
-	if (raw.length > 128 * 1024) return ELLIPSIS;
+	if (raw.length > MASK_INPUT_CHARS) return ELLIPSIS;
 	const text = mask(raw);
 	if (Buffer.byteLength(text) <= bytes) return text;
 	if (bytes < 3) return "";

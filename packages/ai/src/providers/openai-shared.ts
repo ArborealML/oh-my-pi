@@ -3713,63 +3713,66 @@ function foldReasoningSummary(parts: ResponseReasoningItem["summary"] | undefine
 	let canonical = "";
 	for (const part of parts) {
 		const text = part.text;
-		if (!text || text === canonical) continue;
+		if (part.type !== "summary_text" || typeof text !== "string" || !text || text === canonical) continue;
 		const extendsCanonical = text.startsWith(canonical) && text[canonical.length] === "\n";
 		canonical = !canonical || extendsCanonical ? text : `${canonical}\n\n${text}`;
 	}
 	return canonical;
 }
 
-/** Chooses final reasoning text without making sequential-cutoff results disagree with emitted deltas. */
+function joinReasoningSummary(parts: ResponseReasoningItem["summary"] | undefined): string | undefined {
+	if (!parts) return undefined;
+	let joined: string | undefined;
+	let hasText = false;
+	for (const part of parts) {
+		if (part.type !== "summary_text" || typeof part.text !== "string") continue;
+		hasText ||= part.text.length > 0;
+		joined = joined === undefined ? part.text : `${joined}\n\n${part.text}`;
+	}
+	return hasText ? joined : undefined;
+}
+
+/** Finalize display text and provenance together. Leave opaque items unclassified. */
 export function finalizeReasoningThinking(
 	item: ResponseReasoningItem,
-	streamedThinking: string,
+	block: ThinkingContent,
 	cutoff?: SequentialCutoffSummaryState,
-): string {
-	if (cutoff) return finalizeCutoffReasoningThinking(item, streamedThinking, cutoff);
-	const summaryThinking = item.summary?.map(part => part.text).join("\n\n") ?? "";
-	if (summaryThinking) return summaryThinking;
-	const contentThinking = item.content?.[0]?.type === "reasoning_text" ? (item.content[0].text ?? "") : "";
-	return contentThinking || streamedThinking || "";
-}
-
-/**
- * Records whether a finalized reasoning block holds a provider-written summary
- * or the model's own trace, following `finalizeReasoningThinking`'s choice of
- * text: the done item's summary wins, then its `reasoning_text` content, then
- * the streamed deltas, which the summary handlers mark on the block as they
- * append.
- */
-export function settleReasoningSummary(item: ResponseReasoningItem, block: ThinkingContent): void {
-	const hasSummary = item.summary?.some(part => part.text) ?? false;
-	const hasTrace = item.content?.some(part => part.type === "reasoning_text" && part.text) ?? false;
-	block.summary = hasSummary || (!hasTrace && block.summary === true);
-}
-
-function finalizeCutoffReasoningThinking(
-	item: ResponseReasoningItem,
-	streamedThinking: string,
-	cutoff: SequentialCutoffSummaryState,
-): string {
-	// The block's streamed deltas are authoritative: final text must never
-	// disagree with what delta consumers already rendered.
-	if (streamedThinking) return streamedThinking;
-	const summaryThinking = foldReasoningSummary(item.summary);
-	if (summaryThinking) {
-		// The done payload carries the response-cumulative summary. Emit only
-		// what no earlier block already emitted; replay-only items finalize empty.
-		if (cutoff.emitted.startsWith(summaryThinking)) return "";
-		if (!cutoff.emitted || summaryThinking.startsWith(cutoff.emitted)) {
-			const suffix = summaryThinking.slice(cutoff.emitted.length).replace(/^\n+/, "");
-			// Adopt the payload as canonical so later items cannot replay this text.
-			cutoff.summary = item.summary?.map(part => ({ ...part })) ?? [];
-			cutoff.emitted = summaryThinking;
-			return suffix;
+): void {
+	// Under sequential cutoff, what consumers already saw is authoritative.
+	if (cutoff && block.thinking) return;
+	const summary = cutoff ? foldReasoningSummary(item.summary) : joinReasoningSummary(item.summary);
+	if (summary) {
+		if (cutoff) {
+			// The final snapshot is cumulative. Skip repeated or divergent text.
+			if (cutoff.emitted.startsWith(summary) || !summary.startsWith(cutoff.emitted)) return;
+			block.thinking = summary.slice(cutoff.emitted.length).replace(/^\n+/, "");
+			cutoff.summary = item.summary.map(part => ({ ...part }));
+			cutoff.emitted = summary;
+		} else {
+			block.thinking = summary;
 		}
-		// Diverged from streamed text — the deltas already shown win.
-		return "";
+		if (block.thinking) block.summary = true;
+		return;
 	}
-	return item.content?.[0]?.type === "reasoning_text" ? (item.content[0].text ?? "") : "";
+	const part = item.content?.[0];
+	if (part?.type === "reasoning_text" && typeof part.text === "string" && part.text) {
+		block.thinking = part.text;
+		block.summary = false;
+	}
+}
+
+/** Emit a public reasoning trace, keeping any already streamed summary classified as a summary. */
+export function appendReasoningTextDelta(
+	block: ThinkingContent,
+	delta: string,
+	stream: AssistantMessageEventStream,
+	output: AssistantMessage,
+	contentIndex: number,
+): void {
+	if (!delta) return;
+	block.thinking += delta;
+	block.summary ??= false;
+	stream.push({ type: "thinking_delta", contentIndex, delta, partial: output });
 }
 
 export function appendReasoningSummaryTextDelta(
@@ -3810,9 +3813,9 @@ export function applyReasoningSummaryTextDone(
 	const previous = part.text;
 	part.text = text;
 	if (!text || text === previous) return;
-	block.summary = true;
 	if (!block.thinking) {
 		block.thinking = text;
+		block.summary = true;
 		stream.push({ type: "thinking_delta", contentIndex, delta: text, partial: output });
 		return;
 	}
@@ -3820,6 +3823,7 @@ export function applyReasoningSummaryTextDone(
 		const delta = text.slice(previous.length);
 		if (!delta) return;
 		block.thinking += delta;
+		block.summary = true;
 		stream.push({ type: "thinking_delta", contentIndex, delta, partial: output });
 	}
 }
@@ -3873,6 +3877,7 @@ export function applyReasoningSummaryDone(
 	if (!block.thinking) delta = delta.replace(/^\n+/, "");
 	if (!delta) return;
 	block.thinking += delta;
+	block.summary = true;
 	stream.push({ type: "thinking_delta", contentIndex, delta, partial: output });
 }
 
@@ -4514,13 +4519,7 @@ export async function processResponsesStream<TApi extends Api>(
 			const entry = lookupOpenItem(event);
 			const delta = optionalResponsesText(event.delta, "reasoning delta");
 			if (entry?.item.type === "reasoning" && entry.block.type === "thinking" && delta) {
-				entry.block.thinking += delta;
-				stream.push({
-					type: "thinking_delta",
-					contentIndex: contentIndexOf(entry.block),
-					delta,
-					partial: output,
-				});
+				appendReasoningTextDelta(entry.block, delta, stream, output, contentIndexOf(entry.block));
 			}
 		} else if (event.type === "response.content_part.added") {
 			const entry = lookupOpenItem(event);
@@ -4599,9 +4598,8 @@ export async function processResponsesStream<TApi extends Api>(
 								| ThinkingContent
 								| undefined);
 				if (reasoningBlock) {
-					reasoningBlock.thinking = finalizeReasoningThinking(item, reasoningBlock.thinking);
+					finalizeReasoningThinking(item, reasoningBlock);
 					reasoningBlock.thinkingSignature = JSON.stringify(item);
-					settleReasoningSummary(item, reasoningBlock);
 					if (!output.upstreamModel) output.upstreamModel = servedModelFromOpenRouterReasoning(item);
 					stream.push({
 						type: "thinking_end",

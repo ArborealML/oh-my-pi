@@ -204,7 +204,7 @@ class LeakedThinkingProjector {
 	#healedToolCall = false;
 	#partial: AssistantMessage;
 	#text: OpenBlock;
-	#thinking: OpenBlock;
+	#healedThinkingIndex: number | undefined;
 	/** Visible text consumed per source block, used to recover terminal-only tails. */
 	#fedTextLengths = new Map<number, number>();
 	/** Source text block whose held healer output has not crossed a content boundary. */
@@ -262,8 +262,8 @@ class LeakedThinkingProjector {
 	thinking(srcIndex: number, delta: string, source: ThinkingContent | undefined): void {
 		let index = this.#thinkingBlocks.get(srcIndex);
 		if (index === undefined) {
-			if (this.#thinking && this.#pendingThinkingEnds.has(this.#thinking.index)) this.#closeThinking();
-			index = this.#openThinking(srcIndex);
+			this.#closeHealedThinking();
+			index = this.#startThinking(srcIndex);
 			this.#thinkingBlocks.set(srcIndex, index);
 			this.#pendingThinkingEnds.add(index);
 		}
@@ -291,10 +291,8 @@ class LeakedThinkingProjector {
 			if (source?.thinkingSignature) this.#projectSignedThinking(srcIndex, source);
 			return;
 		}
-		this.#appendThinkingTail(index, source);
-		adoptThinkingState(this.#partial.content[index] as ThinkingContent, source);
+		this.#reconcileThinking(index, source);
 		if (!this.#pendingThinkingEnds.delete(index)) return;
-		if (this.#thinking?.index === index) this.#thinking = undefined;
 		this.#emitThinkingEnd(index);
 	}
 
@@ -306,25 +304,27 @@ class LeakedThinkingProjector {
 	 */
 	#projectSignedThinking(srcIndex: number, source: ThinkingContent): void {
 		this.#closeTextSource();
-		const block: ThinkingContent = { type: "thinking", thinking: "" };
-		adoptThinkingState(block, source);
-		this.#partial.content.push(block);
-		const index = this.#partial.content.length - 1;
-		this.#anchor(index, srcIndex);
+		const index = this.#startThinking(srcIndex, source);
 		this.#thinkingBlocks.set(srcIndex, index);
-		this.#out.push({ type: "thinking_start", contentIndex: index, partial: this.#partial });
-		this.#appendThinkingTail(index, source);
+		this.#reconcileThinking(index, source);
 		this.#emitThinkingEnd(index);
 	}
 
-	/** Emit only finalized native thinking that did not arrive as deltas. */
-	#appendThinkingTail(index: number, source: ThinkingContent | undefined): void {
+	/** Reconcile the final snapshot; only append-only changes can also be sent as deltas. */
+	#reconcileThinking(index: number, source: ThinkingContent | undefined): void {
+		if (!source) return;
 		const block = this.#partial.content[index] as ThinkingContent;
-		if (!source || source.thinking.length <= block.thinking.length || !source.thinking.startsWith(block.thinking))
-			return;
-		const delta = source.thinking.slice(block.thinking.length);
-		block.thinking += delta;
-		this.#out.push({ type: "thinking_delta", contentIndex: index, delta, partial: this.#partial });
+		const previous = block.thinking;
+		block.thinking = source.thinking;
+		adoptThinkingState(block, source);
+		if (block.thinking === previous) return;
+		if (block.thinking.length > previous.length && block.thinking.startsWith(previous)) {
+			const delta = block.thinking.slice(previous.length);
+			this.#out.push({ type: "thinking_delta", contentIndex: index, delta, partial: this.#partial });
+		} else if (source.summary === undefined) {
+			// Provenance for the previous text does not classify a replacement.
+			delete block.summary;
+		}
 	}
 
 	/** Forward a completed native image after releasing held text. */
@@ -432,7 +432,7 @@ class LeakedThinkingProjector {
 		for (const call of this.#scanner.refused(madeCall)) {
 			this.#emitHealedToolCall(call.name, call.arguments, this.#healedSource);
 		}
-		return this.#mergeServerToolHistory(message);
+		return this.#mergeReplayHistory(message);
 	}
 
 	#apply(events: readonly InbandScanEvent[], signature: string | undefined, srcIndex: number): void {
@@ -447,7 +447,7 @@ class LeakedThinkingProjector {
 	/** A call healed out of the visible text, emitted complete in stream order. */
 	#emitHealedToolCall(name: string, args: Record<string, unknown>, srcIndex: number): void {
 		this.#closeText();
-		this.#closeThinking();
+		this.#closeHealedThinking();
 		const json = JSON.stringify(args);
 		const block: StreamingToolCall = { type: "toolCall", id: generateHealedToolCallId(), name, arguments: args };
 		setStreamingPartialJson(block, json);
@@ -485,7 +485,7 @@ class LeakedThinkingProjector {
 
 	#emitText(text: string, signature: string | undefined, srcIndex: number): void {
 		if (text.length === 0) return;
-		this.#closeThinking();
+		this.#closeHealedThinking();
 		if (!this.#text) {
 			const block: TextContent =
 				signature === undefined ? { type: "text", text: "" } : { type: "text", text: "", textSignature: signature };
@@ -507,21 +507,21 @@ class LeakedThinkingProjector {
 	/** Healed (leaked) thinking carries no signature, matching the source fence. */
 	#emitHealedThinking(text: string, srcIndex: number): void {
 		if (text.length === 0) return;
-		const index = this.#openThinking(srcIndex);
+		const index = (this.#healedThinkingIndex ??= this.#startThinking(srcIndex));
 		const block = this.#partial.content[index] as ThinkingContent;
 		block.thinking += text;
 		this.#out.push({ type: "thinking_delta", contentIndex: index, delta: text, partial: this.#partial });
 	}
 
-	#openThinking(srcIndex: number): number {
+	#startThinking(srcIndex: number, source?: ThinkingContent): number {
 		this.#closeText();
-		if (!this.#thinking) {
-			this.#partial.content.push({ type: "thinking", thinking: "" });
-			this.#thinking = { index: this.#partial.content.length - 1 };
-			this.#anchor(this.#thinking.index, srcIndex);
-			this.#out.push({ type: "thinking_start", contentIndex: this.#thinking.index, partial: this.#partial });
-		}
-		return this.#thinking.index;
+		const block: ThinkingContent = { type: "thinking", thinking: "" };
+		adoptThinkingState(block, source);
+		this.#partial.content.push(block);
+		const index = this.#partial.content.length - 1;
+		this.#anchor(index, srcIndex);
+		this.#out.push({ type: "thinking_start", contentIndex: index, partial: this.#partial });
+		return index;
 	}
 
 	#closeTextSource(): void {
@@ -531,7 +531,7 @@ class LeakedThinkingProjector {
 		}
 		this.#activeTextSourceIndex = undefined;
 		this.#closeText();
-		this.#closeThinking();
+		this.#closeHealedThinking();
 	}
 
 	#anchor(index: number, srcIndex: number): void {
@@ -539,11 +539,17 @@ class LeakedThinkingProjector {
 		if (block) this.#sourceAnchors.set(block, srcIndex);
 	}
 
-	#mergeServerToolHistory(message: AssistantMessage): AssistantMessage["content"] {
+	#mergeReplayHistory(message: AssistantMessage): AssistantMessage["content"] {
 		const pendingCalls = new Map<string, number>();
-		const pairedIndexes = new Set<number>();
+		const replayIndexes = new Set<number>();
 		for (let srcIndex = 0; srcIndex < message.content.length; srcIndex++) {
 			const content = message.content[srcIndex];
+			// Redacted blocks have no delta events. Restore them only in the
+			// final provider history, never in the projected display stream.
+			if (content?.type === "redactedThinking") {
+				replayIndexes.add(srcIndex);
+				continue;
+			}
 			if (content?.type !== "anthropicServerTool" || !isAnthropicServerToolHistoryBlock(content.block)) continue;
 			if (content.block.type === "server_tool_use") {
 				pendingCalls.set(content.block.id, srcIndex);
@@ -551,8 +557,8 @@ class LeakedThinkingProjector {
 			}
 			const callIndex = pendingCalls.get(content.block.tool_use_id);
 			if (callIndex === undefined) continue;
-			pairedIndexes.add(callIndex);
-			pairedIndexes.add(srcIndex);
+			replayIndexes.add(callIndex);
+			replayIndexes.add(srcIndex);
 			pendingCalls.delete(content.block.tool_use_id);
 		}
 
@@ -561,8 +567,12 @@ class LeakedThinkingProjector {
 			sourceIndex: this.#sourceAnchors.get(block) ?? message.content.length + order,
 			order,
 		}));
-		for (const srcIndex of pairedIndexes) {
+		for (const srcIndex of replayIndexes) {
 			const content = message.content[srcIndex];
+			if (content?.type === "redactedThinking") {
+				anchored.push({ block: { ...content }, sourceIndex: srcIndex, order: srcIndex });
+				continue;
+			}
 			if (content?.type !== "anthropicServerTool") continue;
 			const cloned: AnthropicServerToolContent = {
 				type: "anthropicServerTool",
@@ -580,11 +590,10 @@ class LeakedThinkingProjector {
 		this.#text = undefined;
 	}
 
-	#closeThinking(): void {
-		if (!this.#thinking) return;
-		const index = this.#thinking.index;
-		this.#thinking = undefined;
-		if (this.#pendingThinkingEnds.has(index)) return;
+	#closeHealedThinking(): void {
+		const index = this.#healedThinkingIndex;
+		if (index === undefined) return;
+		this.#healedThinkingIndex = undefined;
 		this.#emitThinkingEnd(index);
 	}
 
