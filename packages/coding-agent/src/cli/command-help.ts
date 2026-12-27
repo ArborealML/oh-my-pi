@@ -115,7 +115,7 @@ export const imagesHelp = {
 } satisfies CommandMetadata;
 
 export const installHelp = {
-	description: "Install or link an extension package (alias of `plugin install`/`plugin link`)",
+	description: "Install or link an extension package, or list included extensions with --bundled",
 } satisfies CommandMetadata;
 
 export const joinHelp = { description: "Join a shared collab session (same as /join)" } satisfies CommandMetadata;

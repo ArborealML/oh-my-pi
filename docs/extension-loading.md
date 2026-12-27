@@ -27,6 +27,21 @@ Extension loading builds an ordered list of module entry files, imports the modu
 
 ## Inputs to extension loading
 
+### Extensions included with Arboreal binaries
+
+Run `omp install --bundled` to list extensions. To install one, add its name, for example `omp install --bundled companion`. Start a new session to load it.
+
+- `companion` adds `/companion start` and `/companion status` for the Linux `omp-hub.service` user service. Install the hub separately.
+- `auto-approve` lets a model approve or deny tool requests. Use `/approve status` to check the model.
+- `ask-proxy` lets a model answer questions and inspect workspace files. Use `/ask-proxy status` to check the model.
+- `air` connects to a separately installed local Arboreal Inference Router. Set `PI_AIR_BASE_URL` if the listener differs from `http://127.0.0.1:8321/v1`. Set `AIR_API_KEY` if required.
+
+The two automation extensions are on after installation unless their configuration disables them. Both can use the default model and save preferences in owner rules. Install only the extensions you want. An upgrade does not activate them.
+
+Use `omp --profile work install --bundled air` for a named profile. `--dry-run` previews the paths. The installer writes ordinary `.js` files to the profile's `extensions/` directory. It does not change settings, replace files or update installed copies. If you already load an extension from a plugin or another path, keep that copy instead. To remove or update an installed copy, move its file out of `extensions/` first.
+
+For distribution builds, set `OMP_ARBOREAL_ROOT` to the parent of the `omp-auto-approve`, `omp-ask-proxy`, `omp-companion` and `inference-router` checkouts. Set `OMP_AIR_EXTENSION_DIR` to the directory with the OMP adapter `ohmypi.mjs` and its local modules. Run the normal binary build. Without both variables, a standard build contains no profile extensions. Setting only one is an error.
+
 ### 1) Auto-discovered native extension modules
 
 `discoverExtensionPaths()` loads the `extension-module` capability with a `providers: ["native"]` filter. Foreign extension-module providers are not scanned by this loader.

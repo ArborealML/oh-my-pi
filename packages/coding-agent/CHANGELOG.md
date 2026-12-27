@@ -23,6 +23,7 @@
 - Use the live dialog view in Companion for managed sessions. Cancel a dialog or restart the session from saved history if it stops responding.
 - View goal progress in OMP Companion. Set a goal, change its budget, pause or resume it, or drop it from the session.
 - Follow live activity in OMP Companion, including context loading progress and tool execution when the provider reports them.
+- In Arboreal binaries, run `omp install --bundled` to list offline extensions. Add names to install them in the active profile without replacing local copies.
 
 ### Fixed
 

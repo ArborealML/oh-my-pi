@@ -21,8 +21,11 @@
 import { existsSync } from "node:fs";
 import * as path from "node:path";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
+import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { installBundledExtensions } from "../cli/bundled-extensions";
 import { installHelp as commandHelp } from "../cli/command-help";
 import { type PluginAction, type PluginCommandArgs, runPluginCommand } from "../cli/plugin-cli";
+import { bundledExtensions } from "../extensibility/extensions/bundled";
 import { initTheme } from "../ui/theme/service";
 
 /**
@@ -52,6 +55,7 @@ export default class Install extends Command {
 	};
 
 	static flags = {
+		bundled: Flags.boolean({ description: "List bundled extensions, or install the named ones in this profile" }),
 		json: Flags.boolean({ description: "Output JSON" }),
 		force: Flags.boolean({ description: "Force install" }),
 		"dry-run": Flags.boolean({ description: "Show actions without applying changes" }),
@@ -64,6 +68,23 @@ export default class Install extends Command {
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(Install);
 		const targets = Array.isArray(args.targets) ? args.targets : args.targets ? [args.targets] : [];
+
+		if (flags.bundled) {
+			if (flags.force || flags.scope === "project") {
+				throw new Error("Bundled extensions support only user installs without --force.");
+			}
+			const results = await installBundledExtensions(bundledExtensions, getAgentDir(), targets, !!flags["dry-run"]);
+			if (flags.json) {
+				process.stdout.write(`${JSON.stringify(results)}\n`);
+			} else {
+				for (const { name, description, action, file } of results) {
+					process.stdout.write(`${name}: ${description} (${action}: ${file})\n`);
+				}
+				if (!targets.length) process.stdout.write("Install with omp install --bundled <name> [...].\n");
+				else if (!flags["dry-run"]) process.stdout.write("Open a new OMP session to load the extensions.\n");
+			}
+			return;
+		}
 
 		if (targets.length === 0) {
 			process.stderr.write("Usage: omp install <path | npm-spec | name@marketplace> [...]\n");
