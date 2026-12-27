@@ -84,6 +84,8 @@ interface Context {
 interface SessionView {
 	id: string;
 	sessionFile?: string;
+	journalHead?: object;
+	journalPending?: boolean;
 	title: string;
 	project: string;
 	managed?: boolean;
@@ -100,6 +102,7 @@ interface SessionView {
 
 interface CompanionHost {
 	receipts?: CompanionReceipts;
+	journalRevision?(): Promise<string | undefined>;
 	activity?(): string | undefined;
 	history?(): readonly AgentMessage[];
 	context?(): Context | undefined;
@@ -216,9 +219,19 @@ interface ActiveOverlay {
 	redacted: Set<number>;
 }
 
+interface JournalProof {
+	id: string;
+	file: string;
+	head?: object;
+	title: string;
+	revision: string;
+	stamp?: string;
+}
+
 interface SentView {
 	activity?: string;
 	branch: string;
+	journalRevision?: string;
 	history: History;
 	controls?: ControlState;
 	policy?: CompanionAlertPolicy;
@@ -291,6 +304,7 @@ export class CompanionBridge {
 	#overlay: ActiveOverlay | undefined;
 	#notice: { sessionId: string; text: string; key?: string; compactionNotice?: string } | undefined;
 	#last: SentView | undefined;
+	#journal?: JournalProof;
 	#transcriptDirty = true;
 	#contextDirty = true;
 	#commandRefresh = 0;
@@ -506,7 +520,9 @@ export class CompanionBridge {
 			if (this.#socket !== socket) return;
 			clearTimeout(this.#dialTimer);
 			this.#attempt = 0;
+			if (this.#last?.journalRevision) this.#generation++;
 			this.#last = undefined;
+			this.#journal = undefined;
 			this.#overlay = undefined;
 			this.#flush();
 			// The terminal also has unbridged pickers and commands that register while idle.
@@ -1254,6 +1270,7 @@ export class CompanionBridge {
 		}
 		// Transcript and ID may change in either order during a transition.
 		if (view.transitioning) {
+			this.#journal = undefined;
 			this.#overlay = undefined;
 			return;
 		}
@@ -1331,24 +1348,41 @@ export class CompanionBridge {
 		const compactionNotice = terminalOnly ? undefined : this.#notice?.compactionNotice;
 		// Display-only progress must not invalidate controls or resend the transcript.
 		const activity = controls && (controls.running || view.busy) ? this.#activity(view, controls.running) : undefined;
+		const pending = this.#hasPendingManagedWork(controls);
+		const busy =
+			this.#starting ||
+			view.busy ||
+			this.#submitting ||
+			terminalOnly ||
+			!!decision ||
+			!!dialog ||
+			(view.managed === true && pending);
+		let revision = this.#revision(view);
+		const journalRevision = this.#observeJournal(
+			view,
+			revision,
+			busy || pending || !!view.partial,
+			transcriptChanged,
+		);
+		if (previous?.journalRevision && previous.journalRevision !== journalRevision && previous.revision === revision) {
+			// An idle journal edit may not change the branch or emit a run event.
+			// Do not let a clone selection from the old state authorize the new bytes.
+			this.#generation++;
+			revision = this.#revision(view);
+			if (this.#journal) this.#journal.revision = revision;
+		}
 		const next: SentView = {
 			activity,
-			revision: this.#revision(view),
+			revision,
 			branch,
+			journalRevision,
 			controls: this.#controls,
 			policy: this.#policy,
 			id: view.id,
 			title: this.#text(view.title),
 			project: this.#text(view.project),
 			managed: view.managed === true,
-			busy:
-				this.#starting ||
-				view.busy ||
-				this.#submitting ||
-				terminalOnly ||
-				!!decision ||
-				!!dialog ||
-				(view.managed === true && this.#hasPendingManagedWork(controls)),
+			busy,
 			messages,
 			history,
 			todos,
@@ -1367,6 +1401,7 @@ export class CompanionBridge {
 		if (
 			previous?.id !== next.id ||
 			previous.revision !== next.revision ||
+			previous.journalRevision !== journalRevision ||
 			previous.controls !== next.controls ||
 			(previous.activity !== undefined && activity === undefined) ||
 			previous.policy !== next.policy ||
@@ -1392,6 +1427,7 @@ export class CompanionBridge {
 				state: {
 					revision: next.revision,
 					branch: next.branch,
+					journalRevision,
 					receipts: this.host.receipts?.scope,
 					controls: activity ? { ...controls, activity } : controls,
 					policy: next.policy,
@@ -1414,6 +1450,43 @@ export class CompanionBridge {
 		} else if (previous.stream !== stream || previous.activity !== activity) {
 			this.#send(socket, { type: "stream", id: view.id, stream, activity });
 		}
+	}
+
+	#observeJournal(view: SessionView, revision: string, busy: boolean, transcriptChanged: boolean): string | undefined {
+		if (busy || view.journalPending || !view.sessionFile || !this.host.journalRevision) {
+			this.#journal = undefined;
+			return;
+		}
+		const proof = this.#journal;
+		if (
+			!transcriptChanged &&
+			proof?.id === view.id &&
+			proof.file === view.sessionFile &&
+			proof.head === view.journalHead &&
+			proof.title === view.title &&
+			proof.revision === revision
+		) {
+			return proof.stamp;
+		}
+		// Journal work must not delay state updates or run on every heartbeat.
+		const next: JournalProof = {
+			id: view.id,
+			file: view.sessionFile,
+			head: view.journalHead,
+			title: view.title,
+			revision,
+		};
+		this.#journal = next;
+		void this.host.journalRevision().then(
+			stamp => {
+				if (!stamp || this.#journal !== next) return;
+				next.stamp = stamp;
+				this.changed();
+			},
+			() => {
+				// An unavailable journal disables clone, not the live session.
+			},
+		);
 	}
 
 	#activity(view: SessionView, running: boolean): string | undefined {

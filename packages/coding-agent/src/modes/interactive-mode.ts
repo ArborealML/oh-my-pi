@@ -162,6 +162,7 @@ import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
 import { type SessionContext } from "../session/session-context";
+import { companionJournalRevision } from "../session/companion-lifecycle";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
@@ -6401,6 +6402,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (!options) return;
 			this.#companion = new CompanionBridge(options, {
 				receipts: new CompanionReceipts(),
+				journalRevision: async () => {
+					const { session, sessionManager } = this;
+					// An idle provider can still have a final message_end being journaled.
+					await session.settleInFlightMessagePersistence();
+					if (this.session !== session || this.sessionManager !== sessionManager) return;
+					return companionJournalRevision(sessionManager);
+				},
 				activity: () => {
 					if (this.session.isAborting) return "Stopping";
 					if (this.session.isCompacting) return "Compacting context";
@@ -6415,6 +6423,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					return {
 						id: sessionManager.getSessionId(),
 						sessionFile: sessionManager.getSessionFile() ?? undefined,
+						journalHead: sessionManager.getEntriesView().at(-1),
+						journalPending: session.isGeneratingTitle,
 						title: sessionManager.getSessionName() ?? "Untitled session",
 						project: sessionManager.getCwd(),
 						managed: managed?.(),

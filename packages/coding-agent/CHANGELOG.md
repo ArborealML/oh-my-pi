@@ -11,6 +11,7 @@
 - Read provider-supplied reasoning summaries in OMP Companion when available. Private reasoning stays on the host.
 - Use slash commands from OMP Companion while a turn runs. OMP applies the same command handlers and input hooks as the terminal. Ask a side question with `/btw` or `?` and read the answer separately.
 - Read side answers as they stream and follow up in OMP Companion without sending the question to the main agent.
+- Clone an idle OMP conversation into a separate Companion pane without stopping the original session.
 - OMP Companion now confirms uploads when the agent starts the turn, without waiting for the reply.
 - With a compatible hub, OMP records Companion submissions before dispatch. A device can check delivery after a disconnect without repeating the command.
 - Check each model’s context limit in OMP Companion and change the active session’s model without changing your default.

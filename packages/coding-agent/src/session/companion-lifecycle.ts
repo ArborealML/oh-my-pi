@@ -13,11 +13,19 @@ import {
 	setProjectDir,
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
-import { peekFileSync } from "@oh-my-pi/pi-utils/peek-file";
+import { peekFileEnds, peekFileSync } from "@oh-my-pi/pi-utils/peek-file";
+import { readJsonl } from "@oh-my-pi/pi-utils/stream";
 import { ownerBusy, ownershipRoot } from "./companion-ownership";
-import type { SessionHeader } from "./session-entries";
+import {
+	type FileEntry,
+	SESSION_TITLE_SLOT_BYTES,
+	type SessionEntry,
+	type SessionHeader,
+	sessionEntryLeafId,
+} from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import type { FileSessionStorage } from "./session-storage";
+import { parseTitleSlotLine } from "./session-title-slot";
 
 const CONTROL = "--companion-lifecycle";
 const LAUNCH_TIMEOUT = 15_000;
@@ -29,8 +37,11 @@ const ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const REVISION = /^\d+:\d+:\d+:-?\d+:-?\d+$/;
 const OWNER_DIR = ".companion-owners";
 
-type Request = { op: "new" } | { op: "resume" | "fork" | "archive" | "delete"; id: string; revision: string };
-type LaunchRequest = Extract<Request, { op: "new" }> | (Extract<Request, { id: string }> & { op: "resume" | "fork" });
+type CopyOperation = "fork" | "clone";
+type Request = { op: "new" } | { op: "resume" | CopyOperation | "archive" | "delete"; id: string; revision: string };
+type LaunchRequest =
+	| Extract<Request, { op: "new" }>
+	| (Extract<Request, { id: string }> & { op: "resume" | CopyOperation });
 type RestartRequest = { op: "restart"; id: string; file: string; timestamp: string };
 type TerminalRequest = LaunchRequest | RestartRequest;
 type Result = { result: string } | { error: string };
@@ -93,6 +104,157 @@ function privateDirectory(dir: string): string {
 
 function fileRevision(stat: fs.BigIntStats): string {
 	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+type JournalIdentity = Pick<SessionHeader, "id" | "cwd" | "timestamp">;
+
+interface JournalProof extends JournalIdentity {
+	revision: string;
+	bodyRevision: number;
+	count: number;
+	last: SessionEntry | undefined;
+	matches: Promise<boolean>;
+}
+
+// Key by the live entries array so a proof does not keep a closed or replaced journal in memory.
+const journalProofs = new WeakMap<readonly SessionEntry[], JournalProof>();
+
+async function journalBranchMatches(
+	file: string,
+	size: number,
+	live: JournalIdentity,
+	entries: readonly SessionEntry[],
+	count: number,
+	isCurrent: () => boolean,
+): Promise<boolean> {
+	const start = await peekFileEnds(file, SESSION_TITLE_SLOT_BYTES, 1, (head, tail) => {
+		if (tail[0] !== 0x0a) return undefined;
+		const newline = head.indexOf(0x0a);
+		if (newline !== -1 && parseTitleSlotLine(new TextDecoder().decode(head.subarray(0, newline)))) {
+			return newline + 1;
+		}
+		return 0;
+	});
+	if (start === undefined || !isCurrent()) return false;
+
+	// Match the replay records in order. Checking all records, including off-branch ones,
+	// also rules out a missing ancestor or a later duplicate ID replacing that ancestor.
+	// Stream the file without retaining its payloads or hydrating the live session's cold entries.
+	let index = -1;
+	try {
+		for await (const record of readJsonl<FileEntry>(Bun.file(file).slice(start, size).stream())) {
+			if (!isCurrent()) return false;
+			if (index === -1) {
+				if (
+					record?.type !== "session" ||
+					record.version === undefined ||
+					!Number.isInteger(record.version) ||
+					record.version < 2 || // Older journals acquire new IDs and parents on reopen.
+					record.id !== live.id ||
+					record.cwd !== live.cwd ||
+					record.timestamp !== live.timestamp
+				) {
+					return false;
+				}
+				index = 0;
+				continue;
+			}
+			const expected = entries[index++];
+			if (
+				index > count ||
+				!expected?.id ||
+				!record ||
+				record.type === "session" ||
+				record.type !== expected.type ||
+				record.id !== expected.id ||
+				record.parentId !== expected.parentId ||
+				record.activeLeafId !== expected.activeLeafId
+			) {
+				return false;
+			}
+		}
+	} catch (error) {
+		if (error instanceof SyntaxError) return false;
+		throw error;
+	}
+	return index === count && isCurrent();
+}
+
+/** Attest the journal of the current live branch without changing its leaf or taking ownership. */
+export async function companionJournalRevision(manager: SessionManager): Promise<string | undefined> {
+	const file = manager.getSessionFile();
+	const id = manager.getSessionId();
+	const cwd = manager.getCwd();
+	const timestamp = manager.getHeader()?.timestamp;
+	const entries = manager.getEntriesView();
+	const bodyRevision = manager.bodyRevision;
+	const count = entries.length;
+	const last = entries.at(-1);
+	const leaf = manager.getLeafId();
+	const head = manager.getLeafEntry();
+	if (
+		!file ||
+		!timestamp ||
+		(last ? sessionEntryLeafId(last) : null) !== leaf ||
+		(head?.id ?? null) !== leaf ||
+		manager.getAdditionalDirectories().length !== 0
+	) {
+		return;
+	}
+	const sameBody = () =>
+		manager.getEntriesView() === entries &&
+		manager.bodyRevision === bodyRevision &&
+		entries.length === count &&
+		entries.at(-1) === last;
+	await manager.flush();
+	const before = await fs.promises.lstat(file, { bigint: true });
+	if (!before.isFile() || before.nlink !== 1n || (await fs.promises.realpath(file)) !== file || !sameBody()) return;
+
+	const revision = fileRevision(before);
+	let proof = journalProofs.get(entries);
+	if (
+		proof?.revision !== revision ||
+		proof.bodyRevision !== bodyRevision ||
+		proof.count !== count ||
+		proof.last !== last ||
+		proof.id !== id ||
+		proof.cwd !== cwd ||
+		proof.timestamp !== timestamp
+	) {
+		// Share checks for the same snapshot. File growth alone cannot prove the old prefix is intact.
+		const identity = { id, cwd, timestamp };
+		const matches: Promise<boolean> = journalBranchMatches(
+			file,
+			Number(before.size),
+			identity,
+			entries,
+			count,
+			() => {
+				return journalProofs.get(entries)?.matches === matches && sameBody();
+			},
+		).catch(error => {
+			if (journalProofs.get(entries)?.matches === matches) journalProofs.delete(entries);
+			throw error;
+		});
+		proof = { ...identity, revision, bodyRevision, count, last, matches };
+		journalProofs.set(entries, proof);
+	}
+	if (!(await proof.matches)) return;
+
+	const after = await fs.promises.lstat(file, { bigint: true });
+	if (
+		fileRevision(after) === revision &&
+		manager.getSessionId() === id &&
+		manager.getSessionFile() === file &&
+		manager.getCwd() === cwd &&
+		manager.getHeader()?.timestamp === timestamp &&
+		manager.getAdditionalDirectories().length === 0 &&
+		sameBody() &&
+		manager.getLeafId() === leaf &&
+		manager.getLeafEntry() === head
+	) {
+		return revision;
+	}
 }
 
 function configFromEnv(): Config {
@@ -184,10 +346,14 @@ async function sessionContext(config: BoundConfig): Promise<Context> {
 	return { ...config, bucket, source };
 }
 
+function isCopy(op: string | undefined): op is CopyOperation {
+	return op === "fork" || op === "clone";
+}
+
 function parseRequest(op: string | undefined, id: string | undefined, revision: string | undefined): Request {
 	if (op === "new" && id === "" && revision === "") return { op };
 	if (
-		(op === "resume" || op === "fork" || op === "archive" || op === "delete") &&
+		(op === "resume" || isCopy(op) || op === "archive" || op === "delete") &&
 		id &&
 		ID.test(id) &&
 		revision &&
@@ -200,7 +366,7 @@ function parseRequest(op: string | undefined, id: string | undefined, revision: 
 }
 
 function isLaunch(req: Request): req is LaunchRequest {
-	return req.op === "new" || req.op === "resume" || req.op === "fork";
+	return req.op === "new" || req.op === "resume" || isCopy(req.op);
 }
 
 interface Target {
@@ -305,8 +471,13 @@ function copyArtifacts(from: string, to: string, readOnlySource = false): void {
 		filter: readOnlySource
 			? file => {
 					const entry = fs.lstatSync(file);
-					if (!entry.isFile() && !entry.isDirectory())
+					if (
+						(!entry.isFile() && !entry.isDirectory()) ||
+						(entry.isFile() && entry.nlink !== 1) ||
+						fs.realpathSync(file) !== file
+					) {
 						throw new LifecycleRefused("The original session artifacts include a link or special file.");
+					}
 					return true;
 				}
 			: undefined,
@@ -389,8 +560,8 @@ export async function prepareCompanionLaunch(
 		return { manager, initialRevision: fileRevision(fs.lstatSync(manager.getSessionFile()!, { bigint: true })) };
 	}
 
-	const source = req.op === "restart" ? ctx : (ctx.source ?? ctx);
-	const readOnlySource = source !== ctx;
+	const source = isCopy(req.op) ? (ctx.source ?? ctx) : ctx;
+	const readOnlySource = req.op === "clone" || source !== ctx;
 	const file = req.op === "restart" ? req.file : (await resolveTarget(source, req)).file;
 	// Shutdown may append or atomically rewrite the journal. Pin its new revision
 	// only in the replacement terminal, after the supervisor reaped the old one.
@@ -465,6 +636,7 @@ export async function prepareCompanionLaunch(
 				throw new Error("The fork destination already exists");
 			}
 			try {
+				requireRevision(source, req, file);
 				copyArtifacts(file, forkFile, readOnlySource);
 				requireRevision(source, req, file);
 				const manager = await SessionManager.forkFrom(file, ctx.cwd, ctx.bucket, storage, {
@@ -556,7 +728,7 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 	let storage: FileSessionStorage | undefined;
 	try {
 		const config = validateContext(handoff.config, true);
-		if (config.forkSource && request.op !== "fork") throw new Error("A source store requires Fork");
+		if (config.forkSource && !isCopy(request.op)) throw new Error("A source store requires Fork or Clone");
 		requireLaunchDirectory(config, dir);
 		if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("OMP did not start in the approved terminal");
 		fs.unlinkSync(handoffPath);
@@ -607,7 +779,7 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 					ready = true;
 				},
 				restart: actual => {
-					// A launched fork is independent of its original, possibly live, source store.
+					// A launched copy is independent of its original source store.
 					requireLaunchDirectory(validateContext({ ...config, forkSource: undefined }), dir);
 					if (
 						!ready ||
@@ -637,7 +809,7 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 			await manager?.close();
 			const file = manager?.getSessionFile();
 			const initialRevision = prepared?.initialRevision;
-			// Discard only a new or forked journal that startup did not touch.
+			// Discard only a new or copied journal that startup did not touch.
 			// Preserve useful startup writes and any newly attached owner.
 			if (file && initialRevision && storage) {
 				const unchanged = () => {
@@ -886,7 +1058,7 @@ export async function runCompanionLifecycle(args: string[], bootstrap: () => Pro
 		if (!check && args.length !== 3) throw new Error("Invalid managed session request");
 		const request = check ? undefined : parseRequest(args[0], args[1], args[2]);
 		const configured = configFromEnv();
-		if (configured.forkSource && request?.op !== "fork") throw new Error("A source store requires Fork");
+		if (configured.forkSource && !isCopy(request?.op)) throw new Error("A source store requires Fork or Clone");
 		const config = validateContext(configured, true);
 		setProjectDir(config.cwd);
 		const ctx = await sessionContext(config);

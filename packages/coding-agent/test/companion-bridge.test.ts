@@ -35,6 +35,7 @@ interface StateFrame {
 		commands: string[];
 		turns?: boolean;
 		branch: string;
+		journalRevision?: string;
 		history: { before: [number, number]; positions: [number, number][] };
 		decision?: { id: string; options: string[]; wait?: string };
 		dialog?: { id: string; cols: number; lines: string[]; fallback?: "interactive" | "recovery" };
@@ -90,6 +91,7 @@ function link(
 		todos?: () => TodoPhase[];
 		receipts?: CompanionReceipts;
 		activity?: () => string | undefined;
+		journalRevision?: () => Promise<string | undefined>;
 		controls?: CompanionControls;
 		mask?: (text: string) => string;
 		context?: () => StateFrame["state"]["context"];
@@ -136,6 +138,9 @@ function link(
 	});
 	const session = {
 		id: "first",
+		sessionFile: undefined as string | undefined,
+		journalHead: undefined as object | undefined,
+		journalPending: false,
 		project: "/test",
 		title: "First session",
 		managed: false,
@@ -192,6 +197,68 @@ function link(
 		},
 	};
 }
+
+it("publishes a clone revision only for the still-idle branch whose journal was checked", async () => {
+	const stale = Promise.withResolvers<string>();
+	const current = Promise.withResolvers<string>();
+	let check = stale;
+	const connection = link(async () => {}, { journalRevision: () => check.promise });
+	try {
+		connection.session.sessionFile = "/test/live.jsonl";
+		const first = (await connection.next("state")).state;
+		expect(first.journalRevision).toBeUndefined();
+
+		check = current;
+		connection.session.navigation++;
+		connection.bridge.changed();
+		const changed = (await connection.next("state", f => f.state.branch !== first.branch)).state;
+		expect(changed.journalRevision).toBeUndefined();
+
+		stale.resolve("1:1:1:1:1");
+		connection.bridge.notice("New branch");
+		const rechecking = (await connection.next("state", f => f.state.notice === "New branch")).state;
+		expect(rechecking.journalRevision).toBeUndefined();
+
+		current.resolve("1:2:3:4:5");
+		const verified = (await connection.next("state", f => f.state.journalRevision !== undefined)).state;
+		expect(verified.branch).toBe(changed.branch);
+		expect(verified.journalRevision).toBe("1:2:3:4:5");
+
+		// Journal-only edits can leave the live branch and run unchanged.
+		check = Promise.withResolvers<string>();
+		connection.session.journalHead = {};
+		connection.bridge.changed();
+		const withdrawn = (await connection.next("state", f => f.state.journalRevision === undefined)).state;
+		expect(withdrawn.branch).toBe(verified.branch);
+		expect(withdrawn.revision).not.toBe(verified.revision);
+		check.resolve("1:2:4:5:6");
+		const updated = (await connection.next("state", f => f.state.journalRevision === "1:2:4:5:6")).state;
+		expect(updated.revision).not.toBe(verified.revision);
+
+		check = Promise.withResolvers<string>();
+		connection.reconnect();
+		expect((await connection.next("state")).state.journalRevision).toBeUndefined();
+		check.resolve("1:3:4:5:6");
+		const reconnected = (await connection.next("state", f => f.state.journalRevision !== undefined)).state;
+		expect(reconnected.revision).not.toBe(updated.revision);
+
+		connection.session.journalPending = true;
+		connection.bridge.changed();
+		const naming = (await connection.next("state", f => !f.state.journalRevision)).state;
+		expect(naming.session.busy).toBe(false);
+		check = Promise.withResolvers<string>();
+		connection.session.journalPending = false;
+		connection.bridge.changed();
+		check.resolve("1:3:5:6:7");
+		expect((await connection.next("state", f => !!f.state.journalRevision)).state.journalRevision).toBe("1:3:5:6:7");
+
+		connection.session.busy = true;
+		connection.bridge.changed();
+		expect((await connection.next("state", f => f.state.session.busy)).state.journalRevision).toBeUndefined();
+	} finally {
+		connection.close();
+	}
+});
 
 it("records admission before dispatch, rejects changed input and recovers a settled upload after restart", async () => {
 	using dir = TempDir.createSync("companion-receipts-");

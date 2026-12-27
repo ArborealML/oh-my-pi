@@ -10364,6 +10364,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.sessionManager.getSessionName();
 	}
 
+	/** Automatic naming can still append usage and a title after the main turn ends. */
+	get isGeneratingTitle(): boolean {
+		return this.#titleGenerationInFlightFor === this.sessionManager.getSessionId() || !!this.#titleRefreshInFlight;
+	}
+
 	/** Scoped models for cycling (from --models flag) */
 	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
 		return this.#models.scopedModels;
