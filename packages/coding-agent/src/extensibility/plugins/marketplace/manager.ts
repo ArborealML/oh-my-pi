@@ -13,8 +13,8 @@ import * as path from "node:path";
 import { isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
 import { expandTilde } from "../../../tools/path-utils";
 import { linkPluginDirectory } from "../directory-link";
-import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "../runtime-config";
-import type { PluginRuntimeConfig, PluginRuntimeState } from "../types";
+import { readPluginRuntimeConfig, updatePluginRuntimeConfig } from "../runtime-config";
+import type { PluginRuntimeState } from "../types";
 
 import { cachePlugin, getCachedPluginPath, isValidVersionForCache } from "./cache";
 import {
@@ -970,23 +970,6 @@ export class MarketplaceManager {
 		return path.join(this.#runtimeRoot(scope), "omp-plugins.lock.json");
 	}
 
-	async #loadRuntimeConfig(scope: "user" | "project"): Promise<PluginRuntimeConfig> {
-		try {
-			return normalizePluginRuntimeConfig(await Bun.file(this.#runtimeLockPath(scope)).json());
-		} catch (err) {
-			if (isEnoent(err)) return normalizePluginRuntimeConfig({});
-			logger.warn("Failed to load marketplace plugin runtime config", {
-				path: this.#runtimeLockPath(scope),
-				error: String(err),
-			});
-			return normalizePluginRuntimeConfig({});
-		}
-	}
-
-	async #writeRuntimeConfig(scope: "user" | "project", config: PluginRuntimeConfig): Promise<void> {
-		await writePluginRuntimeConfig(this.#runtimeLockPath(scope), config);
-	}
-
 	async #resolvePluginPackageName(installPath: string, fallbackName: string): Promise<string> {
 		try {
 			const pkg: { name?: unknown } = await Bun.file(path.join(installPath, "package.json")).json();
@@ -1074,7 +1057,7 @@ export class MarketplaceManager {
 		// case-insensitive filesystem. Other marketplace plugins also appear in the
 		// runtime config but were already rejected by the registry scan above.
 		const runtimeNames = await this.#readRuntimeDependencyNames(scope);
-		const config = await this.#loadRuntimeConfig(scope);
+		const { config } = await readPluginRuntimeConfig(this.#runtimeLockPath(scope));
 		for (const configuredName in config.plugins) runtimeNames.add(configuredName);
 		for (const runtimeName of runtimeNames) {
 			const runtimeKey = runtimeName.toLowerCase();
@@ -1123,41 +1106,41 @@ export class MarketplaceManager {
 		await fs.rm(linkPath, { recursive: true, force: true });
 		await linkPluginDirectory(cachePath, linkPath);
 
-		const config = await this.#loadRuntimeConfig(scope);
-		const previous = config.plugins[packageName];
-		config.plugins[packageName] = {
-			version,
-			// Carry the renamed-from key's feature/enabled selection so a case-only
-			// rename does not silently reset them; an existing entry under the new
-			// key still wins.
-			enabledFeatures: previous?.enabledFeatures ?? carry?.state?.enabledFeatures ?? null,
-			enabled: enabled ?? previous?.enabled ?? carry?.state?.enabled ?? true,
-		};
-		if (carry?.settings !== undefined && config.settings[packageName] === undefined) {
-			config.settings[packageName] = carry.settings;
-		}
-		await this.#writeRuntimeConfig(scope, config);
+		await updatePluginRuntimeConfig(this.#runtimeLockPath(scope), config => {
+			const previous = config.plugins[packageName];
+			config.plugins[packageName] = {
+				version,
+				// Carry the renamed-from key's feature/enabled selection so a case-only
+				// rename does not silently reset them; an existing entry under the new
+				// key still wins.
+				enabledFeatures: previous?.enabledFeatures ?? carry?.state?.enabledFeatures ?? null,
+				enabled: enabled ?? previous?.enabled ?? carry?.state?.enabled ?? true,
+			};
+			if (carry?.settings !== undefined && config.settings[packageName] === undefined) {
+				config.settings[packageName] = carry.settings;
+			}
+		});
 	}
 
 	async #removeRuntimePlugin(scope: "user" | "project", packageName: string): Promise<RemovedRuntimeState> {
 		await fs.rm(this.#runtimePackagePath(scope, packageName), { recursive: true, force: true });
 
-		const config = await this.#loadRuntimeConfig(scope);
-		const state = config.plugins[packageName];
-		const settings = config.settings[packageName];
-		delete config.plugins[packageName];
-		delete config.settings[packageName];
-		await this.#writeRuntimeConfig(scope, config);
-		return { state, settings };
+		const { result } = await updatePluginRuntimeConfig(this.#runtimeLockPath(scope), config => {
+			const state = config.plugins[packageName];
+			const settings = config.settings[packageName];
+			delete config.plugins[packageName];
+			delete config.settings[packageName];
+			return { state, settings };
+		});
+		return result;
 	}
 
 	async #setRuntimePluginEnabled(scope: "user" | "project", packageName: string, enabled: boolean): Promise<void> {
-		const config = await this.#loadRuntimeConfig(scope);
-		const previous = config.plugins[packageName];
-		if (!previous) return;
-
-		config.plugins[packageName] = { ...previous, enabled };
-		await this.#writeRuntimeConfig(scope, config);
+		await updatePluginRuntimeConfig(this.#runtimeLockPath(scope), config => {
+			const previous = config.plugins[packageName];
+			if (!previous) return false;
+			config.plugins[packageName] = { ...previous, enabled };
+		});
 	}
 
 	#registryPath(scope: "user" | "project"): string {

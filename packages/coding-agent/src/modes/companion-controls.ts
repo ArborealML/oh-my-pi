@@ -5,6 +5,7 @@ import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { richTextToPlainCopy } from "../atoms";
 import type { CollabGuestLink } from "../collab/guest";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
+import { startupFailureNames } from "../extensibility/extensions/load-errors";
 import type { GoalMutationAdmission } from "../goals/runtime";
 import { IrcBus } from "../irc/bus";
 import { sendOperatorMessage } from "../registry/agent-chat";
@@ -52,6 +53,7 @@ import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 
 export interface ControlState {
 	running: boolean;
+	loadFailures?: string[];
 	activity?: string;
 	model?: string;
 	effort?: { current?: string; levels: string[] };
@@ -405,6 +407,9 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			return {
 				running: running(current),
 				model: model && !model.provider.includes("/") ? formatModelString(model) : undefined,
+				loadFailures: current.guest
+					? undefined
+					: startupFailureNames(current.session)?.map(name => maskText(current, name, 128)),
 				effort:
 					model && model.reasoning
 						? {

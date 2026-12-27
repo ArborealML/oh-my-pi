@@ -380,6 +380,7 @@ function stopStartupWatchdog(): void {
 
 export interface InteractiveModeNotify {
 	kind: "warn" | "error" | "info";
+	terminalOnly?: boolean;
 	message: string;
 }
 
@@ -812,7 +813,8 @@ async function runInteractiveMode(
 			) {
 				continue;
 			}
-			show[notify.kind].call(mode, notify.message);
+			if (notify.terminalOnly) mode.showWarning(notify.message, { terminalOnly: true });
+			else show[notify.kind].call(mode, notify.message);
 		}
 
 		if (offersStartupWorktree) await mode.maybeAutoCreateWorktree();
@@ -2349,7 +2351,10 @@ export async function runRootCommand(
 		normalizeContinueSessionArgs(initialArgs, rawArgs);
 		await exitOnSessionResolutionError(() => validateSessionPersistenceArgs(initialArgs));
 		if (parsedArgs.trustedExtensions?.length) assertTrustedExtensionsLoaded(extensionsResult.errors);
-		for (const message of formatExtensionLoadNotifications(extensionsResult.errors)) startupNotice(message);
+		for (const message of formatExtensionLoadNotifications(extensionsResult.errors)) {
+			if (isInteractive) notifs.push({ kind: "warn", message, terminalOnly: true });
+			else startupNotice(message);
+		}
 		// With the real extension flag set known, fail fast on unknown flags and invalid enum values: an
 		// unrecognized token would otherwise leak a positional as the prompt and start a real session (#2459).
 		const invalidValues = reportInvalidFlagValues(initialArgs);

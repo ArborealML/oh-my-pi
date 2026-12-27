@@ -98,7 +98,7 @@ export async function runCompanionSettings(bind: (workspace: boolean) => Setting
 			if (!dotenv.unchanged()) throw new Error("Environment changed");
 		};
 		const { Settings } = await import("../config/settings");
-		const { buildCompanionSettingsEntries, validateCompanionSettingsEdit } =
+		const { buildCompanionSettingsEntries, validateCompanionSettingsEdit, buildCompanionExtensionRows } =
 			await import("../config/companion-catalog");
 		for (const key of CREDENTIALS) delete process.env[key];
 		verify();
@@ -107,6 +107,7 @@ export async function runCompanionSettings(bind: (workspace: boolean) => Setting
 			request.edit,
 			buildCompanionSettingsEntries,
 			validateCompanionSettingsEdit,
+			buildCompanionExtensionRows,
 		);
 		const line = `${JSON.stringify(result)}\n`;
 		process.stdout.write(Buffer.byteLength(line) <= RESPONSE_MAX ? line : '{"error":"failed"}\n');

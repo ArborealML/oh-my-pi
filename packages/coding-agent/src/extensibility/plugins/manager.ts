@@ -25,7 +25,7 @@ import { assertRuntimePackageName } from "./marketplace/manager";
 import { getInstalledPluginsRegistryPath, readInstalledPluginsRegistry } from "./marketplace/registry";
 import { parsePluginId } from "./marketplace/types";
 import { extractPackageName, parsePluginSpec } from "./parser";
-import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "./runtime-config";
+import { type PluginRuntimeSnapshot, readPluginRuntimeConfig, updatePluginRuntimeConfig } from "./runtime-config";
 import type {
 	DoctorCheck,
 	DoctorOptions,
@@ -175,7 +175,7 @@ async function readPluginsBunLock(): Promise<string | null> {
 // =============================================================================
 
 export class PluginManager {
-	#runtimeConfig: PluginRuntimeConfig | null = null;
+	#runtimeSnapshot: PluginRuntimeSnapshot | undefined;
 	#cwd: string;
 
 	constructor(cwd: string = getProjectDir()) {
@@ -186,30 +186,28 @@ export class PluginManager {
 	// Runtime Config Management
 	// ==========================================================================
 
-	async #readRuntimeConfigAt(lockPath: string): Promise<PluginRuntimeConfig> {
+	async #ensureConfigLoaded(refresh = false): Promise<PluginRuntimeConfig> {
+		if (refresh || !this.#runtimeSnapshot) {
+			this.#runtimeSnapshot = await readPluginRuntimeConfig(getPluginsLockfile());
+		}
+		return this.#runtimeSnapshot.config;
+	}
+
+	async #updateRuntimeConfig<T>(mutate: (config: PluginRuntimeConfig) => T | Promise<T>, mode?: "fresh"): Promise<T> {
+		const previous = this.#runtimeSnapshot;
 		try {
-			return normalizePluginRuntimeConfig(await Bun.file(lockPath).json());
-		} catch (err) {
-			if (isEnoent(err)) return normalizePluginRuntimeConfig({});
-			logger.warn("Failed to load plugin runtime config", { path: lockPath, error: String(err) });
-			return normalizePluginRuntimeConfig({});
+			const { snapshot, result } = await updatePluginRuntimeConfig(
+				getPluginsLockfile(),
+				mutate,
+				mode === "fresh" ? undefined : previous,
+			);
+			this.#runtimeSnapshot = snapshot;
+			return result;
+		} catch (error) {
+			// Refresh the ordinary panel on its next read instead of retaining a stale view.
+			if (this.#runtimeSnapshot === previous) this.#runtimeSnapshot = undefined;
+			throw error;
 		}
-	}
-
-	async #loadRuntimeConfig(): Promise<PluginRuntimeConfig> {
-		return this.#readRuntimeConfigAt(getPluginsLockfile());
-	}
-
-	async #ensureConfigLoaded(): Promise<PluginRuntimeConfig> {
-		if (!this.#runtimeConfig) {
-			this.#runtimeConfig = await this.#loadRuntimeConfig();
-		}
-		return this.#runtimeConfig;
-	}
-
-	async #saveRuntimeConfig(): Promise<void> {
-		const config = await this.#ensureConfigLoaded();
-		await writePluginRuntimeConfig(getPluginsLockfile(), config);
 	}
 
 	async #loadProjectOverrides(): Promise<ProjectPluginOverrides> {
@@ -720,13 +718,9 @@ export class PluginManager {
 			await this.#validateInstalledExtensions(installedPlugin);
 
 			// Update runtime config
-			const config = await this.#ensureConfigLoaded();
-			config.plugins[pkg.name] = {
-				version: pkg.version,
-				enabledFeatures,
-				enabled,
-			};
-			await this.#saveRuntimeConfig();
+			await this.#updateRuntimeConfig(config => {
+				config.plugins[pkg.name] = { version: pkg.version, enabledFeatures, enabled };
+			});
 
 			return installedPlugin;
 		} catch (err) {
@@ -822,11 +816,11 @@ export class PluginManager {
 		// remove. Clean the runtime path explicitly after Bun updates its lockfile.
 		await fs.promises.rm(path.join(getPluginsNodeModules(), name), { recursive: true, force: true });
 
-		// Remove from runtime config
-		const config = await this.#ensureConfigLoaded();
-		delete config.plugins[name];
-		delete config.settings[name];
-		await this.#saveRuntimeConfig();
+		// Remove only this plugin from the current config, even if a previous list is stale.
+		await this.#updateRuntimeConfig(config => {
+			delete config.plugins[name];
+			delete config.settings[name];
+		}, "fresh");
 	}
 
 	/**
@@ -839,8 +833,14 @@ export class PluginManager {
 	 * where the same package name exists in both scopes, config reads and writes
 	 * act on the package copy active at runtime.
 	 */
-	async getPlugin(name: string, options: { path?: string } = {}): Promise<InstalledPlugin | undefined> {
-		const [config, projectOverrides] = await Promise.all([this.#ensureConfigLoaded(), this.#loadProjectOverrides()]);
+	async getPlugin(
+		name: string,
+		options: { path?: string; refreshRuntime?: boolean } = {},
+	): Promise<InstalledPlugin | undefined> {
+		const [config, projectOverrides] = await Promise.all([
+			this.#ensureConfigLoaded(options.refreshRuntime),
+			this.#loadProjectOverrides(),
+		]);
 		if (options.path) {
 			return this.#resolvePlugin(name, options.path, config, projectOverrides);
 		}
@@ -873,9 +873,9 @@ export class PluginManager {
 		if (!registryPath) return undefined;
 		const projectRoot = path.dirname(registryPath);
 		if (normalizePathForComparison(projectRoot) === normalizePathForComparison(getPluginsDir())) return undefined;
-		const [projectDeps, projectConfig] = await Promise.all([
+		const [projectDeps, { config: projectConfig }] = await Promise.all([
 			this.#readDeps(path.join(projectRoot, "package.json")),
-			this.#readRuntimeConfigAt(path.join(projectRoot, "omp-plugins.lock.json")),
+			readPluginRuntimeConfig(path.join(projectRoot, "omp-plugins.lock.json")),
 		]);
 		if (!this.#collectInstalledNames(projectDeps, projectConfig).has(name)) return undefined;
 		return this.#resolvePlugin(name, path.join(projectRoot, "node_modules", name), projectConfig, projectOverrides);
@@ -927,18 +927,19 @@ export class PluginManager {
 			if (isEnoent(err)) throw new Error(`package.json not found at ${absolutePath}`);
 			throw err;
 		}
-		if (!pkg.name) {
+		const { name } = pkg;
+		if (!name) {
 			throw new Error("package.json must have a name field");
 		}
-		validatePackageName(pkg.name);
+		validatePackageName(name);
 
 		await this.#ensurePluginsDir();
 
-		const linkPath = path.join(getPluginsNodeModules(), pkg.name);
+		const linkPath = path.join(getPluginsNodeModules(), name);
 
 		// Handle scoped packages
-		if (pkg.name.startsWith("@")) {
-			const scopeDir = path.join(getPluginsNodeModules(), pkg.name.split("/")[0]);
+		if (name.startsWith("@")) {
+			const scopeDir = path.join(getPluginsNodeModules(), name.split("/")[0]);
 			await fs.promises.mkdir(scopeDir, { recursive: true });
 		}
 
@@ -950,17 +951,13 @@ export class PluginManager {
 		const manifest: PluginManifest = pkg.omp || pkg.pi || { version: pkg.version };
 		manifest.version = pkg.version;
 
-		// Add to runtime config
-		const config = await this.#ensureConfigLoaded();
-		config.plugins[pkg.name] = {
-			version: pkg.version,
-			enabledFeatures: null,
-			enabled: true,
-		};
-		await this.#saveRuntimeConfig();
+		// Record the new link without replacing settings from a previous list.
+		await this.#updateRuntimeConfig(config => {
+			config.plugins[name] = { version: pkg.version, enabledFeatures: null, enabled: true };
+		}, "fresh");
 
 		return {
-			name: pkg.name,
+			name,
 			version: pkg.version,
 			path: absolutePath,
 			manifest,
@@ -977,12 +974,10 @@ export class PluginManager {
 	 * Enable or disable a plugin globally.
 	 */
 	async setEnabled(name: string, enabled: boolean): Promise<void> {
-		const config = await this.#ensureConfigLoaded();
-		if (!config.plugins[name]) {
-			throw new Error(`Plugin ${name} not found in runtime config`);
-		}
-		config.plugins[name].enabled = enabled;
-		await this.#saveRuntimeConfig();
+		await this.#updateRuntimeConfig(config => {
+			if (!config.plugins[name]) throw new Error(`Plugin ${name} not found in runtime config`);
+			config.plugins[name].enabled = enabled;
+		});
 	}
 
 	// ==========================================================================
@@ -1001,27 +996,25 @@ export class PluginManager {
 	 * Set enabled features for a plugin.
 	 */
 	async setEnabledFeatures(name: string, features: string[] | null): Promise<void> {
-		const config = await this.#ensureConfigLoaded();
-		if (!config.plugins[name]) {
-			throw new Error(`Plugin ${name} not found in runtime config`);
-		}
+		await this.#updateRuntimeConfig(async config => {
+			if (!config.plugins[name]) throw new Error(`Plugin ${name} not found in runtime config`);
 
-		// Validate features if setting specific ones
-		if (features && features.length > 0) {
-			const plugin = await this.getPlugin(name, { path: path.join(getPluginsNodeModules(), name) });
-			if (plugin?.manifest.features) {
-				for (const feat of features) {
-					if (!(feat in plugin.manifest.features)) {
-						throw new Error(
-							`Unknown feature "${feat}" in ${name}. Available: ${Object.keys(plugin.manifest.features).join(", ")}`,
-						);
+			// Validate features if setting specific ones
+			if (features && features.length > 0) {
+				const plugin = await this.getPlugin(name, { path: path.join(getPluginsNodeModules(), name) });
+				if (plugin?.manifest.features) {
+					for (const feat of features) {
+						if (!(feat in plugin.manifest.features)) {
+							throw new Error(
+								`Unknown feature "${feat}" in ${name}. Available: ${Object.keys(plugin.manifest.features).join(", ")}`,
+							);
+						}
 					}
 				}
 			}
-		}
 
-		config.plugins[name].enabledFeatures = features;
-		await this.#saveRuntimeConfig();
+			config.plugins[name].enabledFeatures = features;
+		});
 	}
 
 	// ==========================================================================
@@ -1045,23 +1038,19 @@ export class PluginManager {
 	 * Set a plugin setting value.
 	 */
 	async setPluginSetting(name: string, key: string, value: unknown): Promise<void> {
-		const config = await this.#ensureConfigLoaded();
-		if (!config.settings[name]) {
-			config.settings[name] = {};
-		}
-		config.settings[name][key] = value;
-		await this.#saveRuntimeConfig();
+		await this.#updateRuntimeConfig(config => {
+			(config.settings[name] ??= {})[key] = value;
+		});
 	}
 
 	/**
 	 * Delete a plugin setting.
 	 */
 	async deletePluginSetting(name: string, key: string): Promise<void> {
-		const config = await this.#ensureConfigLoaded();
-		if (config.settings[name]) {
+		await this.#updateRuntimeConfig(config => {
+			if (!config.settings[name]) return false;
 			delete config.settings[name][key];
-			await this.#saveRuntimeConfig();
-		}
+		});
 	}
 
 	// ==========================================================================
@@ -1443,22 +1432,20 @@ export class PluginManager {
 	}
 
 	async #removeInvalidFeature(name: string, feat: string): Promise<boolean> {
-		const config = await this.#ensureConfigLoaded();
-		const state = config.plugins[name];
-		if (state?.enabledFeatures) {
+		return this.#updateRuntimeConfig(config => {
+			const state = config.plugins[name];
+			if (!state?.enabledFeatures) return false;
 			state.enabledFeatures = state.enabledFeatures.filter(f => f !== feat);
-			await this.#saveRuntimeConfig();
 			return true;
-		}
-		return false;
+		});
 	}
 
 	async #removeOrphanedConfig(name: string): Promise<boolean> {
-		const config = await this.#ensureConfigLoaded();
-		delete config.plugins[name];
-		delete config.settings[name];
-		await this.#saveRuntimeConfig();
-		return true;
+		return this.#updateRuntimeConfig(config => {
+			delete config.plugins[name];
+			delete config.settings[name];
+			return true;
+		});
 	}
 }
 

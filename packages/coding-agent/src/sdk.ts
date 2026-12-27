@@ -155,7 +155,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
-import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
+import { formatExtensionLoadNotifications, trackStartupFailures } from "./extensibility/extensions/load-errors";
 import {
 	discoverSessionExtensionPaths,
 	type ExtensionDiscoveryOptions,
@@ -7249,6 +7249,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
+		const recordDeferredFailures = trackStartupFailures(session, extensionsResult.errors);
 		if (deferredExtensionPaths.length > 0) {
 			const forwardedPreparedExtensions = extensionsResult.preparedExtensions ?? [];
 			const runtime = extensionsResult.runtime;
@@ -7263,6 +7264,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 				const storage = settings.getStorage();
 				if (storage) await recordStartupVerdicts(storage, loaded.extensions);
+				recordDeferredFailures(loaded.errors);
 				for (const { path, error } of loaded.errors) logger.error("Failed to load extension", { path, error });
 				for (const message of formatExtensionLoadNotifications(loaded.errors)) {
 					session.emitNotice("warning", message, "extensions");

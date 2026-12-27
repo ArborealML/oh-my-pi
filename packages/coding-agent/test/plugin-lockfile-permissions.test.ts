@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/manager";
@@ -41,6 +42,26 @@ test.skipIf(process.platform === "win32")(
 		expect((await fs.readdir(dir.path())).filter(file => file.endsWith(".tmp"))).toEqual([]);
 	},
 );
+
+test("an external replacement during staging is not overwritten by the plugin manager", async () => {
+	await seedLockfile({ [name]: { version: "1.0.0", enabledFeatures: null, enabled: true } }, {});
+	const manager = new PluginManager(dir.path());
+	const actualChmod = syncFs.promises.chmod;
+	const replacement = dir.join("external-replacement");
+	await Bun.write(replacement, JSON.stringify({ plugins: { [name]: { enabled: false } } }));
+	let replaced = false;
+	spyOn(syncFs.promises, "chmod").mockImplementation(async (file, mode) => {
+		await actualChmod(file, mode);
+		if (typeof file === "string" && file.startsWith(`${lockfile}.`) && file.endsWith(".tmp")) {
+			await fs.rename(replacement, lockfile);
+			replaced = true;
+		}
+	});
+	await expect(manager.setPluginSetting(name, "apiToken", secret)).rejects.toThrow("changed");
+	expect(replaced).toBe(true);
+	expect(await Bun.file(lockfile).json()).toEqual({ plugins: { [name]: { enabled: false } } });
+	expect((await fs.readdir(dir.path())).filter(file => file.endsWith(".tmp"))).toEqual([]);
+});
 
 test.skipIf(process.platform === "win32")(
 	"marketplace enable changes secure the lockfile without discarding secrets",

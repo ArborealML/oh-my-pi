@@ -36,6 +36,7 @@ import { pollFile } from "@oh-my-pi/pi-natives/file-poll";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { JSONC, YAML } from "bun";
 import type { CompanionSettingEntry, CompanionSettingsSnapshot, CompanionSettingValue } from "./companion-catalog";
+import type { ExtensionInventory, ExtensionRow, ExtensionScope } from "./companion-extension-types";
 import { CompanionSettingsFiles, MAX_COMPANION_SETTINGS_BYTES } from "./companion-settings-files";
 import { configOverlayPaths, readConfigOverlay } from "./config-overlays";
 import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
@@ -179,15 +180,7 @@ type ProjectSettingsDiscovery = {
 	quiet?: boolean;
 };
 
-interface CompanionSettingsScope {
-	profile: string;
-	cwd: string;
-	uid: bigint;
-	gid: bigint;
-	workspace: boolean;
-	context: string;
-	verify(): void;
-}
+type CompanionSettingsScope = ExtensionScope;
 
 interface CompanionSettingsEdit {
 	revision: string;
@@ -1127,6 +1120,7 @@ export class Settings {
 		edit: CompanionSettingsEdit | undefined,
 		projectEntries: CompanionSettingsProject,
 		validate: CompanionSettingsValidate,
+		inventory?: (context: ExtensionInventory) => ExtensionRow[],
 	): Promise<{ revision: string; entries: CompanionSettingEntry[] } | { error: CompanionSettingsError }> {
 		const read = () => {
 			let load: CompanionSettingsLoad | undefined;
@@ -1148,19 +1142,48 @@ export class Settings {
 				snapshot = { get: () => undefined, source: () => "unavailable" };
 			}
 			const entries = projectEntries(snapshot, scope.workspace, unavailableReason);
+			const files = new CompanionSettingsFiles(scope.uid, scope.gid);
+			const verify = () => {
+				scope.verify();
+				if (!load?.files.unchanged() || !files.unchanged()) throw new CompanionSettingsStale();
+			};
+			const extensions =
+				load && inventory ? inventory({ scope: { ...scope, verify }, files, settings: snapshot }) : [];
+			const byId = new Map<string, ExtensionRow>();
+			for (const row of extensions) {
+				if (byId.has(row.entry.id) || lookupSetting(row.entry.id)) throw new Error("Ambiguous extension setting");
+				byId.set(row.entry.id, row);
+			}
+			entries.unshift(...extensions.map(row => row.entry));
 			const revision = Bun.CryptoHasher.hash(
 				"sha256",
-				JSON.stringify([scope.context, scope.workspace, [...(load?.files.revisionInputs() ?? [])], entries]),
+				JSON.stringify([
+					scope.context,
+					scope.workspace,
+					[...(load?.files.revisionInputs() ?? [])],
+					[...files.revisionInputs()],
+					entries,
+					extensions.map(row => row.revisionKey),
+				]),
 				"hex",
 			);
-			return { load, target, snapshot, revision, entries };
+			return { load, target, snapshot, revision, entries, byId, verify };
 		};
 		const initial = read();
 		if (!edit) return { revision: initial.revision, entries: initial.entries };
 		const check = (current: typeof initial): CompanionSettingsError | undefined => {
 			if (current.revision !== edit.revision) return "stale";
 			if (!current.load || !current.target) return "unavailable";
-			return validate(current.snapshot, scope.workspace, edit.id, edit.value);
+			const row = current.byId.get(edit.id);
+			if (!row) return validate(current.snapshot, scope.workspace, edit.id, edit.value);
+			const { entry } = row;
+			if (entry.reason || entry.kind === "readonly" || (!row.apply && !row.disabledList)) return "readonly";
+			if (edit.value === undefined)
+				return entry.saved === undefined || entry.kind === "action" ? "invalid" : undefined;
+			if (entry.kind === "boolean" || entry.kind === "number") {
+				return typeof edit.value === entry.kind ? undefined : "invalid";
+			}
+			return typeof edit.value === "string" && entry.options?.includes(edit.value) ? undefined : "invalid";
 		};
 		const firstError = check(initial);
 		if (firstError) return { error: firstError };
@@ -1168,16 +1191,10 @@ export class Settings {
 		const initialTarget = initial.target;
 		const initialFiles = initial.load.files;
 		const globalPath = initial.load.global.path;
-		const setting = lookupSetting(edit.id);
-		if (!setting) return { error: "invalid" };
-		const segments = setting.segments;
-		const value =
-			edit.value !== undefined && setting.definition.normalize
-				? setting.definition.normalize(edit.value)
-				: edit.value;
-		if (value !== undefined) setting.assertWritable(value);
+		const extension = initial.byId.get(edit.id);
+		const setting = lookupSetting(extension?.disabledList ? "disabledExtensions" : edit.id);
 		// A reset of an absent key needs neither a lock file nor a project directory.
-		if (value === undefined && getByPath(initialTarget.raw, segments) === undefined) {
+		if (setting && edit.value === undefined && getByPath(initialTarget.raw, setting.segments) === undefined) {
 			return { revision: initial.revision, entries: initial.entries };
 		}
 		const commit = async () => {
@@ -1188,6 +1205,27 @@ export class Settings {
 			if (!target || !load || target.path !== initialTarget.path || load.global.path !== globalPath) {
 				return { error: "stale" } as const;
 			}
+			const row = current.byId.get(edit.id);
+			if (row?.apply) {
+				try {
+					current.verify();
+					const error = await row.apply(edit.value);
+					if (error) return { error };
+				} catch (error) {
+					if (error instanceof CompanionSettingsStale) return { error: "stale" } as const;
+					throw error;
+				}
+				const updated = read();
+				return { revision: updated.revision, entries: updated.entries };
+			}
+			if (!setting) return { error: "invalid" } as const;
+			const segments = setting.segments;
+			const value =
+				row?.disabledList ??
+				(edit.value !== undefined && setting.definition.normalize
+					? setting.definition.normalize(edit.value)
+					: edit.value);
+			if (value !== undefined) setting.assertWritable(value);
 			if (Object.is(getByPath(target.raw, segments), value)) {
 				return { revision: current.revision, entries: current.entries };
 			}
@@ -1205,8 +1243,13 @@ export class Settings {
 			}
 			const assertCurrent = () => {
 				try {
-					scope.verify();
-					if (load.files.unchanged()) return;
+					if (row) {
+						current.verify();
+						if (row.modulesUnchanged?.() !== false) return;
+					} else {
+						scope.verify();
+						if (load.files.unchanged()) return;
+					}
 				} catch {
 					// The approved directories or observed files can no longer be verified.
 				}
@@ -1226,7 +1269,7 @@ export class Settings {
 		return withFileLock(
 			globalPath,
 			async () => {
-				if (!scope.workspace) return commit();
+				if (!scope.workspace || extension?.apply) return commit();
 				// Global updates can change workspace inheritance and conditionals. Serialize
 				// workspace edits behind the same global lock before taking the project lock.
 				scope.verify();

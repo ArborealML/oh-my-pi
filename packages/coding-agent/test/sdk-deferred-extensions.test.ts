@@ -11,6 +11,8 @@ import {
 	partitionStartupExtensions,
 	recordStartupVerdicts,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/startup-deferral";
+import { createCompanionControls } from "@oh-my-pi/pi-coding-agent/modes/companion-controls";
+import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -82,6 +84,41 @@ describe("startup-deferred extensions", () => {
 			eager: [toolOnly, withShortcut, ...drawing, neverLoaded],
 			deferred: [todoBackend],
 		});
+	});
+
+	it("reports only deferred failure names to the original Companion session", async () => {
+		const file = extension("broken.ts", `throw new Error("never-publish-this")`);
+		const session = await kit.start({
+			model: undefined,
+			disableExtensionDiscovery: undefined,
+			preloadedExtensions: await loadExtensions([], kit.dir.path()),
+			deferredExtensionPaths: [file],
+			rules: [],
+			preloadedCustomToolPaths: [],
+			toolNames: ["read"],
+		});
+		const controls = createCompanionControls(
+			{
+				session,
+				sessionManager: session.sessionManager,
+				compactionQueuedMessages: [],
+			} as unknown as InteractiveMode,
+			{ terminalOnly: () => false },
+		);
+		try {
+			expect(controls.snapshot().loadFailures).toBeUndefined();
+			const warnings: string[] = [];
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "notice" && event.source === "extensions" && event.level === "warning")
+					warnings.push(event.message);
+			});
+			await session.loadDeferredExtensions();
+			unsubscribe();
+			expect(warnings.join("\n")).toContain("never-publish-this");
+			expect(controls.snapshot().loadFailures).toEqual(["broken.ts"]);
+		} finally {
+			controls.dispose();
+		}
 	});
 
 	it("binds a deferred extension into the live session and replays session_start to it alone", async () => {

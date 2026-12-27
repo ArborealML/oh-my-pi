@@ -1,6 +1,7 @@
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as path from "node:path";
-import { replaceFileAtomically } from "../../utils/atomic-file";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { writeFileAtomically } from "../../utils/atomic-file";
 import type { PluginRuntimeConfig } from "./types";
 
 /** Normalizes persisted plugin runtime config across legacy lockfile shapes. */
@@ -11,21 +12,56 @@ export function normalizePluginRuntimeConfig(config: Partial<PluginRuntimeConfig
 	};
 }
 
-/**
- * Write a plugin runtime lockfile readable only by its owner.
- *
- * The lockfile holds plugin settings, and a setting a plugin marks `secret` is
- * a credential the user asked to be masked. The config is staged in a fresh
- * 0600 sibling and renamed over the lockfile, so the credential never lands in
- * an older, wider-mode inode another account may already hold open.
- */
-export async function writePluginRuntimeConfig(lockPath: string, config: PluginRuntimeConfig): Promise<void> {
-	await fs.mkdir(path.dirname(lockPath), { recursive: true });
-	const tmpPath = `${lockPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-	try {
-		await fs.writeFile(tmpPath, JSON.stringify(config, null, 2), { mode: 0o600, flag: "wx" });
-		await replaceFileAtomically(tmpPath, lockPath);
-	} finally {
-		await fs.rm(tmpPath, { force: true }).catch(() => {});
+export interface PluginRuntimeSnapshot {
+	readonly path: string;
+	readonly revision: string | undefined;
+	readonly config: PluginRuntimeConfig;
+}
+
+function runtimeRevision(file: string): string | undefined {
+	const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+	return stat && `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+function assertRuntimeRevision(file: string, revision: string | undefined): void {
+	if (runtimeRevision(file) !== revision) {
+		throw new Error("Plugin settings changed on disk. Reload them and try again.");
 	}
+}
+
+export async function readPluginRuntimeConfig(
+	file: string,
+	expected?: PluginRuntimeSnapshot,
+): Promise<PluginRuntimeSnapshot> {
+	const revision = runtimeRevision(file);
+	if (expected && (expected.path !== file || expected.revision !== revision)) {
+		throw new Error("Plugin settings changed on disk. Reload them and try again.");
+	}
+	const raw: Partial<PluginRuntimeConfig> = revision === undefined ? {} : await Bun.file(file).json();
+	assertRuntimeRevision(file, revision);
+	return { path: file, revision, config: { ...raw, ...normalizePluginRuntimeConfig(raw) } };
+}
+
+/**
+ * Serialize runtime edits with the Companion using the runtime file's lock.
+ * Give the mutator a fresh, detached document. Returning false skips publication.
+ * A panel that already displayed a snapshot must not write over a newer edit.
+ */
+export async function updatePluginRuntimeConfig<T>(
+	file: string,
+	mutate: (config: PluginRuntimeConfig) => T | Promise<T>,
+	expected?: PluginRuntimeSnapshot,
+): Promise<{ snapshot: PluginRuntimeSnapshot; result: T }> {
+	await fs.promises.mkdir(path.dirname(file), { recursive: true });
+	return withFileLock(file, async () => {
+		const snapshot = await readPluginRuntimeConfig(file, expected);
+		const result = await mutate(snapshot.config);
+		if (result === false) return { snapshot, result };
+		// Keep credentials out of the old inode. Check again after staging so an external
+		// replacement that did not take our advisory lock is caught before the rename.
+		await writeFileAtomically(file, JSON.stringify(snapshot.config, null, 2), 0o600, () => {
+			assertRuntimeRevision(file, snapshot.revision);
+		});
+		return { snapshot: { ...snapshot, revision: runtimeRevision(file) }, result };
+	});
 }

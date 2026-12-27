@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
+import { scheduler } from "node:timers/promises";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import {
 	type InstalledPluginSummary,
@@ -12,6 +13,7 @@ import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import * as utils from "@oh-my-pi/pi-utils";
 import {
 	createPluginSettings,
 	type PluginSettingsCallbacks,
@@ -86,7 +88,7 @@ async function withPage(
 				page.key({ id, kind: "press", raw: text ?? "", ...(text === undefined ? {} : { text }) } as KeyEvent),
 			// Let the host's pending loads land until `needle` shows (bounded).
 			until: async needle => {
-				for (let i = 0; i < 50 && !screen().includes(needle); i++) await Promise.resolve();
+				for (let i = 0; i < 50 && !screen().includes(needle); i++) await scheduler.yield();
 				return screen();
 			},
 		});
@@ -110,6 +112,30 @@ function listing(
 }
 
 describe("plugin settings list", () => {
+	it("returns to the saved list when an ordinary plugin edit is stale", async () => {
+		const initial = npm("changed-plugin");
+		const host = listing([npm(initial.name, { enabled: false }), npm("other-installed-plugin")], []);
+		spies.push(spyOn(host.manager, "setEnabled").mockRejectedValue(new Error("Plugin settings changed on disk")));
+		let changes = 0;
+		await withPage(
+			{
+				host,
+				start: { kind: "npm", plugin: initial },
+				callbacks: {
+					onPluginChanged: () => {
+						changes++;
+					},
+				},
+			},
+			async page => {
+				expect(await page.until("Enabled")).toContain("true");
+				page.press("space", " ");
+				expect(await page.until("other-installed-plugin")).toContain("other-installed-plugin");
+				expect(changes).toBe(0);
+			},
+		);
+	});
+
 	it("opens a marketplace entry's detail on Enter", async () => {
 		noRuntime();
 		await withPage({ host: listing([npm("filler")], [marketplace("pick@mkt")]) }, async page => {
@@ -170,6 +196,78 @@ describe("plugin settings list", () => {
 });
 
 describe("marketplace plugin detail", () => {
+	it("saves an unrelated setting in the same panel after disabling a marketplace plugin", async () => {
+		using root = utils.TempDir.createSync("omp-plugin-panel-marketplace-");
+		const lock = root.join("omp-plugins.lock.json");
+		const registry = root.join("installed_plugins.json");
+		const installPath = root.join("cache", "omp-commit");
+		const name = "omp-commit";
+		const release = marketplace(`${name}@market`, { installPath });
+		await Bun.write(registry, JSON.stringify({ version: 2, plugins: { [release.id]: release.entries } }));
+		await Bun.write(
+			lock,
+			JSON.stringify({
+				plugins: { [name]: { enabled: true, enabledFeatures: null, version: "0.4.2" } },
+				settings: { [name]: { mainBranchProtection: true } },
+			}),
+		);
+		await Bun.write(
+			root.join("cache", "omp-commit", "package.json"),
+			JSON.stringify({
+				name,
+				version: "0.4.2",
+				omp: { settings: { mainBranchProtection: { type: "boolean", default: true } } },
+			}),
+		);
+		spies.push(
+			spyOn(utils, "getPluginsDir").mockReturnValue(root.path()),
+			spyOn(utils, "getPluginsLockfile").mockReturnValue(lock),
+			spyOn(utils, "getPluginsPackageJson").mockReturnValue(root.join("package.json")),
+			spyOn(utils, "getPluginsNodeModules").mockReturnValue(root.join("node_modules")),
+			spyOn(utils, "getProjectPluginOverridesPath").mockReturnValue(root.join("plugin-overrides.json")),
+		);
+		const manager = new PluginManager(root.path());
+		const marketplaceManager = new MarketplaceManager({
+			installedRegistryPath: registry,
+			marketplacesRegistryPath: root.join("marketplaces.json"),
+			marketplacesCacheDir: root.join("marketplaces-cache"),
+			pluginsCacheDir: root.join("cache"),
+		});
+		const host: PluginSettingsHost = {
+			manager,
+			createMarketplaceManager: async () => marketplaceManager,
+			parsePluginId: id => ({ name: id.split("@")[0] }),
+		};
+		const toggled = Promise.withResolvers<void>();
+		const settled = Promise.withResolvers<void>();
+		const saveSetting = manager.setPluginSetting.bind(manager);
+		spies.push(
+			spyOn(manager, "setPluginSetting").mockImplementation(async (...args) => {
+				try {
+					await saveSetting(...args);
+				} finally {
+					settled.resolve();
+				}
+			}),
+		);
+		await withPage(
+			{ host, start: { kind: "mkt", plugin: release }, callbacks: { onPluginChanged: () => toggled.resolve() } },
+			async page => {
+				expect(await page.until("mainBranchProtection")).toContain("mainBranchProtection");
+				page.press("space", " ");
+				await toggled.promise;
+				expect(await page.until("mainBranchProtection")).toContain("mainBranchProtection");
+				page.press("down");
+				page.press("space", " ");
+				await settled.promise;
+				expect(await Bun.file(lock).json()).toMatchObject({
+					plugins: { [name]: { enabled: false } },
+					settings: { [name]: { mainBranchProtection: false } },
+				});
+			},
+		);
+	});
+
 	it("exposes the enable toggle and metadata, with home-relative paths shortened to ~", async () => {
 		noRuntime();
 		const home = os.homedir();

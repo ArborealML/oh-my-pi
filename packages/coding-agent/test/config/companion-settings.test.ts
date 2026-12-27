@@ -4,10 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Database } from "bun:sqlite";
 import {
+	buildCompanionExtensionRows,
 	buildCompanionSettingsEntries,
 	type CompanionSettingEntry,
 	validateCompanionSettingsEdit,
 } from "../../src/config/companion-catalog";
+import { bundledRows } from "../../src/config/companion-bundles";
 import { Settings } from "../../src/config/settings";
 import { lookup } from "../../src/config/registry";
 
@@ -113,6 +115,153 @@ function edit(box: Fixture, workspace: boolean, revision: string, value?: boolea
 }
 
 describe.skipIf(!process.getuid)("managed settings CLI", () => {
+	it("gates only the selected installed module, keeps unrelated disables and rejects replaced files", async () => {
+		const box = fixture();
+		const dir = path.join(box.profile, "extensions");
+		fs.mkdirSync(dir);
+		const module = path.join(dir, "review.js");
+		fs.writeFileSync(module, `throw new Error("${CANARY}")`);
+		fs.writeFileSync(box.yaml, `# keep me\ndisabledExtensions: [skill:other]\n`);
+		const id = "module:review";
+		const load = () => request(box, false, '{"workspace":false}\n');
+		const change = (revision: string, value: string) =>
+			request(box, false, JSON.stringify({ workspace: false, edit: { id, value, revision } }) + "\n");
+		const first = snapshot(await load());
+		expect(entry(first, id).options).toEqual(["Disable"]);
+		expect(await change(first.revision, "Enable")).toEqual({ error: "invalid" });
+		fs.renameSync(module, module + ".old");
+		fs.writeFileSync(module, "export default () => {};");
+		expect(await change(first.revision, "Disable")).toEqual({ error: "stale" });
+		const off = snapshot(await change(snapshot(await load()).revision, "Disable"));
+		expect(entry(off, id).options).toEqual(["Enable"]);
+		expect(Bun.YAML.parse(fs.readFileSync(box.yaml, "utf8"))).toEqual({
+			disabledExtensions: ["skill:other", "extension-module:review"],
+		});
+		expect(entry(await change(off.revision, "Enable"), id).options).toEqual(["Disable"]);
+		expect(Bun.YAML.parse(fs.readFileSync(box.yaml, "utf8"))).toEqual({ disabledExtensions: ["skill:other"] });
+		expect(fs.readFileSync(box.yaml, "utf8")).toContain("# keep me");
+	});
+
+	it("rejects a different bundled payload behind the same Install choice", async () => {
+		const box = fixture();
+		const { uid, gid } = fs.statSync(box.profile, { bigint: true });
+		const scope = {
+			profile: box.profile,
+			cwd: box.profile,
+			uid,
+			gid,
+			context: "test",
+			workspace: false,
+			verify() {},
+		};
+		const offer = (source: string, edit?: { revision: string; id: string; value: string }) =>
+			Settings.companionSettings(
+				scope,
+				edit,
+				buildCompanionSettingsEntries,
+				validateCompanionSettingsEdit,
+				inventory => bundledRows(inventory, [{ name: "air", source, description: "AIR" }]),
+			);
+		const original = snapshot(await offer("export default () => 1;"));
+		expect(entry(original, "bundle:air").options).toEqual(["Install"]);
+		const changed = await offer("export default () => 2;", {
+			revision: original.revision,
+			id: "bundle:air",
+			value: "Install",
+		});
+		expect("error" in changed && changed.error).toBe("stale");
+		expect(fs.existsSync(path.join(box.profile, "extensions/air.js"))).toBe(false);
+	});
+
+	it("refuses a switch when a package declares a competing entry point", async () => {
+		const box = fixture();
+		const dir = path.join(box.profile, "extensions");
+		for (const name of ["review", "pkg"]) fs.mkdirSync(path.join(dir, name), { recursive: true });
+		fs.writeFileSync(path.join(dir, "review/index.js"), "");
+		fs.writeFileSync(path.join(dir, "pkg/review.ts"), "");
+		fs.writeFileSync(path.join(dir, "pkg/package.json"), JSON.stringify({ omp: { extensions: ["review.ts"] } }));
+		const list = await request(box, false, '{"workspace":false}\n');
+		expect(entry(list, "module:review").kind).toBe("readonly");
+	});
+
+	it("keeps the competing index when no manifest entry is a string", async () => {
+		const box = fixture();
+		const dir = path.join(box.profile, "extensions");
+		fs.mkdirSync(path.join(dir, "review"), { recursive: true });
+		fs.writeFileSync(path.join(dir, "review.ts"), "");
+		fs.writeFileSync(path.join(dir, "review/index.js"), "");
+		fs.writeFileSync(path.join(dir, "review/package.json"), JSON.stringify({ omp: { extensions: [null] } }));
+		expect(entry(await request(box, false, '{"workspace":false}\n'), "module:review").kind).toBe("readonly");
+	});
+
+	it("does not fall through a linked TypeScript entry point to JavaScript", async () => {
+		const box = fixture();
+		const dir = path.join(box.profile, "extensions/review");
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "index.js"), "");
+		fs.symlinkSync("index.js", path.join(dir, "index.ts"));
+		expect(entry(await request(box, false, '{"workspace":false}\n'), "module:review").kind).toBe("readonly");
+	});
+
+	it("rejects a competing direct module added while staging the enable", async () => {
+		const box = fixture();
+		const dir = path.join(box.profile, "extensions");
+		fs.mkdirSync(path.join(dir, "review"), { recursive: true });
+		fs.writeFileSync(path.join(dir, "review/index.js"), "");
+		const original = "disabledExtensions: [extension-module:review]\n";
+		fs.writeFileSync(box.yaml, original);
+		const { uid, gid } = fs.statSync(box.profile, { bigint: true });
+		const scope = {
+			profile: box.profile,
+			cwd: box.profile,
+			uid,
+			gid,
+			context: "test",
+			workspace: false,
+			verify() {},
+		};
+		const readOrEdit = (edit?: { revision: string; id: string; value: string }) =>
+			Settings.companionSettings(
+				scope,
+				edit,
+				buildCompanionSettingsEntries,
+				validateCompanionSettingsEdit,
+				buildCompanionExtensionRows,
+			);
+		const list = snapshot(await readOrEdit());
+		expect(entry(list, "module:review").options).toEqual(["Enable"]);
+		const chmod = fs.promises.chmod;
+		const hook = spyOn(fs.promises, "chmod").mockImplementation(async (file, mode) => {
+			await chmod(file, mode);
+			if (typeof file === "string" && file.startsWith(`${box.yaml}.`) && file.endsWith(".tmp"))
+				fs.writeFileSync(path.join(dir, "review.ts"), "");
+		});
+		try {
+			const result = await readOrEdit({ revision: list.revision, id: "module:review", value: "Enable" });
+			expect(fs.existsSync(path.join(dir, "review.ts"))).toBe(true);
+			expect("error" in result && result.error).toBe("stale");
+			expect(fs.readFileSync(box.yaml, "utf8")).toBe(original);
+		} finally {
+			hook.mockRestore();
+		}
+	});
+
+	it("does not grant a global switch for links, explicit enables or project code", async () => {
+		const box = fixture();
+		const dir = path.join(box.profile, "extensions");
+		fs.mkdirSync(dir);
+		fs.writeFileSync(path.join(dir, "review.js"), "");
+		fs.symlinkSync(path.join(box.home, CANARY), path.join(dir, "linked.ts"));
+		fs.writeFileSync(box.yaml, "enabledExtensions: [extension-module:review]\n");
+		const list = await request(box, false, '{"workspace":false}\n');
+		expect(entry(list, "module:review").kind).toBe("readonly");
+		expect(entry(list, "module:linked").kind).toBe("readonly");
+		fs.mkdirSync(path.join(box.projectDir, "extensions"), { recursive: true });
+		fs.writeFileSync(path.join(box.projectDir, "extensions", "project.js"), "");
+		const project = await request(box, true, '{"workspace":true}\n');
+		expect(entry(project, "module:project")).toMatchObject({ kind: "readonly", source: "project" });
+	});
+
 	it("projects safe values before sessions exist and does not mutate the profile on read", async () => {
 		const box = fixture();
 		const config =

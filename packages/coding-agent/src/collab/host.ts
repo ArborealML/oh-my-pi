@@ -897,6 +897,8 @@ export class CollabHost {
 
 	/** Broadcast one session event, bounded and serialized exactly once. */
 	#broadcastEvent(event: AgentSessionEvent): void {
+		// Startup diagnostics can contain local paths and raw exception text.
+		if (event.type === "notice" && event.source === "extensions") return;
 		if (event.type === "message_start") this.#messageSeq++;
 		if (!this.#broadcastAllowed()) return;
 		const frame = encodeEventFrame(serializeReplicatedEvent(event).json);

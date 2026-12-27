@@ -873,7 +873,7 @@ export interface InteractiveModeContext {
 	showError(message: string): void;
 	showPinnedError(message: string, actions?: readonly ErrorBannerAction[]): void;
 	clearPinnedError(): void;
-	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void;
+	showWarning(message: string, options?: { hideWithToolActivity?: boolean; terminalOnly?: boolean }): void;
 	/** The provider's `active-notice` line when the viewed session moves onto a new model of that provider. */
 	showActiveModelNotice(): void;
 	/** Refresh the composer's mode chips and pending model-switch compaction indicator. */

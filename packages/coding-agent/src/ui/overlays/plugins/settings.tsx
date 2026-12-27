@@ -529,7 +529,13 @@ export function createPluginSettings(
 			loading: true,
 		});
 		npmPlugin = plugin;
-		const config = await configItems(plugin, host);
+		let config: DetailItem[];
+		try {
+			config = await configItems(plugin, host);
+		} catch {
+			if (run === generation) await showList();
+			return;
+		}
 		if (run !== generation) return;
 		const all = [...items, ...config];
 		view.set({
@@ -595,29 +601,61 @@ export function createPluginSettings(
 		};
 	};
 
-	const showMarketplace = async (summary: InstalledPluginSummary): Promise<void> => {
+	const showMarketplace = async (summary: InstalledPluginSummary, refreshRuntime = false): Promise<void> => {
 		const run = ++generation;
 		marketplacePlugin = summary;
 		runtimePlugin = undefined;
-		view.set(marketplaceDetail(summary, []));
+		if (!refreshRuntime) view.set(marketplaceDetail(summary, []));
 		const entry = summary.entries[0];
-		if (!entry) return;
-		const name = host.parsePluginId(summary.id)?.name ?? summary.id;
-		try {
-			const runtime = await host.manager.getPlugin(name, { path: entry.installPath });
-			if (!runtime) return;
-			const config = await configItems(runtime, host);
-			if (run !== generation) return;
-			runtimePlugin = runtime;
-			const current = detailOf();
-			view.set({ ...marketplaceDetail(marketplacePlugin, config), selected: current?.selected ?? "__enabled__" });
-		} catch {
-			// The panel stays usable without the runtime settings.
+		let runtime: InstalledPlugin | undefined;
+		let config: DetailItem[] = [];
+		if (entry) {
+			const name = host.parsePluginId(summary.id)?.name ?? summary.id;
+			try {
+				runtime = await host.manager.getPlugin(name, { path: entry.installPath, refreshRuntime });
+				if (runtime) config = await configItems(runtime, host);
+			} catch {
+				runtime = undefined;
+			}
 		}
+		if (run !== generation) return;
+		runtimePlugin = runtime;
+		if (refreshRuntime || config.length > 0) {
+			const selected = detailOf()?.selected ?? "__enabled__";
+			view.set({ ...marketplaceDetail(summary, config), selected });
+		}
+	};
+
+	const saveChange = (save: Promise<void>): void => {
+		const run = generation;
+		void save.then(changed, () => {
+			// A rejected edit did not change the saved settings. Discard the optimistic detail
+			// and reload the installed list, unless the user has already navigated away.
+			if (run === generation) return showList();
+		});
 	};
 
 	/** A toggle row set to `on`: the plugin, a feature or a boolean setting. */
 	const applyToggle = (detail: Detail, item: DetailItem, on: boolean): void => {
+		if (detail.kind === "mkt" && marketplacePlugin && item.id === "__enabled__") {
+			const summary = marketplacePlugin;
+			const run = ++generation;
+			// The marketplace manager writes the same runtime file independently. Do not
+			// accept settings edits until this detail has loaded the new runtime snapshot.
+			setDetail({ items: [], editor: null, loading: true });
+			saveChange(
+				host.createMarketplaceManager().then(async manager => {
+					await manager.setPluginEnabled(summary.id, on, summary.scope);
+					if (run === generation) {
+						await showMarketplace(
+							{ ...summary, entries: summary.entries.map(entry => ({ ...entry, enabled: on })) },
+							true,
+						);
+					}
+				}),
+			);
+			return;
+		}
 		const items = detail.items.map(candidate =>
 			candidate.id === item.id ? { ...candidate, value: on ? "true" : "false" } : candidate,
 		);
@@ -626,35 +664,26 @@ export function createPluginSettings(
 			const plugin = npmPlugin;
 			if (item.id === "__enabled__") {
 				npmPlugin = { ...plugin, enabled: on };
-				void host.manager.setEnabled(plugin.name, on).then(changed);
+				saveChange(host.manager.setEnabled(plugin.name, on));
 			} else if (item.id.startsWith("feature:")) {
 				const feature = item.id.slice(8);
 				const next = new Set(plugin.enabledFeatures ?? []);
 				if (on) next.add(feature);
 				else next.delete(feature);
 				npmPlugin = { ...plugin, enabledFeatures: [...next] };
-				void (async () => {
-					const current = new Set((await host.manager.getEnabledFeatures(plugin.name)) ?? []);
-					if (on) current.add(feature);
-					else current.delete(feature);
-					await host.manager.setEnabledFeatures(plugin.name, [...current]);
-					await callbacks.onPluginChanged();
-				})();
-			} else if (item.key) void host.manager.setPluginSetting(plugin.name, item.key, on).then(changed);
+				saveChange(
+					(async () => {
+						const current = new Set((await host.manager.getEnabledFeatures(plugin.name)) ?? []);
+						if (on) current.add(feature);
+						else current.delete(feature);
+						await host.manager.setEnabledFeatures(plugin.name, [...current]);
+					})(),
+				);
+			} else if (item.key) saveChange(host.manager.setPluginSetting(plugin.name, item.key, on));
 			return;
 		}
-		if (detail.kind === "mkt" && marketplacePlugin) {
-			const summary = marketplacePlugin;
-			if (item.id === "__enabled__") {
-				marketplacePlugin = { ...summary, entries: summary.entries.map(entry => ({ ...entry, enabled: on })) };
-				void host
-					.createMarketplaceManager()
-					.then(manager => manager.setPluginEnabled(summary.id, on, summary.scope))
-					.then(changed)
-					.catch(() => {});
-			} else if (item.key && runtimePlugin)
-				void host.manager.setPluginSetting(runtimePlugin.name, item.key, on).then(changed);
-		}
+		if (detail.kind === "mkt" && item.key && runtimePlugin)
+			saveChange(host.manager.setPluginSetting(runtimePlugin.name, item.key, on));
 	};
 
 	/** A config value picked or typed: stored, shown, the editor closed. */
@@ -664,7 +693,7 @@ export function createPluginSettings(
 		setDetail({ items, editor: null, selected: item.id });
 		const parsed = schema.type === "number" ? Number(value) : value;
 		const name = detail.kind === "npm" ? npmPlugin?.name : runtimePlugin?.name;
-		if (name) void host.manager.setPluginSetting(name, item.key!, parsed).then(changed);
+		if (name) saveChange(host.manager.setPluginSetting(name, item.key!, parsed));
 	};
 
 	/** ⏎/␣ (or a native activate) on a detail row: toggles flip, other rows open their editor. */

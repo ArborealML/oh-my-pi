@@ -80,6 +80,17 @@ describe("collab host with no joined guest", () => {
 		expect(h.sent()).toEqual(expect.arrayContaining(["event", "entry"]));
 	});
 
+	it("keeps extension load diagnostics local while mirroring other warnings to a joined guest", async () => {
+		const h = await quietHost();
+		h.hello(1);
+		h.emit({ type: "notice", level: "warning", source: "extensions", message: "broken.ts: never-publish-this" });
+		h.emit({ type: "notice", level: "warning", source: "tools", message: "visible-warning" });
+		const frames = JSON.stringify(h.send.mock.calls);
+		expect(frames).toContain("visible-warning");
+		expect(frames).not.toContain("never-publish-this");
+		expect(frames).not.toContain("broken.ts");
+	});
+
 	it("re-sends a state that matches the last one sent before the room emptied", async () => {
 		const h = await quietHost();
 		vi.useFakeTimers();

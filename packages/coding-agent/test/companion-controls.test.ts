@@ -7,6 +7,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import type { CollabGuestLink } from "../src/collab/guest";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { trackStartupFailures } from "../src/extensibility/extensions/load-errors";
 import { InternalUrlRouter, sessionLocalProtocolOptions } from "../src/internal-urls";
 import { CompanionAgentChat } from "../src/modes/companion-bridge";
 import { type CompanionControls, createCompanionControls } from "../src/modes/companion-controls";
@@ -47,16 +48,24 @@ function queueRows(texts: readonly string[]) {
 }
 
 function fixture(
-	options: { guest?: CollabGuestLink; bridgeToken?: string; imageInput?: boolean; fileInput?: boolean } = {},
+	options: {
+		guest?: CollabGuestLink;
+		bridgeToken?: string;
+		imageInput?: boolean;
+		fileInput?: boolean;
+		loadFailures?: string[];
+	} = {},
 ) {
 	const manager = {
 		getSessionId: () => "current-root",
 		getSessionFile: () => undefined,
+		getCwd: () => "/original",
 		branchNavigationRevision: 0,
 	};
 	const mode = {
 		sessionManager: manager,
 		session: {
+			sessionManager: manager,
 			model: { provider: "test", id: "default", input: ["text", "image"] as ("text" | "image")[] },
 			transcriptEpoch: 0,
 			isRunActive: false,
@@ -69,6 +78,11 @@ function fixture(
 		updatePendingMessagesDisplay: () => {},
 		collabGuest: options.guest,
 	};
+	if (options.loadFailures)
+		trackStartupFailures(
+			mode.session,
+			options.loadFailures.map(path => ({ path, error: "private" })),
+		);
 	const controls = createCompanionControls(mode as unknown as InteractiveMode, {
 		terminalOnly: () => false,
 		bridgeToken: options.bridgeToken,
@@ -162,6 +176,22 @@ it("advertises file uploads on text-only models and withholds uploads from Colla
 		expect(state.images).toBeUndefined();
 		expect(state.files).toBeUndefined();
 	}
+});
+
+it("masks failed extension names and omits host diagnostics from guest views", () => {
+	const options = { bridgeToken: "sensitive", loadFailures: ["local.js", "sensitive.ts"] };
+	expect(fixture(options).controls.snapshot().loadFailures).toEqual(["local.js", "[redacted].ts"]);
+	expect(fixture({ ...options, guest: {} as CollabGuestLink }).controls.snapshot().loadFailures).toBeUndefined();
+});
+
+it("keeps startup failures with the original session and workspace", () => {
+	const { manager, controls } = fixture({ loadFailures: ["local.js"] });
+	expect(controls.snapshot().loadFailures).toEqual(["local.js"]);
+	manager.getSessionId = () => "another";
+	expect(controls.snapshot().loadFailures).toBeUndefined();
+	manager.getSessionId = () => "current-root";
+	manager.getCwd = () => "/another";
+	expect(controls.snapshot().loadFailures).toBeUndefined();
 });
 
 it("does not expose or change models from a Collab guest", async () => {

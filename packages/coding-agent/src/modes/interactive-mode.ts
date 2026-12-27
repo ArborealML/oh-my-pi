@@ -7862,9 +7862,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.shell.dock.slot("errorBanner").set(undefined);
 	}
 
-	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void {
+	showWarning(message: string, options?: { hideWithToolActivity?: boolean; terminalOnly?: boolean }): void {
 		this.#uiHelpers.showWarning(message, options);
-		this.#companion?.notice(message);
+		if (options?.terminalOnly) this.#companion?.changed();
+		else this.#companion?.notice(message);
 	}
 
 	showActiveModelNotice(): void {

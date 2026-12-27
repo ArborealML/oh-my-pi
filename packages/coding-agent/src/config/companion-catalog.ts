@@ -10,6 +10,11 @@ import { cfgDefaultThinkingLevel, cfgRetryUsageAwareFallback, resetWindowSetting
 import { orderedSettings } from "./all-settings";
 import { all, type AnySetting, lookup } from "./registry";
 import type { SettingTab } from "./settings-defs";
+import { bundledExtensions } from "../extensibility/extensions/bundled";
+import { bundledRows } from "./companion-bundles";
+import { moduleRows } from "./companion-modules";
+import { pluginRows } from "./companion-plugins";
+import type { ExtensionInventory, ExtensionRow } from "./companion-extension-types";
 
 export type CompanionSettingValue = boolean | number | string;
 
@@ -32,7 +37,7 @@ export interface CompanionSettingEntry {
 	group: string;
 	label: string;
 	description: string;
-	kind: ScalarKind | "readonly";
+	kind: ScalarKind | "action" | "readonly";
 	value?: CompanionSettingValue;
 	saved?: CompanionSettingValue;
 	inherited?: CompanionSettingValue;
@@ -319,6 +324,36 @@ function project(
 	if (showSaved) entry.saved = saved;
 	if (isSafeValue(setting, choices, inherited)) entry.inherited = inherited;
 	return entry;
+}
+
+/** A damaged plugin store must not block access to unrelated OMP preferences. */
+export function buildCompanionExtensionRows(inventory: ExtensionInventory): ExtensionRow[] {
+	const rows: ExtensionRow[] = [];
+	function add(group: string, collect: () => ExtensionRow[]): void {
+		try {
+			const items = collect();
+			if (items.length > 512 || Buffer.byteLength(JSON.stringify(items.map(item => item.entry))) > 384 * 1024) {
+				throw new Error("Extension inventory too large");
+			}
+			rows.push(...items);
+		} catch {
+			rows.push({
+				entry: {
+					id: `extension-inventory:${group}`,
+					label: group,
+					group: "Extensions",
+					kind: "readonly",
+					source: "unavailable",
+					description: "OMP could not read this extension inventory safely.",
+					reason: "Check the installation on the host.",
+				},
+			});
+		}
+	}
+	if (!inventory.scope.workspace) add("Bundled", () => bundledRows(inventory, bundledExtensions));
+	add("Modules", () => moduleRows(inventory));
+	add("Plugins", () => pluginRows(inventory));
+	return rows;
 }
 
 /** Include settings that cannot be shared or edited as searchable metadata, without loading extension code. */

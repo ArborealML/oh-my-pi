@@ -12,6 +12,7 @@
 - Answer questions with screenshots and diagrams in OMP Companion, including questions from terminals running in tmux. Password forms stay on the host.
 - See each subagent’s own model, effort, context usage, current work and checklist in its Companion chat when available.
 - Search OMP settings from a paired Companion device without starting a chat. Edit server defaults or workspace overrides, check the active source and reset saved values.
+- Manage bundled extensions and supported plugin settings from a paired Companion device. Review startup failures, enable or disable modules, and roll back a managed update without replacing your configuration.
 - Use slash commands from OMP Companion while a turn runs. OMP applies the same command handlers and input hooks as the terminal. Ask a side question with `/btw` or `?` and read the answer separately.
 - Read side answers as they stream and follow up in OMP Companion without sending the question to the main agent.
 - Clone an idle OMP conversation into a separate Companion pane without stopping the original session.

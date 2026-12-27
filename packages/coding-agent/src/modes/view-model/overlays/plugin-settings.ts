@@ -40,7 +40,7 @@ export interface InstalledPluginSummary {
 /** Runtime plugin manager capabilities required by the settings UI. */
 export interface PluginSettingsManager {
 	list(): Promise<InstalledPlugin[]>;
-	getPlugin(name: string, options?: { path?: string }): Promise<InstalledPlugin | undefined>;
+	getPlugin(name: string, options?: { path?: string; refreshRuntime?: boolean }): Promise<InstalledPlugin | undefined>;
 	getPluginSettings(name: string): Promise<Record<string, unknown>>;
 	setEnabled(name: string, enabled: boolean): Promise<void>;
 	getEnabledFeatures(name: string): Promise<string[] | null>;

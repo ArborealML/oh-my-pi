@@ -2367,7 +2367,8 @@ export class EventController {
 		if (event.level === "error") {
 			this.ctx.showError(message);
 		} else if (event.level === "warning") {
-			this.ctx.showWarning(message);
+			if (event.source === "extensions") this.ctx.showWarning(message, { terminalOnly: true });
+			else this.ctx.showWarning(message);
 		} else {
 			this.ctx.showStatus(message, noticeFeedback(event.source));
 		}
