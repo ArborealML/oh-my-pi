@@ -14,6 +14,7 @@
 - Search OMP settings from a paired Companion device without starting a chat. Edit server defaults or workspace overrides, check the active source and reset saved values.
 - Manage bundled extensions and supported plugin settings from a paired Companion device. Review startup failures, enable or disable modules, and roll back a managed update without replacing your configuration.
 - Review recorded file changes in Companion’s Explorer. See what a tool changed separately from other edits in the working tree.
+- Jump from a Companion to-do to the point where it was added, started or completed. The model can record when it resumes work and link a delegated item to its subagent chat.
 - Use slash commands from OMP Companion while a turn runs. OMP applies the same command handlers and input hooks as the terminal. Ask a side question with `/btw` or `?` and read the answer separately.
 - Read side answers as they stream and follow up in OMP Companion without sending the question to the main agent.
 - Clone an idle OMP conversation into a separate Companion pane without stopping the original session.

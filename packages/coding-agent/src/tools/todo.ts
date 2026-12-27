@@ -4,6 +4,7 @@ import {
 	type TodoItem,
 	type TodoPhase,
 	type TodoCompletionTransition,
+	isClosedTodo,
 	type TodoToolDetails,
 	todoTaskTargets,
 } from "./details/todo";
@@ -501,6 +502,10 @@ function applyEntry(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string
 			}
 			const hit = resolveTaskOrError(phases, contents[0], errors);
 			if (!hit) return phases;
+			if (isClosedTodo(hit.task)) {
+				errors.push(`Cannot start ${JSON.stringify(hit.task.content)}: the todo is completed or dropped.`);
+				return phases;
+			}
 			for (const phase of phases) {
 				for (const candidate of phase.tasks) {
 					if (candidate.status === "in_progress" && candidate !== hit.task) {

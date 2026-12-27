@@ -24,6 +24,7 @@ import { CURRENT_SESSION_VERSION, type SessionEntry } from "../src/session/sessi
 import { SessionManager } from "../src/session/session-manager";
 import { SHAKE_DELTA_TYPE } from "../src/session/shake-delta";
 import type { TodoPhase } from "../src/tools/details/todo";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../src/tools/todo";
 import { Shell, type OverlayProjection } from "../src/ui/shell/shell";
 import { initTheme } from "../src/ui/theme/service";
 import { messageTexts, useSessionHarness } from "./helpers/agent-session-8";
@@ -59,9 +60,22 @@ interface StateFrame {
 			role: string;
 			text: string;
 			reasoningText?: string;
-			tool?: { id: string; name: string; failed?: boolean; target?: string; intent?: string };
+			tool?: {
+				id: string;
+				name: string;
+				failed?: boolean;
+				target?: string;
+				intent?: string;
+				todoOp?: string;
+				started?: string;
+			};
 		}[];
-		todos?: TodoPhase[];
+		todos?: {
+			name: string;
+			tasks: (TodoPhase["tasks"][number] & {
+				links?: { registered?: string; starts?: string[]; completed?: string; agents?: string[] };
+			})[];
+		}[];
 		controls?: ControlState;
 	};
 }
@@ -102,6 +116,7 @@ function link(
 	submit: (text: string, id: string, images?: ImageContent[], files?: readonly CompanionFile[]) => Promise<void>,
 	options: {
 		todos?: () => TodoPhase[];
+		history?: () => readonly AgentMessage[];
 		receipts?: CompanionReceipts;
 		activity?: () => string | undefined;
 		journalRevision?: () => Promise<string | undefined>;
@@ -503,6 +518,273 @@ it("receipts an idle managed shutdown, but rejects stale, busy, and ordinary ses
 	} finally {
 		connection.close();
 	}
+});
+
+function linkedTodoResult(id: string, details: unknown, toolName = "todo", isError = false) {
+	return {
+		role: "toolResult" as const,
+		toolCallId: id,
+		toolName,
+		content: [{ type: "text" as const, text: "Tool output" }],
+		details,
+		isError,
+		timestamp: 100,
+	};
+}
+
+it("links root todos to committed history, including repeated explicit starts outside the latest page", async () => {
+	const content = "Check MASKED_WORK";
+	const phase = "Review";
+	const list = (status: TodoPhase["tasks"][number]["status"]): TodoPhase[] => [
+		{
+			name: phase,
+			tasks: [
+				{ content, status },
+				{ content: "Roll out", status: status === "completed" ? "in_progress" : "pending" },
+			],
+		},
+	];
+	const active = list("in_progress");
+	const completed = list("completed");
+	const assignment = { phase, content, agentId: "raw-child-ref" };
+	const journal: SessionEntry[] = [];
+	const transcript: AgentMessage[] = [];
+	const add = (message: AgentMessage) => {
+		journal.push({
+			type: "message",
+			id: `entry-${journal.length}`,
+			parentId: journal.at(-1)?.id ?? null,
+			timestamp: new Date(100).toISOString(),
+			message,
+		});
+		transcript.push(message);
+	};
+	add(linkedTodoResult("register", { op: "init", phases: active }));
+	add(linkedTodoResult("start-1", { op: "start", phases: active }));
+	add(linkedTodoResult("start-2", { op: "start", phases: active }));
+	add(linkedTodoResult("duplicated", { op: "start", phases: active }));
+	add(linkedTodoResult("duplicated", {}, "read"));
+	add(linkedTodoResult("start-failed", { op: "start", phases: active }, "todo", true));
+	add(linkedTodoResult("start-refused", { op: "start", phases: active, uncommitted: "refused" }));
+	add(linkedTodoResult("view", { op: "view", phases: [] }));
+	add(
+		linkedTodoResult(
+			"assign",
+			{ todoAssignments: [assignment, { ...assignment, content: "Roll", agentId: "raw-imprecise-child" }] },
+			"task",
+		),
+	);
+	add(
+		linkedTodoResult(
+			"assign-failed",
+			{ todoAssignments: [{ ...assignment, agentId: "raw-failed-child" }] },
+			"task",
+			true,
+		),
+	);
+	add(linkedTodoResult("completed", { op: "done", phases: completed, completedTasks: [{ phase, content }] }));
+	for (let index = 0; index < 200; index++) {
+		add({ role: "user", content: `Prompt ${index}`, timestamp: index });
+	}
+	let phases = completed;
+	let reads = 0;
+	const connection = link(async () => {}, {
+		todos: () => phases,
+		history: () => {
+			reads++;
+			return transcript;
+		},
+		mask: text => text.replaceAll("MASKED_WORK", "[masked]"),
+		controls: {
+			snapshot: () => ({
+				running: false,
+				queue: [],
+				agents: [
+					{
+						id: "opaque-child",
+						label: "Reviewer",
+						status: "parked",
+						canMessage: true,
+						canStop: false,
+						canRevive: true,
+					},
+				],
+			}),
+			todoBranch: () => journal,
+			todoAgentIdentity: id => `opaque-${id === assignment.agentId ? "child" : "wrong"}`,
+			async execute() {},
+			dispose() {},
+		},
+	});
+	try {
+		connection.session.messages = [
+			...transcript,
+			linkedTodoResult("start-uncommitted", { op: "start", phases: active }),
+		];
+		const { state } = await connection.next("state");
+		expect(state.todos?.[0]?.tasks).toEqual([
+			{
+				content: "Check [masked]",
+				status: "completed",
+				links: {
+					registered: "register",
+					starts: ["start-1", "start-2"],
+					completed: "completed",
+					agents: ["opaque-child"],
+				},
+			},
+			{ content: "Roll out", status: "in_progress", links: { registered: "register" } },
+		]);
+		expect(JSON.stringify(state)).not.toMatch(/raw-child-ref|opaque-wrong|start-uncommitted/);
+		const originalReads = reads;
+		connection.session.partial = assistantMessage([{ type: "text", text: "Working" }]);
+		connection.bridge.changed();
+		await connection.next("stream", frame => frame.stream === "Working");
+		expect(reads).toBe(originalReads);
+
+		connection.send({
+			type: "history",
+			id: "first",
+			request: "todo-history",
+			branch: state.branch,
+			before: state.history.before,
+		});
+		const older = await connection.next("history");
+		expect(
+			older.messages.flatMap(row => (row.tool?.todoOp ? [[row.tool.id, row.tool.todoOp, row.tool.started]] : [])),
+		).toEqual([
+			["register", "init", undefined],
+			["start-1", "start", "Check [masked]"],
+			["start-2", "start", "Check [masked]"],
+			["duplicated", "start", "Check [masked]"],
+			["completed", "done", undefined],
+		]);
+
+		// A terminal edit can remove and recreate the label without a transcript row.
+		for (const next of [[], completed]) {
+			journal.push({
+				type: "custom",
+				id: `entry-${journal.length}`,
+				parentId: journal.at(-1)?.id ?? null,
+				timestamp: new Date(100).toISOString(),
+				customType: USER_TODO_EDIT_CUSTOM_TYPE,
+				data: { phases: next },
+			});
+		}
+		connection.bridge.changed();
+		const edited = await connection.next("state");
+		expect(edited.state.todos?.[0]?.tasks[0]?.links).toBeUndefined();
+
+		phases = [...completed, { name: "New", tasks: [{ content: "New item", status: "pending" }] }];
+		add(linkedTodoResult("fresh-append", { op: "append", phases }));
+		connection.session.messages = [...transcript];
+		connection.bridge.changed();
+		const appended = await connection.next("state");
+		expect(appended.state.todos?.[1]?.tasks[0]?.links).toEqual({ registered: "fresh-append" });
+		add(linkedTodoResult("reset", { op: "init", phases: active }));
+		phases = active;
+		connection.session.messages = [...transcript];
+		connection.bridge.changed();
+		const replaced = await connection.next("state");
+		expect(replaced.state.todos?.[0]?.tasks[0]?.links).toEqual({ registered: "reset" });
+	} finally {
+		connection.close();
+	}
+});
+
+it("keeps successful siblings of a failed task batch and resolves nested assignments only on the parent", async () => {
+	const phases: TodoPhase[] = [{ name: "Build", tasks: [{ content: "Ship", status: "in_progress" }] }];
+	const messages = [
+		linkedTodoResult("init", { op: "init", phases }),
+		linkedTodoResult(
+			"batch",
+			{
+				results: [
+					{ id: "ok", exitCode: 0 },
+					{ id: "failed", exitCode: 1 },
+				],
+				todoAssignments: [{ phase: "Build", content: "Ship", agentId: "ok" }],
+			},
+			"task",
+			true,
+		),
+		linkedTodoResult(
+			"mixed",
+			{
+				results: [],
+				progress: [{ id: "background", status: "running" }],
+				todoAssignments: [{ phase: "Build", content: "Ship", agentId: "background" }],
+			},
+			"task",
+			true,
+		),
+	];
+	const source = { messages, partial: null, details: { todos: phases }, mask: (s: string) => s };
+	const worker = new CompanionAgentChat();
+	const parent = new CompanionAgentChat();
+	let active = true;
+	const lookup = (id: string, time: number, call: string) =>
+		active && time === 100 && ((id === "ok" && call === "batch") || (id === "background" && call === "mixed"))
+			? `target-${call}`
+			: undefined;
+	const remote = {
+		remote: async (query: { version: string }) => worker.read(query, source, undefined, true),
+		mask: source.mask,
+		todoAgentIdentity: lookup,
+	};
+	const local = new CompanionAgentChat().read({ version: "" }, { ...source, todoAgentIdentity: lookup });
+	const first = await parent.readRemote({ version: "" }, remote, "token");
+	active = false;
+	const replaced = await parent.readRemote({ version: first.version }, remote, "token");
+	for (const page of [first, local]) {
+		expect(page.details?.todos?.[0]?.tasks[0]?.links?.agents).toEqual(["target-batch", "target-mixed"]);
+		expect(JSON.stringify(page)).not.toContain("background");
+	}
+	expect(replaced.details?.todos?.[0]?.tasks[0]?.links).toEqual({ registered: "init" });
+});
+
+it("preserves child todo jumps and timeline labels on remote earlier pages with both masks", async () => {
+	const phases: TodoPhase[] = [
+		{ name: "Review", tasks: [{ content: "Check CHILD_SECRET PARENT_SECRET", status: "in_progress" }] },
+	];
+	const source = {
+		messages: [
+			linkedTodoResult("registration", { op: "init", phases }),
+			linkedTodoResult("CHILD_SECRET-id", { op: "start", phases }),
+			linkedTodoResult("PARENT_SECRET-id", { op: "start", phases }),
+			linkedTodoResult("visible-start", { op: "start", phases }),
+			...Array.from({ length: 200 }, (_, index): AgentMessage => ({
+				role: "user",
+				content: `Prompt ${index}`,
+				timestamp: index,
+			})),
+		],
+		partial: null,
+		details: { todos: phases },
+		mask: (text: string) => text.replaceAll("CHILD_SECRET", "[child]"),
+	};
+	const worker = new CompanionAgentChat();
+	const parent = new CompanionAgentChat();
+	const secondMask = (text: string) => text.replaceAll("PARENT_SECRET", "[parent]");
+	const remote = {
+		remote: async (query: { version: string }) => worker.read(query, source, undefined, true),
+		mask: secondMask,
+	};
+	const latest = await parent.readRemote({ version: "" }, remote, "bridge-token");
+	expect(latest.details?.todos?.[0]?.tasks[0]).toEqual({
+		content: "Check [child] [parent]",
+		status: "in_progress",
+		links: { registered: "registration", starts: ["visible-start"] },
+	});
+	expect(latest.before).toBeDefined();
+	const older = await parent.readRemote({ version: latest.version, before: latest.before }, remote, "bridge-token");
+	expect(older.messages?.map(row => row.tool?.todoOp)).toEqual(["init", "start", "start", "start"]);
+	expect(older.messages?.filter(row => row.tool?.started).map(row => [row.tool?.id, row.tool?.started])).toEqual([
+		["", "Check [child] [parent]"],
+		["", "Check [child] [parent]"],
+		["visible-start", "Check [child] [parent]"],
+	]);
+	expect(JSON.stringify([latest, older])).not.toMatch(/CHILD_SECRET|PARENT_SECRET/);
 });
 
 it("updates child details on unchanged pages and applies worker and parent masking before display", async () => {

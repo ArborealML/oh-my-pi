@@ -84,6 +84,8 @@ export interface TaskItem {
 	model?: string;
 	/** Inline instructions; exactly one of task or steps is required. */
 	task?: string;
+	/** Exact text of the open todo delegated to this spawn. */
+	todo?: string;
 	/** Ordered stages sent instead of `task` (`task.steps`), each once the child delivered the previous (several share a prompt past four). */
 	steps?: string[];
 	/** How open-ended the work is; required by the schema and the child's sole `auto` thinking classification input. */
@@ -117,6 +119,8 @@ export interface TaskParams {
 	model?: string;
 	/** The work (flat form). */
 	task?: string;
+	/** The delegated todo (flat form); see {@link TaskItem.todo}. */
+	todo?: string;
 	/** Ordered stages (flat form); see {@link TaskItem.steps}. */
 	steps?: string[];
 	/** How open-ended the work is (flat form); see {@link TaskItem.solutionSpace}. */
@@ -399,11 +403,19 @@ export interface SingleResult {
 	handedOffJobs?: HandedOffJob[];
 }
 
-/** Tool details for TUI rendering */
+/** A todo delegated to a child, keyed by the child's registry ID, not its job ID. */
+export interface TaskTodoAssignment {
+	phase: string;
+	content: string;
+	agentId: string;
+}
+
+/** Tool details for TUI rendering and persisted consumers. */
 export interface TaskToolDetails {
 	projectAgentsDir: string | null;
 	results: SingleResult[];
 	totalDurationMs: number;
+	todoAssignments?: TaskTodoAssignment[];
 	/** Aggregated usage across all subagents. */
 	usage?: Usage;
 	outputPaths?: string[];

@@ -41,6 +41,9 @@ BLOCKING agents return inline.
 - `task`: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
   - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
 {% endif %}
+- `todo`: optional{% if batchEnabled %}, inside each `tasks[]` item{% endif %}. If the agent will work on a todo, give its exact text from the current list.
+  - The text must name one pending or in-progress todo. Do not use a number, a phase name, or a summary.
+  - This links the agent to the todo. It does not change the todo's status.
 - `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{% if structured %} `outputSchema` overrides agent/session schemas.{% endif %}
 - `solutionSpace`: how open-ended the child's problem is: fix or design given, or which causes or designs remain open.
   - Volume of work does not widen it; NEVER mention sibling agents or coordination.

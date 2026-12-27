@@ -2,7 +2,7 @@
 // task.maxConcurrency spawn semaphore. Param validation lives in task-schema.test.ts.
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentToolContext, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { snapshotJobs } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -19,6 +19,7 @@ import { cfgTaskAgentModelOverrides, cfgTaskMaxConcurrency } from "@oh-my-pi/pi-
 import type { AgentProgress, SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -179,6 +180,7 @@ describe("task spawn routing", () => {
 		const result = await tool.execute("tc-spawn", { agent: "task", name: "Spawnling", task: "Do the thing." });
 		const text = result.content.find(part => part.type === "text")?.text ?? "";
 		const jobId = result.details!.async!.jobId;
+		expect(result.details?.todoAssignments).toBeUndefined();
 		expect(text).toContain("Spawned agent `Spawnling`");
 		expect(text).toContain(`job \`${jobId}\``);
 		const job = manager.getJob(jobId)!;
@@ -192,6 +194,85 @@ describe("task spawn routing", () => {
 		expect(job.status).toBe("completed");
 		expect(job.resultText).toContain("history://Spawnling");
 		expect(runs.spy.mock.calls.map(([options]) => options.modelOverride)).toEqual([["openai/gpt-4.1-mini"]]);
+	});
+
+	it("links a newly registered pending todo to the child ID, not a colliding job ID", async () => {
+		const runs = mockRuns();
+		let phases: TodoPhase[] = [];
+		const { manager, tool } = await setup({ "task.batch": false }, { getTodoPhases: () => phases });
+		const otherJobId = manager.register("bash", "Worker", async () => "done", { id: "Worker" });
+		await manager.getJob(otherJobId)!.promise;
+		const initialized = Promise.withResolvers<void>();
+		const earlierTodo = { name: "todo", id: "init" };
+		const spawn = { name: "task", id: "todo-delegation" };
+		const context = {
+			toolCall: {
+				batchId: "batch",
+				index: 1,
+				total: 2,
+				toolCalls: [earlierTodo, spawn],
+				earlierSettled: matches =>
+					matches({ ...earlierTodo, tool: undefined, args: { op: "init" }, effect: "read" })
+						? initialized.promise
+						: undefined,
+			},
+		} as AgentToolContext;
+		const execution = tool.execute(
+			spawn.id,
+			{ name: "Worker", task: "Work on both cases.", todo: "Fix foo, then bar" },
+			undefined,
+			undefined,
+			context,
+		);
+		phases = [
+			{
+				name: "Build",
+				tasks: [
+					{ content: "Prepare", status: "in_progress" },
+					{ content: "Fix foo, then bar", status: "pending" },
+				],
+			},
+		];
+		initialized.resolve();
+		const result = await execution;
+		const jobId = result.details!.async!.jobId;
+		expect(jobId).not.toBe(otherJobId);
+		await manager.getJob(jobId)!.promise;
+		const childId = runs.mock.calls[0]![0].id;
+		expect(childId).not.toBe(jobId);
+		expect(result.details?.todoAssignments).toEqual([
+			{ phase: "Build", content: "Fix foo, then bar", agentId: childId },
+		]);
+	});
+
+	it("rejects ambiguous, closed, and non-verbatim todo labels before dispatch", async () => {
+		const runs = mockRuns();
+		const { manager, tool } = await setup(
+			{ "task.batch": false },
+			{
+				getTodoPhases: () => [
+					{
+						name: "A",
+						tasks: [
+							{ content: "Duplicate", status: "pending" },
+							{ content: "Finished", status: "completed" },
+						],
+					},
+					{ name: "B", tasks: [{ content: "Duplicate", status: "in_progress" }] },
+				],
+			},
+		);
+		for (const [todo, error] of [
+			["Duplicate", "not unique"],
+			["Finished", "does not name an open item"],
+			["duplicate", "does not name an open item"],
+		] as const) {
+			const result = await tool.execute("invalid-todo", { task: "Work.", todo });
+			expect(result.isError).toBe(true);
+			expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(error) });
+		}
+		expect(manager.getAllJobs()).toEqual([]);
+		expect(runs).not.toHaveBeenCalled();
 	});
 
 	it("owes the parent no reply once the spawn job of the child it messaged has delivered", async () => {

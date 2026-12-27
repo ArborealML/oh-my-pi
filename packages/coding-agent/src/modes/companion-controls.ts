@@ -39,13 +39,14 @@ import {
 	loadSessionTranscriptReadOnly,
 	parseSessionEntries,
 } from "../session/session-loader";
-import { FileSessionStorage, type SessionStorageStat } from "../session/session-storage";
+import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "../session/session-storage";
 import type { Goal, GoalStatus } from "../tools/details/goal";
 import { truncateHeadBytes } from "../tools/streaming-output";
 import { getLatestTodoPhasesFromEntries, isTodoPhase } from "../tools/todo";
 import type { CommandOutput } from "./command-output";
 import type { AgentChatDetails, AgentChatTranscript, RemoteAgentChatTranscript } from "./companion-bridge";
 import type { CompanionFile } from "./companion-files";
+import type { TodoAgentLookup } from "./companion-todos";
 import type { InteractiveMode } from "./interactive-mode";
 import type { CompactionQueuedMessage } from "./types";
 import { continuesConversation } from "./utils/conversation-position";
@@ -133,6 +134,9 @@ export interface CompanionControls {
 	inputRun?(): object | undefined;
 	models?(): Iterable<readonly [id: string, contextWindow: number]>;
 	agentChat?(target: string, verify: () => void): Promise<AgentChatTranscript | RemoteAgentChatTranscript>;
+	/** Host-only identity and journal access. Neither raw value is a wire field. */
+	todoBranch?(): readonly SessionEntry[] | undefined;
+	todoAgentIdentity?: TodoAgentLookup;
 	execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void>;
 	dispose(): void;
 }
@@ -184,6 +188,8 @@ interface Scope extends ScopeKey {
 	identities: WeakMap<AgentRef, Target>;
 	chats: Map<string, ChatIdentity>;
 	transcripts: Map<Target, AgentTranscript>;
+	todoSpawnProofs: WeakMap<AgentRef, TodoSpawnProof>;
+	todoSpawnReads: number;
 	queueIdentities: WeakMap<AgentMessage | CompactionQueuedMessage, QueueTarget>;
 	queueTargets: Map<string, { target: QueueTarget; editable: boolean; attachments?: number }>;
 	goalTarget?: { token: string; id?: string; status?: GoalStatus; budget?: number };
@@ -206,6 +212,16 @@ interface StoredAgentChat {
 	messages: readonly AgentMessage[];
 	details?: AgentChatDetails;
 	mask?: SecretObfuscator;
+}
+
+interface TodoSpawnProof {
+	source: object | string;
+	tail?: SessionEntry;
+	stamp?: number;
+	size?: number;
+	callId?: string | null;
+	nextRead?: number;
+	pending?: boolean;
 }
 
 interface AgentTranscript {
@@ -239,6 +255,9 @@ const INSPECTION_ROW_BYTES = 6 * 1024;
 const REMOTE_READ_BYTES = 512 * 1024;
 const OMITTED = "Earlier agent transcript omitted.";
 const TRANSCRIPT_CACHE_SIZE = 4;
+const TODO_SPAWN_PROOF_BYTES = 512 * 1024;
+const TODO_SPAWN_READ_LIMIT = 4;
+const TODO_SPAWN_RECHECK_MS = 1_000;
 const transcriptStorage = new FileSessionStorage();
 const emptyTranscript: readonly AgentMessage[] = [];
 const emptyStoredChat: StoredAgentChat = { messages: emptyTranscript };
@@ -299,6 +318,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			identities,
 			chats,
 			transcripts,
+			todoSpawnProofs: new WeakMap(),
+			todoSpawnReads: 0,
 			queueIdentities: new WeakMap(),
 			queueTargets: new Map(),
 			unsubscribe: () => {
@@ -440,6 +461,14 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			return scope?.inputRun;
 		},
 
+		todoBranch() {
+			if (!disposed) return currentScope().manager.getBranchView();
+		},
+
+		todoAgentIdentity(id, resultTime, taskCallId) {
+			if (!disposed) return todoAgentIdentity(currentScope(), MAIN_AGENT_ID, id, resultTime, taskCallId);
+		},
+
 		async agentChat(id, verify) {
 			if (disposed) throw new Error("The Companion link is closed.");
 			const current = currentScope();
@@ -465,6 +494,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			const remote = live && isAgentViewSession(live) && live.companionChat?.bind(live);
 			if (remote) {
 				return {
+					todoAgentIdentity: (id, resultTime, taskCallId) =>
+						todoAgentIdentity(current, ref.id, id, resultTime, taskCallId),
 					parentMaskKey: outputMaskKey(current.session.obfuscator),
 					mask: (raw, streaming) => outputMask(current.session.obfuscator, raw, streaming),
 					async remote(query) {
@@ -507,6 +538,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				},
 				agentMaskKey: outputMaskKey(agent),
 				parentMaskKey: outputMaskKey(parent),
+				todoAgentIdentity: (id, resultTime, taskCallId) =>
+					todoAgentIdentity(current, ref.id, id, resultTime, taskCallId),
 				mask: (raw, streaming) => {
 					// Keep any live grants as well as rules recovered from the latest journal.
 					const agentMasked = outputMask(agent, outputMask(stored.mask, raw, streaming), streaming);
@@ -1104,6 +1137,7 @@ export class LiveAgentChatMessages {
 			activity: liveAgentActivity(live),
 			context: this.#contextUsage(live, model),
 			todos: this.#todos.phases,
+			todoBranch: live.sessionManager?.getBranchView(),
 		};
 	}
 
@@ -1254,7 +1288,7 @@ function storedChatSnapshot(entries: SessionEntry[], includeDetails: boolean): S
 	}
 	return {
 		messages: context.messages,
-		details: model || effort || todos ? { model, effort, todos } : undefined,
+		details: model || effort || todos ? { model, effort, todos, todoBranch: branch } : undefined,
 	};
 }
 
@@ -1306,6 +1340,82 @@ function sameTarget(scope: Scope, target: Target): boolean {
 		phase(ref) === target.phase &&
 		inScope(scope, ref)
 	);
+}
+
+function todoAgentIdentity(
+	scope: Scope,
+	parentId: string,
+	id: string,
+	resultTime: number,
+	taskCallId: string,
+): string | undefined {
+	if (scope.guest || !Number.isFinite(resultTime)) return undefined;
+	const ref = scope.registry.get(id);
+	if (!ref || ref.kind !== "sub" || (ref.parentId ?? MAIN_AGENT_ID) !== parentId) return undefined;
+	const target = scope.identities.get(ref);
+	if (!target?.chat || scope.targets.get(target.id) !== target || !sameTarget(scope, target)) return undefined;
+	// A queued spawn may register after its parent's result. Its own init record must
+	// name that call before we link it; the name alone could now belong to another child.
+	if (ref.createdAt <= resultTime || todoSpawnCall(scope, ref) === taskCallId) return target.id;
+}
+
+function todoSpawnCall(scope: Scope, ref: AgentRef): string | null | undefined {
+	const live = ref.session && isLocalAgentSession(ref.session) ? ref.session.sessionManager : undefined;
+	const file = ref.sessionFile;
+	const source = live ?? file;
+	if (!source) return undefined;
+	let proof = scope.todoSpawnProofs.get(ref);
+	if (!proof || proof.source !== source) {
+		proof = { source };
+		scope.todoSpawnProofs.set(ref, proof);
+	}
+	if (proof.callId !== undefined) return proof.callId;
+	if (live) {
+		const entries = live.getEntriesView();
+		const tail = entries.at(-1);
+		if (proof.tail !== tail) {
+			proof.tail = tail;
+			const init = entries.find(entry => entry.type === "session_init" && entry.parentToolCallId);
+			if (init?.type === "session_init") proof.callId = init.parentToolCallId;
+		}
+	} else if (
+		file &&
+		!proof.pending &&
+		(proof.nextRead ?? 0) <= performance.now() &&
+		scope.todoSpawnReads < TODO_SPAWN_READ_LIMIT
+	) {
+		const read = proof;
+		read.pending = true;
+		scope.todoSpawnReads++;
+		void readTodoSpawnProof(file, agentTranscriptStorage(ref) ?? transcriptStorage, read).finally(() => {
+			scope.todoSpawnReads--;
+			read.pending = false;
+			read.nextRead = performance.now() + TODO_SPAWN_RECHECK_MS;
+		});
+	}
+	return proof.callId;
+}
+
+async function readTodoSpawnProof(file: string, storage: SessionStorage, proof: TodoSpawnProof): Promise<void> {
+	let stat: SessionStorageStat;
+	try {
+		stat = storage === transcriptStorage ? await Bun.file(file).stat() : storage.statSync(file);
+		if (proof.size === stat.size && proof.stamp === stat.mtimeMs) return;
+		const [prefix] = await storage.readTextSlices(file, TODO_SPAWN_PROOF_BYTES, 0);
+		proof.size = stat.size;
+		proof.stamp = stat.mtimeMs;
+		const init = parseSessionEntries(prefix.slice(0, prefix.lastIndexOf("\n") + 1)).find(
+			entry => entry.type === "session_init" && entry.parentToolCallId,
+		);
+		if (init?.type === "session_init") proof.callId = init.parentToolCallId;
+		else if (stat.size >= TODO_SPAWN_PROOF_BYTES) proof.callId = null;
+	} catch (error) {
+		if (!isEnoent(error)) {
+			// A proof we cannot read cannot authorize a jump.
+			proof.callId = null;
+			logger.debug("Companion could not verify the child launch", { error: String(error) });
+		}
+	}
 }
 
 function capabilities(ref: AgentRef, canWrite: boolean): Pick<AgentControl, "canMessage" | "canStop" | "canRevive"> {

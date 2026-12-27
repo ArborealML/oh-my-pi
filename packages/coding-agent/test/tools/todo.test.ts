@@ -6,6 +6,7 @@ import { validateToolArguments } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import {
+	committedTodoPhases,
 	markdownToPhases,
 	nextActionableTask,
 	resolveTodoMarkdownPath,
@@ -170,6 +171,39 @@ describe("TodoTool operations", () => {
 		const result = await run({ op: "start", task: "b1" });
 		expect(statuses(result)).toEqual(["pending", "pending", "in_progress"]);
 		expect(result.details?.op).toBe("start");
+	});
+
+	it("commits an explicit start for an auto-selected task without inventing a completion", async () => {
+		const { run } = await init({ A: ["first", "second"] });
+		await run({ op: "done", task: "first" });
+		const start = await run({ op: "start", task: "second" });
+		expect(start.details?.op).toBe("start");
+		expect(committedTodoPhases(start)).toEqual([
+			{
+				name: "A",
+				tasks: [
+					{ content: "first", status: "completed" },
+					{ content: "second", status: "in_progress" },
+				],
+			},
+		]);
+		expect(start.details?.completedTasks).toBeUndefined();
+	});
+
+	it("cannot start completed or dropped tasks or displace the current task", async () => {
+		const { run, session } = await init({ A: ["first", "second", "third"] });
+		await run({ op: "done", task: "first" });
+		await run({ op: "drop", task: "second" });
+		for (const task of ["first", "second"]) {
+			const result = await run({ op: "start", task });
+			expect(result.isError).toBe(true);
+			expect(committedTodoPhases(result)).toBeUndefined();
+		}
+		expect(session.getTodoPhases?.().flatMap(phase => phase.tasks.map(task => task.status))).toEqual([
+			"completed",
+			"abandoned",
+			"in_progress",
+		]);
 	});
 
 	it("applies done and rm to every task in an array across phases", async () => {

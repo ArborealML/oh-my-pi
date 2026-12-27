@@ -5,6 +5,7 @@ import { isRecord, sanitizeText, stringProperty } from "@oh-my-pi/pi-utils";
 import { base64ImageDataFailureReason, parseImageMetadata, SUPPORTED_IMAGE_MIME_TYPES } from "@oh-my-pi/pi-utils/mime";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../session/agent-session-events";
+import type { SessionEntry } from "../session/session-entries";
 import type { TodoPhase, TodoStatus } from "../tools/details/todo";
 import { truncateHeadBytes, truncateTailBytes } from "../tools/streaming-output";
 import type { OverlayProjection } from "../ui/shell/shell";
@@ -15,6 +16,14 @@ import { type CompanionControls, type ControlAction, type ControlState, QUEUE_ED
 import { COMPANION_MAX_ATTACHMENTS, type CompanionFile } from "./companion-files";
 import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
 import type { Admission, CompanionReceipts } from "./companion-receipts";
+import {
+	CompanionTodoHistory,
+	MAX_TODO_LINKS,
+	type TodoAgentLookup,
+	type TodoLinks,
+	todoTimeline,
+	type TodoTimelineOp,
+} from "./companion-todos";
 import {
 	type CompanionTurnAction,
 	CompanionTurnError,
@@ -33,6 +42,9 @@ const MASK_INPUT_CHARS = 128 * 1024;
 const STREAM_BYTES = 32 * 1024;
 const MAX_REASONING_BLOCKS = 32;
 const TODO_BYTES = 64 * 1024;
+const TODO_LINK_BYTES = 64 * 1024;
+const TODO_LABEL_BYTES = 1024;
+const TOOL_ID_BYTES = 256;
 const MAX_TODO_ROWS = 256;
 const MAX_MESSAGES = 200;
 const MAX_COMMANDS = 2_048;
@@ -66,6 +78,8 @@ interface ToolMetadata {
 	failed?: boolean;
 	target?: string;
 	intent?: string;
+	todoOp?: TodoTimelineOp;
+	started?: string;
 }
 
 interface Message {
@@ -86,7 +100,7 @@ interface ReasoningBlock {
 
 interface Todo {
 	name: string;
-	tasks: { content: string; status: TodoStatus }[];
+	tasks: { content: string; status: TodoStatus; links?: TodoLinks }[];
 }
 
 interface Decision {
@@ -234,12 +248,16 @@ export interface AgentChatDetails {
 	activity?: string;
 	context?: { tokens: number; window: number };
 	todos?: readonly TodoPhase[];
+	/** Host-only journal, including todo edits that have no transcript row. */
+	todoBranch?: readonly SessionEntry[];
 }
+
+type WireAgentChatDetails = Omit<AgentChatDetails, "todoBranch" | "todos"> & { todos?: Todo[] };
 
 export interface AgentChatPage extends AgentChatQuery {
 	messages?: Message[];
 	stream?: string;
-	details?: AgentChatDetails;
+	details?: WireAgentChatDetails;
 }
 
 export interface AgentChatTranscript {
@@ -248,10 +266,12 @@ export interface AgentChatTranscript {
 	partial: AgentMessage | null;
 	agentMaskKey?: object;
 	parentMaskKey?: object;
+	todoAgentIdentity?: TodoAgentLookup;
 	mask(text: string, streaming?: boolean): string;
 }
 
 export interface RemoteAgentChatTranscript {
+	todoAgentIdentity?: TodoAgentLookup;
 	parentMaskKey?: object;
 	mask(text: string, streaming?: boolean): string;
 	remote(query: AgentChatQuery): Promise<AgentChatPage>;
@@ -376,6 +396,8 @@ export class CompanionBridge {
 	#reasoningDirty = true;
 	#activeReasoning?: number;
 	#transcript = new TranscriptProjection(text => this.#masked(text));
+	#todoHistory?: CompanionTodoHistory;
+	#todoJournalTail?: SessionEntry;
 	#readingChanges = false;
 	#agentChats = new Map<string, CompanionAgentChat>();
 
@@ -1494,25 +1516,36 @@ export class CompanionBridge {
 		}
 		let messages = previous?.messages ?? [];
 		let history = previous?.history;
+		const branch = this.#branch(view);
 		const transcriptChanged =
 			switched ||
+			previous?.branch !== branch ||
 			this.#epoch !== view.transcriptEpoch ||
 			this.#transcriptDirty ||
 			this.#sourceMessages !== view.messages ||
 			this.#sourceLength !== view.messages.length ||
 			this.#sourceTail !== view.messages.at(-1);
-		if (transcriptChanged) {
+		const phases = this.host.todos?.();
+		const todoBranch = this.host.todos && this.host.controls?.todoBranch?.();
+		const todoJournalTail = todoBranch?.at(-1);
+		if (transcriptChanged || todoJournalTail !== this.#todoJournalTail) {
+			this.#todoJournalTail = todoJournalTail;
+			this.#todoHistory = undefined;
+		}
+		const refreshTodoHistory = phases?.length && !this.#todoHistory;
+		const source = transcriptChanged || refreshTodoHistory ? (this.host.history?.() ?? view.messages) : undefined;
+		if (refreshTodoHistory && source) this.#todoHistory = new CompanionTodoHistory(source, todoBranch);
+		if (transcriptChanged && source) {
 			this.#epoch = view.transcriptEpoch;
 			this.#sourceMessages = view.messages;
 			this.#sourceLength = view.messages.length;
 			this.#sourceTail = view.messages.at(-1);
 			this.#transcriptDirty = false;
-			({ messages, history } = this.#transcript.snapshot(this.host.history?.() ?? view.messages));
+			({ messages, history } = this.#transcript.snapshot(source));
 			// Older clients do not know how to request the preceding window.
 			if (history.before[0]) messages.unshift({ role: "custom", text: TRANSCRIPT_OMITTED });
 		}
 		if (!history) return;
-		const branch = this.#branch(view);
 		const compactedAt = this.host.compactedAt?.();
 		let context = previous?.context;
 		// The usage estimate can scan the active branch. Text deltas alone do not change it.
@@ -1529,8 +1562,9 @@ export class CompanionBridge {
 			context = this.host.context?.();
 		}
 		// Todo edits need not alter the transcript or invalidate pending controls.
-		const phases = this.host.todos?.();
-		const todoSnapshot = phases && snapshotTodos(phases, value => this.#masked(value));
+		const mask = (value: string) => this.#masked(value);
+		const todoSnapshot =
+			phases && snapshotTodos(phases, mask, false, this.#todoHistory, this.host.controls?.todoAgentIdentity);
 		const todos = Bun.deepEquals(todoSnapshot, previous?.todos) ? previous?.todos : todoSnapshot;
 		const scope = this.#scope(view);
 		if (this.#streamScope !== undefined && this.#streamScope !== scope) this.#retirePartial();
@@ -1843,10 +1877,19 @@ export class CompanionBridge {
 	}
 }
 
-function snapshotTodos(phases: readonly TodoPhase[], mask: (raw: string) => string, beforeParentMask = false): Todo[] {
+function snapshotTodos(
+	phases: readonly (TodoPhase | Todo)[],
+	mask: (raw: string) => string,
+	beforeParentMask = false,
+	history?: CompanionTodoHistory,
+	agentIdentity?: TodoAgentLookup,
+	fromWorker = false,
+): Todo[] {
 	const todos: Todo[] = [];
+	const identity = (id: string) => projectedToolId(id, mask);
 	let rows = MAX_TODO_ROWS;
 	let bytes = TODO_BYTES;
+	let linkBytes = TODO_LINK_BYTES;
 	for (const phase of phases) {
 		if (rows-- <= 0 || bytes <= 0) break;
 		if (!isRecord(phase) || typeof phase.name !== "string" || !Array.isArray(phase.tasks)) continue;
@@ -1860,19 +1903,72 @@ function snapshotTodos(phases: readonly TodoPhase[], mask: (raw: string) => stri
 			const { status } = task;
 			if (status !== "pending" && status !== "in_progress" && status !== "completed" && status !== "abandoned")
 				continue;
-			const content = boundedText(task.content, Math.min(bytes, 1024), mask, beforeParentMask);
+			const content = boundedText(task.content, Math.min(bytes, TODO_LABEL_BYTES), mask, beforeParentMask);
 			bytes -= Buffer.byteLength(content);
-			tasks.push({ content, status });
+			const links =
+				linkBytes > 0
+					? fromWorker
+						? projectWorkerTodoLinks("links" in task ? task.links : undefined, identity, agentIdentity)
+						: history?.links(phase.name, task.content, status, identity, agentIdentity, beforeParentMask)
+					: undefined;
+			if (links) {
+				linkBytes -=
+					Buffer.byteLength(links.registered ?? "") +
+					Buffer.byteLength(links.completed ?? "") +
+					(links.starts?.reduce((total, id) => total + Buffer.byteLength(id), 0) ?? 0) +
+					(links.agents?.reduce((total, id) => total + Buffer.byteLength(id), 0) ?? 0) +
+					(links.assignments?.reduce(
+						(total, a) => total + Buffer.byteLength(a.id) + Buffer.byteLength(a.toolCallId) + 64,
+						0,
+					) ?? 0);
+			}
+			tasks.push(links && linkBytes >= 0 ? { content, status, links } : { content, status });
 		}
 	}
 	return todos;
 }
 
+function projectWorkerTodoLinks(
+	raw: unknown,
+	identity: (id: string) => string | undefined,
+	lookup?: TodoAgentLookup,
+): TodoLinks | undefined {
+	if (!isRecord(raw)) return undefined;
+	const registered = typeof raw.registered === "string" ? identity(raw.registered) : undefined;
+	const completed = typeof raw.completed === "string" ? identity(raw.completed) : undefined;
+	const starts = Array.isArray(raw.starts)
+		? raw.starts.slice(0, MAX_TODO_LINKS).flatMap(id => (typeof id === "string" && identity(id) ? [id] : []))
+		: undefined;
+	// Only the parent bridge has the current roster; the worker cannot supply its target IDs.
+	let agents: string[] | undefined;
+	if (lookup && Array.isArray(raw.assignments)) {
+		for (const assignment of raw.assignments.slice(0, MAX_TODO_LINKS)) {
+			if (!isRecord(assignment)) continue;
+			const { id, timestamp, toolCallId } = assignment;
+			if (
+				typeof id !== "string" ||
+				typeof timestamp !== "number" ||
+				typeof toolCallId !== "string" ||
+				!identity(id) ||
+				!identity(toolCallId)
+			)
+				continue;
+			const target = lookup(id, timestamp, toolCallId);
+			if (target) (agents ??= []).push(target);
+		}
+	}
+	if (registered || completed || starts?.length || agents)
+		return { registered, completed, starts: starts?.length ? starts : undefined, agents };
+}
+
 function projectAgentDetails(
-	details: AgentChatDetails | undefined,
+	details: AgentChatDetails | WireAgentChatDetails | undefined,
 	mask: (raw: string) => string,
 	beforeParentMask = false,
-): AgentChatDetails | undefined {
+	history?: CompanionTodoHistory,
+	agentIdentity?: TodoAgentLookup,
+	fromWorker = false,
+): WireAgentChatDetails | undefined {
 	if (!details) return undefined;
 	const { model, effort, activity, context, todos } = details;
 	const valid =
@@ -1886,7 +1982,9 @@ function projectAgentDetails(
 		effort: effort && visibleIdentity(effort, 64, mask),
 		activity: activity && boundedText(activity, 256, mask, beforeParentMask),
 		context: valid ? { tokens: context.tokens, window: context.window } : undefined,
-		todos: todos?.length ? snapshotTodos(todos, mask, beforeParentMask) : undefined,
+		todos: todos?.length
+			? snapshotTodos(todos, mask, beforeParentMask, history, agentIdentity, fromWorker)
+			: undefined,
 	};
 }
 
@@ -1896,6 +1994,8 @@ export class CompanionAgentChat {
 	#agentMaskKey?: object;
 	#parentMaskKey?: object;
 	#page?: { messages: Message[]; history: History };
+	#todoHistory?: CompanionTodoHistory;
+	#todoJournalTail?: SessionEntry;
 	#pageVersion = "";
 	#streamVersion = "";
 	#stream = "";
@@ -1919,6 +2019,14 @@ export class CompanionAgentChat {
 			const page = new TranscriptProjection(mask, true, beforeParentMask).snapshot(source.messages, query.before);
 			return { version: query.version, messages: page.messages, before: this.#rememberCursor(page.history.before) };
 		}
+		const details = source.details;
+		const todoJournalTail = details?.todoBranch?.at(-1);
+		if (source.messages !== this.#messages || todoJournalTail !== this.#todoJournalTail) {
+			this.#todoHistory = undefined;
+			this.#todoJournalTail = todoJournalTail;
+		}
+		if (details?.todos?.length && !this.#todoHistory)
+			this.#todoHistory = new CompanionTodoHistory(source.messages, details.todoBranch);
 		if (changed) {
 			this.#messages = source.messages;
 			this.#agentMaskKey = source.agentMaskKey;
@@ -1965,7 +2073,7 @@ export class CompanionAgentChat {
 		const page = !samePage ? this.#page : undefined;
 		return {
 			version: `${this.#pageVersion}:${this.#streamVersion}`,
-			details: projectAgentDetails(source.details, mask, beforeParentMask),
+			details: projectAgentDetails(details, mask, beforeParentMask, this.#todoHistory, source.todoAgentIdentity),
 			messages: page?.messages,
 			before: page && this.#rememberCursor(page.history.before),
 			stream:
@@ -1994,18 +2102,33 @@ export class CompanionAgentChat {
 		};
 		return {
 			version: prefix + page.version,
-			details: query.before ? undefined : projectAgentDetails(page.details, mask),
+			details: query.before
+				? undefined
+				: projectAgentDetails(page.details, mask, false, undefined, source.todoAgentIdentity, true),
 			before: page.before,
-			messages: page.messages?.map(({ role, text, tool }) => ({
-				role,
-				text: bound(text),
-				tool: tool && {
-					id: mask(tool.id) === tool.id ? tool.id : "",
-					name: bound(tool.name),
-					failed: tool.failed,
-					intent: tool.intent && bound(tool.intent),
-				},
-			})),
+			messages: page.messages?.map(({ role, text, tool }) => {
+				const operation = role === "toolResult" && !tool?.failed ? tool?.todoOp : undefined;
+				const todoOp =
+					operation === "init" || operation === "append" || operation === "start" || operation === "done"
+						? operation
+						: undefined;
+				return {
+					role,
+					text: bound(text),
+					tool: tool && {
+						id: projectedToolId(tool.id, mask) ?? "",
+						name: bound(tool.name),
+						failed: tool.failed,
+						intent: tool.intent && bound(tool.intent),
+						todoOp,
+						// Accept started from a worker that did not yet send the other landmarks.
+						started:
+							role === "toolResult" && !tool.failed && typeof tool.started === "string"
+								? boundedText(tool.started, TODO_LABEL_BYTES, mask)
+								: undefined,
+					},
+				};
+			}),
 			stream: page.stream === undefined ? undefined : bound(page.stream, true),
 		};
 	}
@@ -2092,6 +2215,13 @@ class TranscriptProjection {
 				if (isSyntheticToolResultMessage(message)) break;
 				const tool = this.#toolIdentity(message.toolCallId, message.toolName);
 				if (message.isError) tool.failed = true;
+				else {
+					const timeline = todoTimeline(message);
+					if (timeline) {
+						tool.todoOp = timeline.op;
+						if (timeline.started) tool.started = this.#text(timeline.started, TODO_LABEL_BYTES);
+					}
+				}
 				yield* this.#images(message.content);
 				yield {
 					role: message.role,
@@ -2164,8 +2294,7 @@ class TranscriptProjection {
 	}
 
 	#toolIdentity(id: string, name: string): ToolMetadata {
-		// Do not collapse different IDs to the same truncated/redacted ID: an unsafe ID is unpaired.
-		return { id: visibleIdentity(id, 256, this.mask) === id ? id : "", name: this.#text(name, 128) };
+		return { id: projectedToolId(id, this.mask) ?? "", name: this.#text(name, 128) };
 	}
 
 	#toolCall(part: ToolCall): Message {
@@ -2279,6 +2408,11 @@ function withoutBearerToken(raw: string, token?: string, streaming = false): str
 	return text;
 }
 
+function projectedToolId(id: string, mask: (value: string) => string): string | undefined {
+	// An unsafe ID is unpaired, never silently transformed into another link target.
+	return id && visibleIdentity(id, TOOL_ID_BYTES, mask) === id ? id : undefined;
+}
+
 function visibleIdentity(text: string, bytes: number, mask: (value: string) => string): string | undefined {
 	if (text.length > bytes || Buffer.byteLength(text) > bytes) return undefined;
 	const clean = sanitizeText(text);
@@ -2302,7 +2436,9 @@ function toolTextBytes(tool: ToolMetadata): number {
 		Buffer.byteLength(tool.id) +
 		Buffer.byteLength(tool.name) +
 		Buffer.byteLength(tool.target ?? "") +
-		Buffer.byteLength(tool.intent ?? "")
+		Buffer.byteLength(tool.intent ?? "") +
+		Buffer.byteLength(tool.started ?? "") +
+		(tool.todoOp?.length ?? 0)
 	);
 }
 

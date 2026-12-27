@@ -613,6 +613,65 @@ it("uses both the subagent and parent redactors for chat", async () => {
 	expect(text).not.toContain(parentSecret);
 });
 
+it("resolves assigned children to current roster targets without rebinding a reused registry name", () => {
+	const { controls } = fixture();
+	const registry = AgentRegistry.global();
+	const child = (createdAt: number, parentId?: string, rootSessionId = "current-root") =>
+		registry.register({
+			id: "assigned-child",
+			displayName: "Reviewer",
+			kind: "sub",
+			status: "parked",
+			session: null,
+			createdAt,
+			parentId,
+			history: { rootSessionId },
+		});
+	const first = child(100);
+	const original = controls.snapshot().agents[0]!;
+	expect(controls.todoAgentIdentity?.(first.id, 120, "task-call")).toBe(original.id);
+	registry.unregister(first.id, first);
+	expect(controls.todoAgentIdentity?.(first.id, 120, "task-call")).toBeUndefined();
+
+	const replacement = child(200);
+	const current = controls.snapshot().agents[0]!;
+	expect(controls.todoAgentIdentity?.(first.id, 120, "task-call")).toBeUndefined();
+	expect(controls.todoAgentIdentity?.(replacement.id, 220, "task-call")).toBe(current.id);
+	registry.unregister(replacement.id, replacement);
+
+	const nested = child(100, "different-parent");
+	controls.snapshot();
+	expect(controls.todoAgentIdentity?.(nested.id, 120, "task-call")).toBeUndefined();
+	registry.unregister(nested.id, nested);
+
+	const unrelated = child(100, undefined, "unrelated-root");
+	controls.snapshot();
+	expect(controls.todoAgentIdentity?.(unrelated.id, 120, "task-call")).toBeUndefined();
+});
+
+it("links a delayed child only to the task call in its launch record", () => {
+	const { controls } = fixture();
+	const { session, sessionManager } = harness.create();
+	const child = AgentRegistry.global().register({
+		id: "queued-reviewer",
+		displayName: "Queued Reviewer",
+		kind: "sub",
+		session,
+		createdAt: 200,
+		history: { rootSessionId: "current-root" },
+	});
+	const target = controls.snapshot().agents[0]!;
+	expect(controls.todoAgentIdentity?.(child.id, 120, "registered-task")).toBeUndefined();
+	sessionManager.appendSessionInit({
+		systemPrompt: [],
+		task: "Review",
+		tools: [],
+		parentToolCallId: "registered-task",
+	});
+	expect(controls.todoAgentIdentity?.(child.id, 120, "different-task")).toBeUndefined();
+	expect(controls.todoAgentIdentity?.(child.id, 120, "registered-task")).toBe(target.id);
+});
+
 it("reads a local child's todo-only changes without recounting its context on every poll", async () => {
 	const { controls } = fixture();
 	const { session } = harness.create({ messages: [userMessage("Child prompt")] });

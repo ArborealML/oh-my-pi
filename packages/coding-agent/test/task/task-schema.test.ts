@@ -37,9 +37,8 @@ describe("task schema (single-spawn)", () => {
 		// Enabled first: the disabled schema must not reuse the enabled one from the cache.
 		for (const steps of [true, false]) {
 			const schema = getTaskSchema({ batchEnabled, isolationEnabled: false, structured: false, steps });
-			const item = steps
-				? { steps: ["Add the parser.", "Wire it in."], solutionSpace: "one defined change" }
-				: { task: "Add the parser.", solutionSpace: "one defined change" };
+			const work = steps ? { steps: ["Add the parser.", "Wire it in."] } : { task: "Add the parser." };
+			const item = { ...work, todo: "Implement the parser", solutionSpace: "one defined change" };
 			const parsed = schema(batchEnabled ? { context: "shared context", tasks: [item] } : item);
 			if (parsed instanceof type.errors) throw new Error(parsed.summary);
 			expect(parsed).toMatchObject(batchEnabled ? { tasks: [item] } : item);
@@ -77,6 +76,7 @@ describe("task schema (single-spawn)", () => {
 			task: "Map the auth module.",
 			solutionSpace: "c",
 			outputSchema,
+			todo: "Map authorization",
 			schemaMode: "strict",
 			tools: ["word_count"],
 			context: "shared background",
@@ -86,6 +86,7 @@ describe("task schema (single-spawn)", () => {
 		expect(parsed instanceof type.errors).toBe(false);
 		if (!(parsed instanceof type.errors)) {
 			expect(parsed.outputSchema).toEqual(outputSchema);
+			expect(parsed.todo).toBe("Map authorization");
 			expect(parsed.schemaMode).toBe("strict");
 			expect(parsed.tools).toEqual(["word_count"]);
 			expect("tasks" in parsed).toBe(false);
@@ -128,11 +129,11 @@ describe("task schema wake field", () => {
 		const parsed = (tool.parameters as (input: unknown) => unknown)({
 			context: "Shared goal.",
 			wake: "all",
-			tasks: [{ task: "Map the auth module.", solutionSpace: "c", wake: "each" }],
+			tasks: [{ task: "Map the auth module.", solutionSpace: "c", wake: "each", todo: "Map authorization" }],
 		});
 		expect(parsed instanceof type.errors ? parsed.summary : parsed).toMatchObject({
 			wake: "all",
-			tasks: [{ wake: "each" }],
+			tasks: [{ wake: "each", todo: "Map authorization" }],
 		});
 	});
 });

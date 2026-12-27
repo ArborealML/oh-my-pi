@@ -39,6 +39,7 @@ export interface SubagentEventPayload {
 const outputSchemaInputSchema = type("object | boolean | string | null");
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
+const todoField = type("string").describe("Exact text of the open todo delegated to this agent");
 
 /**
  * Keep a batch item's `model` key through undeclared-key deletion: argument
@@ -61,6 +62,7 @@ export const taskItemSchema = type({
 	"name?": "string",
 	agent: "string = 'task'",
 	task: "string",
+	"todo?": todoField,
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
@@ -72,6 +74,7 @@ const taskItemSchemaIsolated = type({
 	"name?": "string",
 	agent: "string = 'task'",
 	task: "string",
+	"todo?": todoField,
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
@@ -85,6 +88,7 @@ export const taskSchema = type({
 	"name?": "string",
 	agent: "string = 'task'",
 	task: "string",
+	"todo?": todoField,
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
@@ -96,25 +100,32 @@ const taskSchemaNoIsolation = type({
 	"name?": "string",
 	agent: "string = 'task'",
 	task: "string",
+	"todo?": todoField,
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
 	"+": "delete",
 });
-function guardBatchAgent(schema: BaseType): BaseType {
-	// Inspect the input before undeclared-key deletion can erase the requested agent.
+function guardBatchItemFields(schema: BaseType): BaseType {
 	return schema.in
 		.narrow((params, ctx) => {
-			if (params !== null && typeof params === "object" && Object.hasOwn(params, "agent")) {
-				return ctx.reject("a batch with `agent` specified in `tasks[].agent`, not at the top level");
+			// Inspect the input before undeclared-key deletion can erase an item field.
+			if (params !== null && typeof params === "object") {
+				for (const field of ["agent", "todo"] as const) {
+					if (Object.hasOwn(params, field)) {
+						return ctx.reject(
+							`a batch with \`${field}\` specified in \`tasks[].${field}\`, not at the top level`,
+						);
+					}
+				}
 			}
 			return true;
 		})
 		.pipe(schema);
 }
 
-const taskSchemaBatch = guardBatchAgent(
+const taskSchemaBatch = guardBatchItemFields(
 	type.raw({
 		context: "string",
 		"wake?": '"each" | "all"',
@@ -122,7 +133,7 @@ const taskSchemaBatch = guardBatchAgent(
 		"+": "delete",
 	}),
 );
-const taskSchemaBatchNoIsolation = guardBatchAgent(
+const taskSchemaBatchNoIsolation = guardBatchItemFields(
 	type.raw({
 		context: "string",
 		"wake?": '"each" | "all"',
@@ -176,6 +187,7 @@ function createTaskSchema(options: {
 				"name?": "string",
 				agent,
 				...taskFields,
+				"todo?": todoField,
 				solutionSpace: "string",
 				...effortField,
 				...schemaFields,
@@ -185,7 +197,7 @@ function createTaskSchema(options: {
 				"wake?": '"each" | "all"',
 				"+": "delete",
 			});
-			return guardBatchAgent(
+			return guardBatchItemFields(
 				type.raw({
 					context: "string",
 					"wake?": '"each" | "all"',
@@ -198,6 +210,7 @@ function createTaskSchema(options: {
 			"name?": "string",
 			agent,
 			...taskFields,
+			"todo?": todoField,
 			solutionSpace: "string",
 			...effortField,
 			...schemaFields,
@@ -206,7 +219,7 @@ function createTaskSchema(options: {
 			"wake?": '"each" | "all"',
 			"+": "delete",
 		});
-		return guardBatchAgent(
+		return guardBatchItemFields(
 			type.raw({
 				context: "string",
 				"wake?": '"each" | "all"',
@@ -220,6 +233,7 @@ function createTaskSchema(options: {
 			"name?": "string",
 			agent,
 			...taskFields,
+			"todo?": todoField,
 			solutionSpace: "string",
 			...effortField,
 			...schemaFields,
@@ -233,6 +247,7 @@ function createTaskSchema(options: {
 		"name?": "string",
 		agent,
 		...taskFields,
+		"todo?": todoField,
 		solutionSpace: "string",
 		...effortField,
 		...schemaFields,

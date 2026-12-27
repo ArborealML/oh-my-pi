@@ -3,6 +3,7 @@ import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manage
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { mockDiscovery, taskResult, taskSession, taskText, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
 
 const agents = [testAgent(), { ...testAgent("scout"), blocking: true }];
@@ -19,13 +20,14 @@ function batchItems(scout: string, sibling: string, siblingAgent = "task") {
 
 describe("task per-item blocking split", () => {
 	const createManager = useJobManagers();
-	const createTool = (manager: AsyncJobManager) =>
+	const createTool = (manager: AsyncJobManager, getTodoPhases?: ToolSession["getTodoPhases"]) =>
 		TaskTool.create(
 			taskSession(
 				{ "task.batch": true },
 				{
 					asyncJobManager: manager,
 					getAgentId: () => null,
+					getTodoPhases,
 				},
 			),
 		);
@@ -147,8 +149,23 @@ describe("task per-item blocking split", () => {
 		const manager = createManager(1);
 		manager.register("bash", "filler", () => filler.promise, { id: "filler" });
 
-		const tool = await createTool(manager);
-		const result = await tool.execute("tc-mixed-schedfail", batchItems("ScoutThree", "WorkerThree"));
+		const tool = await createTool(manager, () => [
+			{
+				name: "Work",
+				tasks: [
+					{ content: "Research changes", status: "in_progress" },
+					{ content: "Build changes", status: "pending" },
+				],
+			},
+		]);
+		const batch = batchItems("ScoutThree", "WorkerThree");
+		const result = await tool.execute("tc-mixed-schedfail", {
+			...batch,
+			tasks: [
+				{ ...batch.tasks[0], todo: "Research changes" },
+				{ ...batch.tasks[1], todo: "Build changes" },
+			],
+		});
 		filler.resolve("done");
 
 		const text = taskText(result);
@@ -156,6 +173,9 @@ describe("task per-item blocking split", () => {
 		expect(text).toContain("Failed to schedule 1 spawn");
 		expect(text).toContain("WorkerThree");
 		expect(result.details?.results.map(r => r.id)).toEqual(["ScoutThree"]);
+		expect(result.details?.todoAssignments).toEqual([
+			{ phase: "Work", content: "Research changes", agentId: "ScoutThree" },
+		]);
 		expect(result.details?.async?.state).toBe("failed");
 		expect(manager.getJob("WorkerThree")).toBeUndefined();
 	});

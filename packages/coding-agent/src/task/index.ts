@@ -18,6 +18,7 @@ import { isTaskToolDetails } from "./task-details";
 import * as path from "node:path";
 import type {
 	AgentTool,
+	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ToolSpeculationPolicy,
@@ -36,6 +37,8 @@ import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" 
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
 import { AgentRegistry, agentTranscriptStorage, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
+import { isClosedTodo, type TodoPhase } from "../tools/details/todo";
+import { earlierCalls } from "../tools/earlier-calls";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
@@ -43,7 +46,14 @@ import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
-import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
+import type {
+	AgentProgress,
+	SingleResult,
+	TaskItem,
+	TaskParams,
+	TaskTodoAssignment,
+	TaskToolDetails,
+} from "./task-details";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
@@ -293,6 +303,9 @@ function validateShapeParams(batchEnabled: boolean, params: TaskParams): string 
 	if (batchEnabled && params.tasks !== undefined && params.model !== undefined) {
 		return "Top-level `model` is not part of the batch shape. Set `tasks[].model` instead.";
 	}
+	if (batchEnabled && params.tasks !== undefined && params.todo !== undefined) {
+		return "Top-level `todo` is not part of the batch shape. Set `tasks[].todo` instead.";
+	}
 	if (!batchEnabled) {
 		const disallowed = (["tasks", "context"] as const).filter(field => params[field] !== undefined);
 		if (disallowed.length > 0) {
@@ -430,6 +443,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 		return params.tasks;
 	}
 	const item: TaskItem = { name: params.name, agent: params.agent, task: params.task };
+	if (params.todo !== undefined) item.todo = params.todo;
 	if (params.steps !== undefined) item.steps = params.steps;
 	if ("solutionSpace" in params) item.solutionSpace = params.solutionSpace;
 	if ("outputSchema" in params) item.outputSchema = params.outputSchema;
@@ -454,6 +468,7 @@ function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string
 	const spawn: TaskParams = { agent: item.agent?.trim() || defaultAgent };
 	if (item.name !== undefined) spawn.name = item.name;
 	if (item.task !== undefined) spawn.task = item.task;
+	if (item.todo !== undefined) spawn.todo = item.todo;
 	if (item.steps !== undefined) spawn.steps = item.steps;
 	if (item.solutionSpace !== undefined) spawn.solutionSpace = item.solutionSpace;
 	if (params.context !== undefined) spawn.context = params.context;
@@ -528,6 +543,24 @@ function planSpawns(
 	return { params, items, spawns: items.map(item => spawnParamsFor(params, item, defaultAgent)) };
 }
 
+type TodoTarget = Omit<TaskTodoAssignment, "agentId">;
+
+function resolveTodoTarget(phases: readonly TodoPhase[], content: string): TodoTarget | string {
+	if (typeof content !== "string" || content.length === 0) return "Provide the exact text of one open todo.";
+	let target: TodoTarget | undefined;
+	let closed = false;
+	for (const phase of phases) {
+		for (const task of phase.tasks) {
+			if (task.content !== content) continue;
+			if (target) return `Todo ${JSON.stringify(content)} is not unique in the current list.`;
+			target = { phase: phase.name, content: task.content };
+			closed = isClosedTodo(task);
+		}
+	}
+	if (!target || closed) return `Todo ${JSON.stringify(content)} does not name an open item in the current list.`;
+	return target;
+}
+
 /**
  * One sync-executed spawn: its item, position in the original call, (for mixed
  * calls) a pre-claimed agent id, and a run already started speculatively.
@@ -535,14 +568,26 @@ function planSpawns(
 interface SyncSpawnRef {
 	item: TaskItem;
 	index: number;
+	todo?: TodoTarget;
 	run?: SpawnRun;
 	preAllocatedId?: string;
+}
+
+function syncTodoAssignment(
+	todo: TodoTarget | undefined,
+	payload: AgentToolResult<TaskToolDetails> | undefined,
+): TaskTodoAssignment | undefined {
+	if (!todo || payload?.isError) return undefined;
+	const child = payload?.details?.results[0];
+	if (!child || child.exitCode !== 0 || child.error !== undefined || child.aborted) return undefined;
+	return { ...todo, agentId: child.id };
 }
 
 /** Merged view of a sync spawn set's payloads: joined text plus flattened results/usage/paths. */
 interface MergedSyncPayloads {
 	contentParts: string[];
 	results: SingleResult[];
+	todoAssignments?: TaskTodoAssignment[];
 	usage?: Usage;
 	outputPaths?: string[];
 	projectAgentsDir: string | null;
@@ -568,15 +613,18 @@ function mergeSyncPayloads(
 	let hasUsage = false;
 	let projectAgentsDir: string | null = null;
 	let isError = false;
+	let todoAssignments: TaskTodoAssignment[] | undefined;
 	for (let position = 0; position < spawns.length; position++) {
 		const payload = payloads[position];
-		const { item, index } = spawns[position];
+		const { item, index, todo } = spawns[position];
 		if (!payload) {
 			contentParts.push(`Task ${item.name?.trim() || `#${index + 1}`}: cancelled before start.`);
 			continue;
 		}
 		isError ||= payload.isError === true;
 		projectAgentsDir ??= payload.details?.projectAgentsDir ?? null;
+		const assignment = syncTodoAssignment(todo, payload);
+		if (assignment) (todoAssignments ??= []).push(assignment);
 		const text = payload.content.find(part => part.type === "text")?.text;
 		if (text) contentParts.push(text);
 		for (const result of payload.details?.results ?? []) {
@@ -591,6 +639,7 @@ function mergeSyncPayloads(
 	return {
 		contentParts,
 		results,
+		todoAssignments,
 		usage: hasUsage ? usageTotals : undefined,
 		outputPaths: outputPaths.length > 0 ? outputPaths : undefined,
 		projectAgentsDir,
@@ -1102,6 +1151,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number,
 		signal: AbortSignal,
 	): Promise<SpawnRun | undefined> {
+		// A linked spawn must resolve against the todo list after that batch's earlier todo calls.
+		if (spawn.todo !== undefined) return undefined;
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
 		try {
@@ -1173,11 +1224,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		rawParams: unknown,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const launchSession = this.#launchSessions.get(toolCallId);
 		this.#launchSessions.delete(toolCallId);
 		try {
-			return await this.#dispatch(toolCallId, rawParams, launchSession, signal, onUpdate);
+			return await this.#dispatch(toolCallId, rawParams, launchSession, signal, onUpdate, context);
 		} finally {
 			// No-op once dispatch adopted; otherwise nothing launched early may outlive the call.
 			launchSession?.discard("task call settled without adopting speculative launches");
@@ -1190,6 +1242,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		launchSession: TaskLaunchSession | undefined,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		// Schema defaults fill `agent` for model calls, but internal callers
 		// and stale transcripts can bypass arktype. `spawnParamsFor` resolves each
@@ -1206,9 +1259,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (typeof plan === "string") {
 			return createTaskModeError(plan);
 		}
-		const { params } = plan;
-		const spawnItems = plan.items;
-		const normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));
+		const { params, items: spawnItems, spawns: normalizedSpawnParams } = plan;
+		let todoTargets: Map<TaskItem, TodoTarget> | undefined;
+		if (spawnItems.some(item => item.todo !== undefined)) {
+			const earlier = earlierCalls(context, signal, call => call.name === "todo");
+			if (earlier) await earlier;
+			const phases = this.session.getTodoPhases?.() ?? [];
+			for (const item of spawnItems) {
+				if (item.todo === undefined) continue;
+				const target = resolveTodoTarget(phases, item.todo);
+				if (typeof target === "string") return createTaskModeError(`Invalid \`todo\` assignment: ${target}`);
+				(todoTargets ??= new Map()).set(item, target);
+			}
+		}
 		const evalToolNames = spawnItems.flatMap(item => item.tools ?? []);
 		if (evalToolNames.length > 0) {
 			if (this.session.getPlanModeState?.()?.enabled === true) {
@@ -1292,7 +1355,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const result = await this.#executeSyncFanout(
 				toolCallId,
 				params,
-				spawnItems.map((item, index) => ({ item, index, run: adopted.get(index) })),
+				spawnItems.map((item, index) => ({ item, index, todo: todoTargets?.get(item), run: adopted.get(index) })),
 				defaultAgent,
 				signal,
 				onUpdate,
@@ -1322,6 +1385,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			agentId: string;
 			item: TaskItem;
 			index: number;
+			todo?: TodoTarget;
 			blocking: boolean;
 			run: SpawnRun | undefined;
 			progress: AgentProgress;
@@ -1338,6 +1402,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				agentId,
 				item,
 				index,
+				todo: todoTargets?.get(item),
 				blocking: itemBlocking[index],
 				run,
 				progress: {
@@ -1379,6 +1444,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
 		let syncOutputPaths: string[] | undefined;
 		let syncProjectAgentsDir: string | null = null;
+		let todoAssignments: TaskTodoAssignment[] | undefined;
 		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
 			const progress = spawns.map(spawn => {
 				const wake = wakeRuns.get(spawn.agentId);
@@ -1391,6 +1457,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				usage: syncUsage,
 				outputPaths: syncOutputPaths,
 				progress,
+				...(todoAssignments ? { todoAssignments: todoAssignments.slice() } : {}),
 				async: {
 					state: asyncCallState(spawns, progress),
 					jobId,
@@ -1413,7 +1480,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const jobId = this.#registerSpawnJob({
 					manager,
 					toolCallId,
-					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
+					spawnParams: normalizedSpawnParams[spawn.index]!,
 					agentId: spawn.agentId,
 					run: spawn.run,
 					progress: spawn.progress,
@@ -1425,6 +1492,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (deliveryGroup) waveCount += 1;
 				if (started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
+				// The executor uses this reserved child ID; the job manager may assign a different ID.
+				if (spawn.todo) (todoAssignments ??= []).push({ ...spawn.todo, agentId: spawn.agentId });
 				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
 					wakeRuns.set(spawn.agentId, update);
 					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
@@ -1551,10 +1620,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					}
 				: undefined,
 		});
-		const merged = mergeSyncPayloads(
-			syncSpawns.map(spawn => ({ item: spawn.item, index: spawn.index })),
-			payloads,
-		);
+		const merged = mergeSyncPayloads(syncSpawns, payloads);
+		if (merged.todoAssignments) (todoAssignments ??= []).push(...merged.todoAssignments);
 		syncResults.push(...merged.results);
 		syncUsage = merged.usage;
 		syncOutputPaths = merged.outputPaths;
@@ -1885,7 +1952,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					detached: false,
 				});
 			run.attach({ signal, onUpdate });
-			return await run.result;
+			const result = await run.result;
+			const assignment = syncTodoAssignment(spawn.todo, result);
+			return assignment && result.details
+				? { ...result, details: { ...result.details, todoAssignments: [assignment] } }
+				: result;
 		}
 
 		const startTime = Date.now();
@@ -1928,6 +1999,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				totalDurationMs: Date.now() - startTime,
 				usage: merged.usage,
 				outputPaths: merged.outputPaths,
+				...(merged.todoAssignments ? { todoAssignments: merged.todoAssignments } : {}),
 			},
 		};
 	}
