@@ -66,8 +66,7 @@ export type AdvisorScreenLook =
 	| { readonly k: "input"; readonly text: string; readonly cursor: number }
 	| {
 			readonly k: "models";
-			readonly query: string;
-			readonly cursor: number;
+			readonly search?: { readonly text: string; readonly cursor: number };
 			readonly rows: readonly AdvisorModelRow[];
 			/** Selected model id (`provider/id`). */
 			readonly selected: string | undefined;
@@ -218,20 +217,23 @@ function modelRows(
 	theme: Theme,
 	screen: Extract<AdvisorScreenLook, { k: "models" }>,
 	width: number,
+	body: number,
 ): { rows: string[]; ids: (string | undefined)[] } {
 	const cursor = theme.symbols.symbol("nav.cursor") || ">";
 	const rows: string[] = [];
 	const ids: (string | undefined)[] = [];
-	const search = " 🔍 > ";
+	const search = screen.search;
 	rows.push(
-		` ${theme.fg("accent", "🔍")} > ${inputLine(screen.query, screen.cursor, Math.max(1, width - visibleWidth(search)), "")}`,
+		search
+			? ` ${theme.fg("accent", "🔍")} > ${inputLine(search.text, search.cursor, Math.max(1, width - visibleWidth(" 🔍 > ")), "")}`
+			: theme.fg("muted", "  Available models"),
 	);
 	rows.push(screen.warning ? truncate(theme.fg("warning", `  ${screen.warning}`), width) : "");
 	ids.push(undefined, undefined);
-	// Window of MODEL_ROWS rows keeping the selection in view.
+	const budget = Math.min(MODEL_ROWS, body - MODEL_LIST_TOP);
 	const selectedAt = screen.rows.findIndex(row => !row.sep && row.id === screen.selected);
-	const start = Math.max(0, Math.min(selectedAt - MODEL_ROWS + 1, screen.rows.length - MODEL_ROWS));
-	const shown = screen.rows.slice(Math.max(0, start), Math.max(0, start) + MODEL_ROWS);
+	const start = Math.max(0, Math.min(selectedAt - budget + 1, screen.rows.length - budget));
+	const shown = screen.rows.slice(start, start + budget);
 	let ctxWidth = 0;
 	let priceWidth = 0;
 	for (const row of screen.rows) {
@@ -254,7 +256,7 @@ function modelRows(
 		rows.push(`${prefix}${padTo(truncate(label, labelWidth), labelWidth)} ${facts}`);
 		ids.push(row.id);
 	}
-	while (rows.length < MODEL_LIST_TOP + MODEL_ROWS) {
+	while (rows.length < MODEL_LIST_TOP + budget) {
 		rows.push("");
 		ids.push(undefined);
 	}
@@ -404,16 +406,18 @@ function paintAdvisorConfig(node: UiNode, cx: PaintContext): Block {
 	switch (screen.k) {
 		case "roster":
 		case "list": {
-			left = selectList(theme, screen.options, screen.cursor, pane, Math.max(1, screen.options.length)).rows;
-			for (let i = 0; i < screen.options.length && i < body; i++)
-				hits.push({ row: 1 + i, col: 2, width: pane, height: 1, node, item: `row:${i}` });
+			const { rows, first } = selectList(theme, screen.options, screen.cursor, pane, body);
+			left = rows;
+			// selectList can append a hint after the visible options; it is not an option.
+			for (let i = 0; i < body && first + i < screen.options.length; i++)
+				hits.push({ row: 1 + i, col: 2, width: pane, height: 1, node, item: `row:${first + i}` });
 			break;
 		}
 		case "input":
 			left = [inputLine(screen.text, screen.cursor, pane, "> ")];
 			break;
 		case "models": {
-			const models = modelRows(theme, screen, pane);
+			const models = modelRows(theme, screen, pane, body);
 			left = models.rows;
 			for (let i = 0; i < models.ids.length && i < body; i++) {
 				const id = models.ids[i];

@@ -12,6 +12,7 @@
 - Use slash commands from OMP Companion while a turn runs. OMP applies the same command handlers and input hooks as the terminal. Ask a side question with `/btw` or `?` and read the answer separately.
 - Read side answers as they stream and follow up in OMP Companion without sending the question to the main agent.
 - OMP Companion now confirms uploads when the agent starts the turn, without waiting for the reply.
+- With a compatible hub, OMP records Companion submissions before dispatch. A device can check delivery after a disconnect without repeating the command.
 - Check each model’s context limit in OMP Companion and change the active session’s model without changing your default.
 - Navigate the model and reasoning effort pickers from OMP Companion with `/switch` and `/effort`.
 - Open Model Hub with `/model` in OMP Companion to assign models to roles. Sign in from the terminal.
@@ -24,6 +25,10 @@
 - View goal progress in OMP Companion. Set a goal, change its budget, pause or resume it, or drop it from the session.
 - Follow live activity in OMP Companion, including context loading progress and tool execution when the provider reports them.
 - In Arboreal binaries, run `omp install --bundled` to list offline extensions. Add names to install them in the active profile without replacing local copies.
+- Complete slash command arguments in Companion, including model names and suggestions from extensions, even during a turn.
+- Check advisor status and configure advisors from Companion without returning to the terminal.
+- Use Send Immediate in Companion to interrupt the active turn and send a new prompt.
+- Change reasoning effort in Companion. The selector lists the levels available for the session model.
 
 ### Fixed
 

@@ -1,6 +1,7 @@
 import { afterEach, expect, it, spyOn } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { CollabGuestLink } from "../src/collab/guest";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -14,11 +15,13 @@ import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { AgentSession } from "../src/session/agent-session";
 import type { AgentSessionHandle } from "../src/session/agent-session-handle";
 import { AuthStorage } from "../src/session/auth-storage";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "../src/session/messages";
 import { CURRENT_SESSION_VERSION } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
 import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
-import { useSessionHarness } from "./helpers/agent-session-8";
+import { messageTexts, type TestSessionOptions, useSessionHarness } from "./helpers/agent-session-8";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { testModel } from "./helpers/t-model-3";
 
 const controlsToDispose: CompanionControls[] = [];
@@ -68,6 +71,54 @@ function fixture(
 	});
 	controlsToDispose.push(controls);
 	return { controls, manager, mode };
+}
+
+function interruptibleResponse(): { entered: Promise<void>; response: MockHandler } {
+	const entered = Promise.withResolvers<void>();
+	return {
+		entered: entered.promise,
+		async response(_context, options) {
+			const signal = options?.signal;
+			if (!signal) throw new Error("Expected an interruptible stream");
+			const stopped = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => stopped.resolve(), { once: true });
+			entered.resolve();
+			await stopped.promise;
+			return { content: ["Interrupted"] };
+		},
+	};
+}
+
+function immediateFixture(options: TestSessionOptions, terminalOnly = () => false, beforeSubmit?: () => Promise<void>) {
+	initTheme();
+	const fixture = harness.create(options);
+	const { session, sessionManager, settings } = fixture;
+	const ctx = createInteractiveModeContext({
+		session,
+		sessionManager,
+		settings,
+		isGuidedGoalInterviewActive: () => false,
+		withLocalSubmission: (_text, dispatch) => dispatch(),
+		loopModeEnabled: true,
+		loopPrompt: "First prompt",
+	});
+	ctx.pauseLoop = () => {
+		ctx.loopPrompt = undefined;
+	};
+	ctx.setLoopPrompt = text => {
+		ctx.loopPrompt = text;
+	};
+	const submit = new InputController(ctx).setupEditorSubmitHandler();
+	const mode = Object.assign(ctx, { hasPendingSubmission: () => false });
+	const controls = createCompanionControls(mode as unknown as InteractiveMode, {
+		terminalOnly,
+		submitImmediate: async (text, id, input) => {
+			await beforeSubmit?.();
+			return submit(text, id, undefined, undefined, undefined, undefined, input);
+		},
+	});
+	controlsToDispose.push(controls);
+	return { ...fixture, controls, ctx };
 }
 
 function register(id: string, session: AgentSessionHandle | null, status: "running" | "parked" = "running") {
@@ -180,6 +231,131 @@ it.each(["steer", "followUp"] as const)("refuses stale %s after preparing the te
 	expect(session.getQueuedMessages().steering).toEqual([]);
 	expect(session.getQueuedMessages().followUp).toEqual([]);
 });
+
+it("interrupts once, sends the replacement before queued input, and keeps the terminal draft", async () => {
+	const { entered, response } = interruptibleResponse();
+	const { controls, ctx, session, mock } = immediateFixture({
+		mock: {
+			responses: [response, { content: ["Replacement answered"] }, { content: ["Follow-up answered"] }],
+		},
+	});
+	ctx.composer.setText("Terminal draft");
+	ctx.composer.setSubmitTransform(text => (text === "Turn this into a command" ? "/new" : text));
+	const original = session.prompt("First prompt");
+	await entered;
+	expect(controls.snapshot().immediate).toBe(true);
+	await session.followUp("Queued follow-up");
+
+	for (const text of ["/new", "=> later", "! echo no", "Turn this into a command"]) {
+		await expect(controls.execute({ op: "immediate", text })).rejects.toThrow("not commands");
+	}
+	expect(session.isAborting).toBe(false);
+	expect(session.isRunActive).toBe(true);
+	expect(session.getQueuedMessages().followUp).toEqual(["Queued follow-up"]);
+
+	await controls.execute({ op: "immediate", text: "Replacement" });
+	await original;
+	await session.waitForRunEnd();
+	expect(mock.calls.slice(1).map(call => messageTexts(call.context.messages.filter(m => m.role === "user")))).toEqual([
+		["First prompt", "Replacement"],
+		["First prompt", "Replacement", "Queued follow-up"],
+	]);
+	expect(ctx.composer.text()).toBe("Terminal draft");
+	expect(ctx.loopPrompt).toBeUndefined();
+});
+
+it.each(["text", "skill"])("refuses to interrupt a %s follow-up delivered during immediate preflight", async kind => {
+	const release = Promise.withResolvers<void>();
+	const first = Promise.withResolvers<void>();
+	const next = interruptibleResponse();
+	const { controls, session, mock } = immediateFixture(
+		{
+			mock: {
+				responses: [
+					async () => {
+						first.resolve();
+						await release.promise;
+						return { content: ["First answer"] };
+					},
+					next.response,
+					{ content: ["Unexpected replacement"] },
+				],
+			},
+		},
+		undefined,
+		async () => {
+			release.resolve();
+			await next.entered;
+		},
+	);
+	const original = session.prompt("First");
+	await first.promise;
+	controls.snapshot();
+	if (kind === "skill") {
+		await session.promptCustomMessage(
+			{ customType: SKILL_PROMPT_MESSAGE_TYPE, attribution: "user", content: "Second", display: true },
+			{ streamingBehavior: "followUp" },
+		);
+	} else {
+		await session.followUp("Second");
+	}
+	const abort = spyOn(session, "abort");
+	try {
+		await expect(controls.execute({ op: "immediate", text: "Replacement" })).rejects.toThrow("active run changed");
+		expect(abort).not.toHaveBeenCalled();
+		expect(session.isRunActive).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+	} finally {
+		await session.abort();
+		await original;
+	}
+});
+
+it("refuses Immediate before abort when a terminal command starts during preflight", async () => {
+	const { entered, response } = interruptibleResponse();
+	const { controls, session } = immediateFixture({ mock: { responses: [response] } }, undefined, async () => {
+		Object.defineProperty(session, "isBashRunning", { value: true, configurable: true });
+	});
+	const original = session.prompt("First");
+	await entered;
+	const abort = spyOn(session, "abort");
+	try {
+		await expect(controls.execute({ op: "immediate", text: "Replacement" })).rejects.toThrow();
+		expect(abort).not.toHaveBeenCalled();
+		expect(session.isRunActive).toBe(true);
+	} finally {
+		Reflect.deleteProperty(session, "isBashRunning");
+		await session.abort();
+		await original;
+	}
+});
+
+it.each(["decision", "session"] as const)(
+	"does not send the replacement if the %s changes during interruption",
+	async changed => {
+		const { entered, response } = interruptibleResponse();
+		let terminalOnly = false;
+		const { controls, session, sessionManager, mock } = immediateFixture(
+			{ mock: { responses: [response] } },
+			() => terminalOnly,
+		);
+		const abort = session.abort.bind(session);
+		const sessionId = spyOn(sessionManager, "getSessionId");
+		spyOn(session, "abort").mockImplementationOnce(async options => {
+			await abort(options);
+			if (changed === "decision") terminalOnly = true;
+			else sessionId.mockReturnValue("other-session");
+		});
+		const original = session.prompt("First prompt");
+		await entered;
+
+		await expect(controls.execute({ op: "immediate", text: "Replacement" })).rejects.toThrow(
+			changed === "decision" ? "open dialog" : "changed sessions or branches",
+		);
+		await original;
+		expect(mock.calls).toHaveLength(1);
+	},
+);
 
 it("does not let a stale Stop target a same-name revived agent", async () => {
 	const { controls } = fixture();

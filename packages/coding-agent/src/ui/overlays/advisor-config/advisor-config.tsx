@@ -37,6 +37,7 @@ import {
 	formatCompactQuota,
 	type WatchdogConfigDoc,
 } from "../../../advisor/advisor-config-types";
+import { AdvisorConfigFileChangedError, slugifyAdvisorName } from "../../../advisor/config";
 import { getThinkingLevelMetadata, parseThinkingLevel } from "../../../thinking/levels";
 import { fuzzyRank } from "../../../utils/fuzzy";
 import { sanitizeDisplayWarning, sanitizeDisplayWarnings } from "../../../utils/render-utils";
@@ -85,6 +86,8 @@ export interface AdvisorConfigOverlayProps {
 	/** Its contents (edited in place). */
 	readonly doc: WatchdogConfigDoc;
 	readonly callbacks: AdvisorConfigCallbacks;
+	/** Companion's projected controls do not edit text or show instruction contents. */
+	readonly navigationOnly?: boolean;
 	/** Wall clock for quota reset times (default `Date.now`). */
 	readonly now?: () => number;
 }
@@ -123,13 +126,14 @@ type Screen =
 	  }
 	| { readonly k: "review-mode"; readonly index: number; readonly cursor: number }
 	| { readonly k: "review-interval"; readonly index: number; readonly line: LineState }
+	| { readonly k: "interval-steps"; readonly index: number; readonly value: number; readonly cursor: number }
 	| { readonly k: "sync-backlog"; readonly index: number; readonly cursor: number }
 	| { readonly k: "tools"; readonly index: number; readonly selected: readonly string[]; readonly cursor: number }
 	| { readonly k: "instructions"; readonly index: number; readonly text: string; readonly cursor: number };
 
 type ListScreen = Extract<
 	Screen,
-	{ cursor: number; k: "list" | "detail" | "thinking" | "review-mode" | "sync-backlog" | "tools" }
+	{ cursor: number; k: "list" | "detail" | "thinking" | "review-mode" | "interval-steps" | "sync-backlog" | "tools" }
 >;
 
 /** A list screen's option: its value, the terminal label and description. */
@@ -145,6 +149,7 @@ function isListScreen(screen: Screen): screen is ListScreen {
 		screen.k === "detail" ||
 		screen.k === "thinking" ||
 		screen.k === "review-mode" ||
+		screen.k === "interval-steps" ||
 		screen.k === "sync-backlog" ||
 		screen.k === "tools"
 	);
@@ -208,13 +213,15 @@ function hitRange(label: string, query: string): [number, number][] | undefined 
 }
 
 export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode {
-	const { deps, callbacks: cb } = props;
+	const { deps, callbacks: cb, navigationOnly } = props;
 	const now = props.now ?? Date.now;
 	const scope = signal<AdvisorConfigScope>(props.scope);
 	const doc = signal<WatchdogConfigDoc>(props.doc);
 	/** Bumped on every in-place edit of the doc. */
 	const revision = signal(0);
 	const dirty = signal(false);
+	const pending = signal(false);
+	const notice = signal<string | undefined>(undefined);
 	const reports = signal<UsageReport[] | null>(null);
 	const screen = signal<Screen>({ k: "list", cursor: 0 });
 	/** Bumped whenever the preview's scroll resets. */
@@ -238,8 +245,17 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			previewEpoch.update(n => n + 1);
 		});
 	};
-	const fail = (err: unknown): void =>
-		cb.notify(`Advisor config: ${err instanceof Error ? err.message : String(err)}`);
+	const notify = (message: string): void => {
+		if (navigationOnly) notice.set(message);
+		else cb.notify(message);
+	};
+	const fail = (err: unknown): void => {
+		if (navigationOnly) {
+			notify(err instanceof AdvisorConfigFileChangedError ? err.message : "Could not update advisor configuration.");
+		} else {
+			notify(`Advisor config: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	};
 
 	const ensureRosterVisible = (): void => {
 		if (untrack(doc).advisors.length === 0) edit(current => current.advisors.push({ name: "default" }), false);
@@ -265,9 +281,14 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			label: `${advisor.enabled === false ? "○" : "●"} ${advisor.name || "(unnamed)"}`,
 			description: `${modelLabel(advisor)} · ${formatAdvisorTools(advisor.tools)} · review ${advisor.reviewMode ?? "turn"}/${advisor.reviewInterval ?? 1}`,
 		}));
+		items.push({ value: "add", label: "+ Add advisor" });
+		if (!navigationOnly)
+			items.push({
+				value: "shared",
+				label: "Shared instructions",
+				description: previewLineOrNone(doc().instructions),
+			});
 		items.push(
-			{ value: "add", label: "+ Add advisor" },
-			{ value: "shared", label: "Shared instructions", description: previewLineOrNone(doc().instructions) },
 			{ value: "scope", label: `Scope: ${scope()}`, description: `→ ${otherScope()}` },
 			{ value: "save", label: "Save & apply" },
 			{ value: "close", label: "Close" },
@@ -276,21 +297,24 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	};
 
 	const detailItems = (advisor: AdvisorConfig): Item[] => {
-		const items: Item[] = [
-			{ value: "name", label: "Name", description: advisor.name },
+		const items: Item[] = [];
+		if (!navigationOnly) items.push({ value: "name", label: "Name", description: advisor.name });
+		items.push(
 			{ value: "toggleEnabled", label: "Enabled", description: advisor.enabled === false ? "○ off" : "● on" },
 			{ value: "model", label: "Model", description: modelLabel(advisor) },
 			{ value: "reviewMode", label: "Review mode", description: advisor.reviewMode ?? "turn" },
 			{ value: "reviewInterval", label: "Review interval", description: String(advisor.reviewInterval ?? 1) },
 			{ value: "syncBacklog", label: "Sync backlog", description: syncBacklogLabel(advisor) },
-		];
-		if (advisor.model?.trim()) items.push({ value: "resetModel", label: "Reset model to advisor-role default" });
-		items.push(
-			{ value: "tools", label: "Tools", description: formatAdvisorTools(advisor.tools) },
-			{ value: "instructions", label: "Instructions", description: previewLineOrNone(advisor.instructions) },
-			{ value: "delete", label: "Delete this advisor" },
-			{ value: "back", label: "Back" },
 		);
+		if (advisor.model?.trim()) items.push({ value: "resetModel", label: "Reset model to advisor-role default" });
+		items.push({ value: "tools", label: "Tools", description: formatAdvisorTools(advisor.tools) });
+		if (!navigationOnly)
+			items.push({
+				value: "instructions",
+				label: "Instructions",
+				description: previewLineOrNone(advisor.instructions),
+			});
+		items.push({ value: "delete", label: "Delete this advisor" }, { value: "back", label: "Back" });
 		return items;
 	};
 
@@ -343,6 +367,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return advisor ? detailItems(advisor) : [];
 			case "review-mode":
 				return advisor ? reviewItems(advisor) : [];
+			case "interval-steps":
+				return [
+					{ value: "decrease", label: "Decrease by 1" },
+					{ value: "increase", label: "Increase by 1" },
+					{ value: "done", label: `Use interval ${current.value}` },
+				];
 			case "sync-backlog":
 				return advisor ? syncItems(advisor) : [];
 			case "tools":
@@ -391,7 +421,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			const selected = canonical && models().find(entry => entry.selector === canonical)?.selector;
 			const warning = selected
 				? undefined
-				: `${model ? "Model not in this picker" : "Unavailable model"}: ${sanitizeDisplayWarning(selector)}`;
+				: `${model ? "Model not in this picker" : "Unavailable model"}${navigationOnly ? "" : `: ${sanitizeDisplayWarning(selector)}`}`;
 			choices.set(selector, { selected, warning });
 		}
 		return choices;
@@ -447,6 +477,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	};
 
 	const showInstructionsEditor = (index: number): void => {
+		if (navigationOnly) return;
 		const current = untrack(doc);
 		const text = (index < 0 ? current.instructions : current.advisors[index]?.instructions) ?? "";
 		setScreen({ k: "instructions", index, text, cursor: text.length });
@@ -455,7 +486,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const listSelect = async (value: string): Promise<void> => {
 		switch (value) {
 			case "add":
-				edit(current => current.advisors.push({ name: `Advisor ${current.advisors.length + 1}` }));
+				edit(current => {
+					const taken = new Set(current.advisors.map(advisor => slugifyAdvisorName(advisor.name)));
+					let number = current.advisors.length + 1;
+					while (taken.has(`advisor-${number}`)) number++;
+					current.advisors.push({ name: `Advisor ${number}` });
+				});
 				showDetail(untrack(advisors).length - 1);
 				return;
 			case "shared":
@@ -463,7 +499,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return;
 			case "scope": {
 				if (untrack(dirty)) {
-					cb.notify('Unsaved changes — "Save & apply" or Close before switching scope.');
+					notify(
+						navigationOnly
+							? "Unsaved changes. Save or close before switching scope."
+							: 'Unsaved changes — "Save & apply" or Close before switching scope.',
+					);
 					return;
 				}
 				const next = untrack(otherScope);
@@ -473,7 +513,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					scope.set(next);
 				});
 				// The host reports the opening file's problems itself; switches report the new file's.
-				if (loaded.warnings?.length) {
+				if (!navigationOnly && loaded.warnings?.length) {
 					const message = `WATCHDOG.yml: ${sanitizeDisplayWarnings(loaded.warnings).join("; ")}`;
 					if (cb.warn) cb.warn(message);
 					else cb.notify(message);
@@ -483,6 +523,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			}
 			case "save": {
 				const current = untrack(doc);
+				if (navigationOnly && current.warnings?.length) {
+					notify("Open the terminal to repair this file before saving.");
+					return;
+				}
 				await cb.save(untrack(scope), isSyntheticDefault(current) ? { ...current, advisors: [] } : current);
 				// The rewritten file holds only normalized entries: the load-time warnings no longer apply.
 				batch(() => {
@@ -491,6 +535,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					}, false);
 					dirty.set(false);
 				});
+				if (navigationOnly) notify("Saved and applied.");
 				showList();
 				return;
 			}
@@ -502,7 +547,17 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		if (match) showDetail(Number(match[1]));
 	};
 
-	const runListSelect = (value: string): void => void listSelect(value).catch(fail);
+	const runListSelect = (value: string): void => {
+		if (untrack(pending)) return;
+		const changingFile = navigationOnly && (value === "save" || value === "scope");
+		if (navigationOnly) notice.set(undefined);
+		if (changingFile) pending.set(true);
+		void listSelect(value)
+			.catch(fail)
+			.finally(() => {
+				if (changingFile) pending.set(false);
+			});
+	};
 
 	const detailSelect = (index: number, field: string): void => {
 		const advisor = untrack(advisors)[index];
@@ -515,7 +570,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				showDetail(index);
 				return;
 			case "name":
-				if (advisor) setScreen({ k: "name", index, line: { text: advisor.name, cursor: advisor.name.length } });
+				if (advisor && !navigationOnly)
+					setScreen({ k: "name", index, line: { text: advisor.name, cursor: advisor.name.length } });
 				return;
 			case "model":
 				showModelPicker(index);
@@ -528,8 +584,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			}
 			case "reviewInterval": {
 				if (!advisor) return showList();
-				const text = String(advisor.reviewInterval ?? 1);
-				setScreen({ k: "review-interval", index, line: { text, cursor: text.length } });
+				const value = advisor.reviewInterval ?? 1;
+				if (navigationOnly) setScreen({ k: "interval-steps", index, value, cursor: 1 });
+				else {
+					const text = String(value);
+					setScreen({ k: "review-interval", index, line: { text, cursor: text.length } });
+				}
 				return;
 			}
 			case "syncBacklog": {
@@ -592,6 +652,14 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					if (advisor) advisor.reviewMode = item.value === "turn" ? undefined : "agent-end";
 				});
 				showDetail(current.index);
+				return;
+			case "interval-steps":
+				if (item.value === "done") applyInterval(current.index, current.value);
+				else {
+					const delta = item.value === "increase" ? 1 : -1;
+					const value = Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, current.value + delta));
+					screen.set({ ...current, value });
+				}
 				return;
 			case "sync-backlog":
 				edit(doc => {
@@ -666,11 +734,15 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			cb.notify("Review interval must be a positive integer.");
 			return;
 		}
+		applyInterval(current.index, interval);
+	};
+
+	const applyInterval = (index: number, interval: number): void => {
 		edit(doc => {
-			const advisor = doc.advisors[current.index];
+			const advisor = doc.advisors[index];
 			if (advisor) advisor.reviewInterval = interval === 1 ? undefined : interval;
 		});
-		showDetail(current.index);
+		showDetail(index);
 	};
 
 	const submitName = (current: Extract<Screen, { k: "name" }>): void => {
@@ -723,15 +795,28 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
+		if (untrack(pending)) return true;
 		const current = untrack(screen);
+		const navKey = navigationOnly ? key.id : listKeyId(key);
 		if (isListScreen(current)) {
 			const items = untrack(() => itemsOf(current));
-			switch (listKeyId(key)) {
+			switch (navKey) {
 				case "up":
 					moveList(current, current.cursor - 1);
 					return true;
 				case "down":
 					moveList(current, current.cursor + 1);
+					return true;
+				case "pageUp":
+				case "pageDown":
+					if (!navigationOnly) return false;
+					moveList(
+						current,
+						Math.max(
+							0,
+							Math.min(items.length - 1, current.cursor + (navKey === "pageUp" ? -MODEL_PAGE : MODEL_PAGE)),
+						),
+					);
 					return true;
 				case "enter": {
 					const item = items[current.cursor];
@@ -762,7 +847,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return true;
 			}
 			case "model": {
-				switch (listKeyId(key)) {
+				switch (navKey) {
 					case "up":
 						moveModel(current, -1, true);
 						return true;
@@ -782,6 +867,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 						cancelModel(current);
 						return true;
 				}
+				if (navigationOnly) return false;
 				const query = editLine(current.query, key);
 				if (!query) return false;
 				setQuery(current, query);
@@ -837,9 +923,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const colon = value.indexOf(":");
 		const op = value.slice(0, colon);
 		const arg = value.slice(colon + 1);
-		if (op === "pick" && current.k === "model") {
-			if (arg === current.selected) pickModel(current.index, arg);
-			else screen.set({ ...current, selected: arg });
+		if (current.k === "model") {
+			if (op === "wheel") moveModel(current, Number(arg), true);
+			else if (op === "pick") {
+				if (arg === current.selected) pickModel(current.index, arg);
+				else screen.set({ ...current, selected: arg });
+			}
 			return;
 		}
 		if (!isListScreen(current)) return;
@@ -861,6 +950,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	};
 
 	const onEvent = (event: UiEvent): void => {
+		if (untrack(pending)) return;
 		// The review-interval card's buttons, on its Enter and Esc paths.
 		if (event.type === "action" && (event.act === "field-save" || event.act === "field-cancel")) {
 			const current = untrack(screen);
@@ -910,7 +1000,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 						advisor.tools = tools;
 					});
 					changed = true;
-				} else if (event.item === "name" && typeof value === "string" && value.trim()) {
+				} else if (!navigationOnly && event.item === "name" && typeof value === "string" && value.trim()) {
 					edit(() => {
 						advisor.name = value.trim();
 					});
@@ -923,7 +1013,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 						advisor.reviewMode = mode === "turn" ? undefined : mode;
 					});
 					changed = true;
-				} else if (event.item === "reviewInterval" && (typeof value === "number" || value === null)) {
+				} else if (
+					!navigationOnly &&
+					event.item === "reviewInterval" &&
+					(typeof value === "number" || value === null)
+				) {
 					const interval = value ?? 1;
 					if (!Number.isSafeInteger(interval) || interval < 1) return;
 					edit(() => {
@@ -1016,7 +1110,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			icon: "advisor",
 			group: "Advisors",
 		}));
-		out.push({ id: "shared", label: "Shared instructions", icon: "doc", group: "All advisors" });
+		if (!navigationOnly) out.push({ id: "shared", label: "Shared instructions", icon: "doc", group: "All advisors" });
 		return out;
 	});
 
@@ -1025,7 +1119,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const index = pageIndex();
 		const advisor = index < 0 ? undefined : advisors()[index];
 		const out: TspPrefsProps["sections"][number][] = [];
-		if (current.warnings?.length) {
+		if (current.warnings?.length && !navigationOnly) {
 			out.push({
 				id: "warnings",
 				title: "Config problems",
@@ -1046,7 +1140,9 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					hint: "Run this advisor alongside the session.",
 					control: { k: "switch", on: advisor.enabled !== false },
 				},
-				{ id: "name", label: "Name", control: { k: "text", value: advisor.name } },
+				...(!navigationOnly
+					? [{ id: "name", label: "Name", control: { k: "text" as const, value: advisor.name } }]
+					: []),
 				{
 					id: "model",
 					label: "Model",
@@ -1073,7 +1169,9 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					label: "Review interval",
 					hint: "Review every Nth eligible update; skipped updates join the next review.",
 					changed: advisor.reviewInterval !== undefined ? true : undefined,
-					control: { k: "number", value: advisor.reviewInterval ?? 1, min: 1, step: 1 },
+					control: navigationOnly
+						? { k: "action", label: String(advisor.reviewInterval ?? 1), act: "edit" }
+						: { k: "number", value: advisor.reviewInterval ?? 1, min: 1, step: 1 },
 				},
 				{
 					id: "syncBacklog",
@@ -1104,12 +1202,16 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 						options: deps.availableToolNames.map(name => ({ value: name, label: name })),
 					},
 				},
-				{
-					id: "instructions",
-					label: "Instructions",
-					hint: previewLineOrNone(advisor.instructions),
-					control: { k: "action", label: "Edit…", act: "edit" },
-				},
+				...(!navigationOnly
+					? [
+							{
+								id: "instructions",
+								label: "Instructions",
+								hint: previewLineOrNone(advisor.instructions),
+								control: { k: "action" as const, label: "Edit…", act: "edit" },
+							},
+						]
+					: []),
 				{ id: "delete", label: "Delete this advisor", control: { k: "action", label: "Delete", act: "delete" } },
 			];
 			out.push({ id: "advisor", title: advisor.name || "Advisor", rows });
@@ -1171,7 +1273,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const current = doc();
 		const lines: AdvisorPreviewLine[] = [];
 		// The fullscreen overlay hides the host's warning toasts: the file's load problems stay pinned on top.
-		if (current.warnings?.length) {
+		if (navigationOnly) {
+			const message = notice() ?? (current.warnings?.length ? "Open the terminal to repair this file." : undefined);
+			if (message) lines.push({ text: message, wrap: true }, { text: "" });
+		} else if (current.warnings?.length) {
 			lines.push({
 				text: `${currentTheme().symbols.symbol("status.warning")} Config problems — dropped while loading:`,
 				style: "warning",
@@ -1211,7 +1316,6 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	};
 
 	const advisorPreview = (advisor: AdvisorConfig): AdvisorPreviewLine[] => {
-		const instructions = advisor.instructions?.trim();
 		const lines: AdvisorPreviewLine[] = [
 			{ text: advisor.name || "(unnamed)", style: "strong" },
 			{ text: "" },
@@ -1220,10 +1324,20 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			{ label: "Tools:", text: formatAdvisorTools(advisor.tools) },
 			{ label: "Review:", text: formatReviewCadence(advisor) },
 			{ label: "Sync backlog:", text: syncBacklogLabel(advisor) },
-			{ text: "" },
-			{ text: "Instructions:", style: "dim" },
-			instructions ? { text: instructions, wrap: true } : { text: "(none)", style: "muted" },
 		];
+		if (navigationOnly) {
+			lines.push(
+				{ text: "" },
+				{ text: "To edit names or instructions, open the editor in the terminal.", wrap: true },
+			);
+		} else {
+			const instructions = advisor.instructions?.trim();
+			lines.push(
+				{ text: "" },
+				{ text: "Instructions:", style: "dim" },
+				instructions ? { text: instructions, wrap: true } : { text: "(none)", style: "muted" },
+			);
+		}
 		const stat = cb.stats?.().find(s => s.name === (advisor.name || "default"));
 		if (stat && (stat.status === "running" || stat.status === "quota_exhausted")) {
 			const spend = [`${stat.tokens.input.toLocaleString()} in`, `${stat.tokens.output.toLocaleString()} out`];
@@ -1277,8 +1391,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const selected = visible.find(entry => entry.selector === current.selected);
 		return {
 			k: "models",
-			query: current.query.text,
-			cursor: current.query.cursor,
+			search: navigationOnly ? undefined : current.query,
 			rows,
 			selected: current.selected,
 			warning: modelChoice(advisors()[current.index])?.warning,
@@ -1287,6 +1400,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	};
 
 	const footer = (current: Screen): string => {
+		if (navigationOnly) {
+			if (pending()) return "Updating configuration…";
+			if (current.k === "tools") return "↑↓ Move · Enter Toggle · Esc Apply";
+			if (current.k === "model") return "↑↓ Browse · Enter / click twice Select · Esc Back";
+			return `↑↓ Move · Enter / click Select · Esc ${current.k === "list" ? "Close" : "Back"}`;
+		}
 		const ok = bindingGlyph("tui.select.confirm", "enter");
 		const save = bindingGlyph("tui.input.submit", "enter");
 		const esc = bindingGlyph("tui.select.cancel", "escape");
@@ -1307,6 +1426,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return `${ok} / click choose review mode · ${esc} back`;
 			case "review-interval":
 				return `Type a positive integer · ${save} save · ${esc} cancel`;
+			case "interval-steps":
 			case "sync-backlog":
 				return `${ok} / click choose catch-up policy · ${esc} back`;
 			case "tools":
@@ -1405,6 +1525,17 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					actions: select,
 				};
 				break;
+			case "interval-steps":
+				sheet = {
+					title: "Review interval",
+					subtitle: `Review every ${current.value} eligible updates.`,
+					icon: "review",
+					noun: "choices",
+					current: [],
+					items: items.map(item => ({ id: item.value, label: item.label })),
+					actions: select,
+				};
+				break;
 			case "sync-backlog":
 				sheet = {
 					title: "Sync backlog",
@@ -1495,14 +1626,14 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				size="md"
 				layout="rows"
 				preview="below"
-				placeholder="Search models…"
+				placeholder={navigationOnly ? undefined : "Search models…"}
 				items={items}
 				order={order}
 				columns={MODEL_COLUMNS}
 				current={modelCurrent ? [modelCurrent] : undefined}
 				selected={current.selected ?? null}
-				query={query}
-				cursor={current.query.cursor}
+				query={navigationOnly ? null : query}
+				cursor={navigationOnly ? undefined : current.query.cursor}
 				hits={hits}
 				total={catalogue.length}
 				empty="No models available"

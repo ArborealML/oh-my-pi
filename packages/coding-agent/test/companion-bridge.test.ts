@@ -13,6 +13,7 @@ import { CompanionBridge, companionOptions } from "../src/modes/companion-bridge
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
 import type { CompanionControls, ControlState } from "../src/modes/companion-controls";
 import type { CompanionFile } from "../src/modes/companion-files";
+import { CompanionReceipts } from "../src/modes/companion-receipts";
 import type { CompanionTurns } from "../src/modes/companion-turns";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
@@ -30,6 +31,7 @@ interface StateFrame {
 	state: {
 		session: { id: string; busy: boolean; managed: boolean };
 		revision: string;
+		receipts?: string;
 		commands: string[];
 		turns?: boolean;
 		branch: string;
@@ -53,6 +55,7 @@ interface StateFrame {
 
 type Frame =
 	| StateFrame
+	| { type: "receipt"; id: string; request: string; command: string; status: string }
 	| { type: "history"; messages: StateFrame["state"]["messages"]; history: StateFrame["state"]["history"] }
 	| {
 			type: "agentchat";
@@ -85,6 +88,7 @@ function link(
 	submit: (text: string, id: string, images?: ImageContent[], files?: readonly CompanionFile[]) => Promise<void>,
 	options: {
 		todos?: () => TodoPhase[];
+		receipts?: CompanionReceipts;
 		activity?: () => string | undefined;
 		controls?: CompanionControls;
 		mask?: (text: string) => string;
@@ -188,6 +192,142 @@ function link(
 		},
 	};
 }
+
+it("records admission before dispatch, rejects changed input and recovers a settled upload after restart", async () => {
+	using dir = TempDir.createSync("companion-receipts-");
+	const receipts = new CompanionReceipts(dir.path());
+	const command = `${receipts.scope}:${crypto.randomUUID()}`;
+	const started = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	let calls = 0;
+	const controls: CompanionControls = {
+		snapshot: () => ({ running: false, queue: [], agents: [], images: true, files: true }),
+		async execute() {
+			calls++;
+		},
+		dispose() {},
+	};
+	const connection = link(
+		async () => {
+			calls++;
+			started.resolve();
+			await finish.promise;
+		},
+		{ receipts, controls },
+	);
+	const fields = {
+		type: "submit",
+		id: "first",
+		text: "private synthetic input",
+		command,
+		images: [pixel],
+		files: [{ name: "a", data: "YQ==" }],
+	};
+	const { revision } = (await connection.next("state")).state;
+	try {
+		connection.send({ ...fields, revision, request: "original" });
+		await started.promise;
+		const other = new CompanionReceipts(dir.path());
+		try {
+			expect(other.lookup(command, connection.session)).toBe("unknown");
+		} finally {
+			other.close();
+		}
+		connection.send({ type: "receipt", id: "first", command, request: "lookup" });
+		expect((await connection.next("receipt")).status).toBe("admitted");
+		connection.send({ ...fields, revision, request: "concurrent" });
+		expect((await connection.next("result")).error).toMatch(/already received/);
+		finish.resolve();
+		expect((await connection.next("result", f => f.request === "original")).error).toBeUndefined();
+	} finally {
+		finish.resolve();
+		connection.close();
+	}
+	const restored = link(
+		async () => {
+			calls++;
+		},
+		{ receipts: new CompanionReceipts(dir.path()), controls },
+	);
+	try {
+		const state = (await restored.next("state")).state;
+		expect(state.receipts).toBe(receipts.scope);
+		restored.send({ type: "receipt", id: "first", command, request: "after" });
+		expect((await restored.next("receipt")).status).toBe("settled");
+		restored.send({ ...fields, revision, request: "retry" });
+		expect((await restored.next("result")).error).toBeUndefined();
+		for (const change of [
+			{ text: "different" },
+			{ images: [] },
+			{ files: [{ name: "b", data: "YQ==" }] },
+			{ files: [{ name: "a", data: "Yg==" }] },
+			{ type: "control", action: { op: "steer", text: fields.text } },
+		]) {
+			restored.send({ ...fields, ...change, revision: state.revision, request: crypto.randomUUID() });
+			expect((await restored.next("result")).error).toMatch(/different submission/);
+		}
+		restored.session.project = "/another";
+		restored.send({ type: "receipt", id: "first", command, request: "another" });
+		expect((await restored.next("receipt")).status).toBe("unknown");
+		expect(calls).toBe(1);
+	} finally {
+		restored.close();
+	}
+});
+
+it("never replays interrupted input, even with an empty transcript or a replacement journal", async () => {
+	using dir = TempDir.createSync("companion-interrupt-");
+	const owner = { id: "session", project: "/workspace", sessionFile: "/store/one" };
+	const input = { op: "message", target: "worker", text: "continue" };
+	const first = new CompanionReceipts(dir.path());
+	const id = `${first.scope}:${crypto.randomUUID()}`;
+	const admission = first.prepare(id, owner, input);
+	if (typeof admission === "string") throw new Error("Expected a fresh command");
+	admission.admit();
+	first.close();
+
+	const second = new CompanionReceipts(dir.path());
+	const replacement = new CompanionReceipts(dir.join("replacement"));
+	try {
+		expect(second.lookup(id, owner)).toBe("unknown");
+		expect(second.prepare(id, owner, input)).toBe("unknown");
+		expect(() => second.prepare(id, owner, { ...input, target: "other" })).toThrow(/different submission/);
+		expect(() => second.prepare(id, owner, { ...input, op: "followUp" })).toThrow(/different submission/);
+		expect(() => second.prepare(id, { ...owner, id: "other" }, input)).toThrow(/different submission/);
+		expect(second.lookup(id, { ...owner, sessionFile: "/store/two" })).toBe("unknown");
+		expect(replacement.lookup(id, owner)).toBe("unknown");
+		expect(() => replacement.prepare(id, owner, input)).toThrow();
+	} finally {
+		second.close();
+		replacement.close();
+	}
+});
+
+it("does not dispatch without a durable record and does not repeat failed input", async () => {
+	using dir = TempDir.createSync("companion-unavailable-");
+	let calls = 0;
+	const send = async () => {
+		calls++;
+		throw new Error("synthetic refusal");
+	};
+	for (const root of [dir.path(), dir.join("receipts.sqlite")]) {
+		const connection = link(send, { receipts: new CompanionReceipts(root) });
+		try {
+			const { revision, receipts } = (await connection.next("state")).state;
+			const command = `${receipts}:${crypto.randomUUID()}`;
+			const fields = { id: "first", command, type: "submit", text: "try", revision };
+			for (const request of ["start", "repeat"]) {
+				connection.send({ ...fields, request });
+				expect((await connection.next("result")).error).toBeDefined();
+			}
+			connection.send({ id: "first", type: "receipt", command, request: "lookup" });
+			expect((await connection.next("receipt")).status).toBe(root === dir.path() ? "failed" : "unknown");
+			expect(calls).toBe(1);
+		} finally {
+			connection.close();
+		}
+	}
+});
 
 it("receipts an idle managed shutdown, but rejects stale, busy, and ordinary sessions", async () => {
 	let closing = false;
@@ -1154,6 +1294,44 @@ it("streams and replies to the current side answer without sending anything to t
 	} finally {
 		connection.close();
 		await controller.dispose();
+	}
+});
+
+it("refuses immediate input for a replaced run and never repeats a request at the same revision", async () => {
+	let run = {};
+	const submissions: string[] = [];
+	const connection = link(async () => {}, {
+		controls: {
+			snapshot: () => ({ running: true, immediate: true, queue: [], agents: [] }),
+			immediateRun: () => run,
+			execute: async action => {
+				if (action.op === "immediate" && action.text) submissions.push(action.text);
+			},
+			dispose: () => {},
+		},
+	});
+	const send = (request: string, revision: string) =>
+		connection.send({
+			type: "control",
+			id: "first",
+			request,
+			revision,
+			action: { op: "immediate", text: "Replacement" },
+		});
+	try {
+		const { state: original } = await connection.next("state");
+		expect(original.controls?.immediate).toBe(true);
+		run = {}; // No idle snapshot between runs.
+		send("old", original.revision);
+		expect((await connection.next("result", frame => frame.request === "old")).error).toMatch(/session changed/i);
+		const { state: current } = await connection.next("state", frame => frame.state.revision !== original.revision);
+		send("current", current.revision);
+		expect((await connection.next("result", frame => frame.request === "current")).error).toBeUndefined();
+		send("repeat", current.revision);
+		expect((await connection.next("result", frame => frame.request === "repeat")).error).toMatch(/session changed/i);
+		expect(submissions).toEqual(["Replacement"]);
+	} finally {
+		connection.close();
 	}
 });
 

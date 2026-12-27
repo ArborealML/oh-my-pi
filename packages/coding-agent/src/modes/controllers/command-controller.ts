@@ -143,6 +143,7 @@ import { buildHotkeysMarkdown } from "../../ui/keys/hotkeys";
 import { actionKey } from "../../ui/keys/hints";
 import { ContextViewerModel, contextHead } from "../../ui/overlays/panels/context-viewer";
 import type { OverlayHandle } from "../../ui/shell/overlays";
+import { commandOutput } from "../command-output";
 import { companionOverlayScope } from "../companion-overlay";
 import { ExecRun } from "../../ui/transcript/exec-run";
 import {
@@ -332,6 +333,7 @@ export class CommandController {
 		this.#closeReportSheet();
 		const native = this.ctx.shell.native();
 		const size = this.ctx.shell.size;
+		const projected = options.companion === true && commandOutput.getStore() !== undefined;
 		/** `measure` sizes the report at its natural height before it is placed. */
 		const placement = signal<"measure" | "inline" | "page" | "sheet">("measure");
 		const { node, dispose } = createRoot(dispose => ({
@@ -340,6 +342,7 @@ export class CommandController {
 				title: options.title,
 				body: options.body(),
 				closeKey: actionKey("app.interrupt", this.ctx.keybindings),
+				projected,
 				focused: () => placement() === "page" || placement() === "sheet",
 				maxRows: () => {
 					const at = placement();
@@ -362,10 +365,8 @@ export class CommandController {
 		}
 		const { columns, rows } = untrack(size);
 		const inline = this.ctx.commandReportRows() ?? rows;
-		const height = renderBlock(node, columns, {
-			env: staticEnvironment(currentTheme()),
-		}).rows.length;
-		if (height > inline) {
+		// The dock is not projected; a remotely requested report needs its own layer.
+		if (projected || renderBlock(node, columns, { env: staticEnvironment(currentTheme()) }).rows.length > inline) {
 			placement.set("page");
 			this.#showSheet(node, dispose, { page: true, focus: node, companion: options.companion });
 			return;
@@ -837,10 +838,12 @@ export class CommandController {
 	async handleAdvisorStatusCommand(): Promise<void> {
 		const session = this.ctx.commandSession();
 		if (!session) return;
+		const companion = commandOutput.getStore() !== undefined;
 		const stats = session.getAdvisorStats();
 		if (!stats.configured) {
 			this.showCommandReport({
 				title: "Advisor Status",
+				companion,
 				body: () => reportTextView("Advisor is disabled."),
 			});
 			return;
@@ -878,8 +881,10 @@ export class CommandController {
 				if (a.model) {
 					info += `${currentTheme().fg("dim", "Model:")} ${a.model.provider}/${a.model.id}\n`;
 				} else if (a.unavailableModel !== undefined) {
-					const selector = sanitizeDisplayWarning(a.unavailableModel);
-					info += `${currentTheme().fg("warning", `Configured model "${selector}" is unavailable.`)}\n`;
+					const warning = companion
+						? "The configured model is unavailable."
+						: `Configured model "${sanitizeDisplayWarning(a.unavailableModel)}" is unavailable.`;
+					info += `${currentTheme().fg("warning", warning)}\n`;
 				} else if (a.status === "no_model") {
 					info += `${currentTheme().fg("dim", "No model is assigned to the 'advisor' role.")}\n`;
 				}
@@ -912,7 +917,8 @@ export class CommandController {
 			}
 			this.showCommandReport({
 				title: `Advisor Status (${stats.advisors.length} advisors)`,
-				body: () => reportTextView(info.trim()),
+				companion,
+				body: () => reportTextView(info.trim() || "No advisors are active."),
 			});
 			return;
 		}
@@ -962,6 +968,7 @@ export class CommandController {
 		if (stats.cost > 0) info += `${currentTheme().fg("dim", "Cost:")} $${stats.cost.toFixed(4)}\n`;
 		this.showCommandReport({
 			title: "Advisor Status",
+			companion,
 			body: () => reportTextView(info.trim()),
 		});
 	}

@@ -308,6 +308,11 @@ export async function loadWatchdogConfigFile(filePath: string): Promise<Watchdog
 			logger.warn("Advisor config: failed to read for edit", { path: filePath, error: String(err) });
 		return { advisors: [] };
 	}
+	return parseWatchdogConfigForEdit(filePath, text);
+}
+
+/** Parse the exact file contents supplied to the advisor editor. */
+export function parseWatchdogConfigForEdit(filePath: string, text: string): WatchdogConfigDoc {
 	let parsed: unknown;
 	try {
 		parsed = YAML.parse(text);
@@ -441,8 +446,12 @@ export function serializeWatchdogConfig(doc: WatchdogConfigDoc): string {
  * empty config behind.
  */
 export async function saveWatchdogConfigFile(filePath: string, doc: WatchdogConfigDoc): Promise<void> {
-	const content = serializeWatchdogConfig(doc);
-	if (!content.trim()) {
+	await writeWatchdogConfigFile(filePath, serializeWatchdogConfig(doc));
+}
+
+/** Persist an already serialized advisor configuration. */
+export async function writeWatchdogConfigFile(filePath: string, content: string | Uint8Array): Promise<void> {
+	if (content.length === 0) {
 		try {
 			await fs.rm(filePath, { force: true });
 		} catch (err) {
@@ -451,4 +460,10 @@ export async function saveWatchdogConfigFile(filePath: string, doc: WatchdogConf
 		return;
 	}
 	await Bun.write(filePath, content);
+}
+
+export class AdvisorConfigFileChangedError extends Error {
+	constructor() {
+		super("The advisor file changed. Close and reopen advisor configuration.");
+	}
 }

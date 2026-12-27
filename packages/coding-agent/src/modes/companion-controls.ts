@@ -20,10 +20,11 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SessionSecrets } from "../secrets/session-secrets";
 import type { AgentSession } from "../session/agent-session";
 import { isAgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
-import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { isUserAuthoredQueuedMessage, queuedTextRegion, replaceQueuedTextRegion } from "../session/queued-messages";
 import { buildSessionContext } from "../session/session-context";
 import type { SessionEntry } from "../session/session-entries";
+import { resolveThinkingArgument } from "../slash-commands/helpers/effort";
 import {
 	loadSessionEntriesReadOnly,
 	loadSessionTranscriptReadOnly,
@@ -43,9 +44,12 @@ export interface ControlState {
 	running: boolean;
 	activity?: string;
 	model?: string;
+	effort?: { current?: string; levels: string[] };
 	images?: true;
 	files?: true;
 	runningInput?: true;
+	runningCompletion?: true;
+	immediate?: true;
 	goal?: GoalControlState;
 	output?: CommandOutput;
 	queue: string[];
@@ -75,6 +79,7 @@ export type ControlAction = GoalControlAction | GeneralControlAction;
 interface GeneralControlAction {
 	op:
 		| "interrupt"
+		| "immediate"
 		| "steer"
 		| "followUp"
 		| "recall"
@@ -84,6 +89,7 @@ interface GeneralControlAction {
 		| "message"
 		| "stop"
 		| "revive"
+		| "effort"
 		| "model";
 	target?: string;
 	text?: string;
@@ -101,6 +107,8 @@ interface AgentControl {
 
 export interface CompanionControls {
 	snapshot(): ControlState;
+	/** Local identity only: invalidate the wire revision when the active run changes. */
+	immediateRun?(): object | undefined;
 	models?(): Iterable<readonly [id: string, contextWindow: number]>;
 	agentChat?(target: string, verify: () => void): Promise<AgentChatTranscript | RemoteAgentChatTranscript>;
 	execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void>;
@@ -110,6 +118,11 @@ export interface CompanionControls {
 export interface RunningInput {
 	behavior: "steer" | "followUp";
 	verify(): void;
+}
+
+export interface ImmediateInput {
+	verify(): void;
+	send(dispatch: (verify: () => void) => Promise<void>): Promise<void>;
 }
 
 interface ControlOptions {
@@ -122,6 +135,7 @@ interface ControlOptions {
 		execute(verb: GoalControlAction["verb"], admission: GoalControlAdmission): Promise<void>;
 	};
 	submitRunning?: (text: string, id: string, run: RunningInput) => Promise<void>;
+	submitImmediate?: (text: string, id: string, input: ImmediateInput) => Promise<void>;
 	isCompactionDispatching?: (item: CompactionQueuedMessage | AgentMessage) => boolean;
 }
 
@@ -146,6 +160,7 @@ interface Scope extends ScopeKey {
 	queueTargets: Map<string, { target: QueueTarget; editable: boolean }>;
 	goalTarget?: { token: string; id?: string; status?: GoalStatus; budget?: number };
 	goalText?: { raw: string; maskKey?: object; text: string };
+	immediateRun?: object;
 	unsubscribe: () => void;
 	scanned: boolean;
 	inspection?: ControlState["inspection"];
@@ -227,15 +242,18 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				transcripts.delete(target);
 			}
 		});
-		const unsubscribeGoal =
-			options.goal &&
+		const unsubscribeEvents =
+			(options.goal || options.submitImmediate) &&
 			!key.guest &&
 			key.session.subscribe(event => {
-				if (event.type === "goal_updated" && scope && sameScope(scope, key) && !sameGoalTarget(scope, event.goal)) {
-					scope.goalTarget = undefined;
+				if (scope !== next) return;
+				if (event.type === "goal_updated" && !sameGoalTarget(next, event.goal)) next.goalTarget = undefined;
+				// A queued prompt can start inside the same run while an input hook awaits.
+				if (options.submitImmediate && event.type === "message_start" && isUserAuthoredMessage(event.message)) {
+					next.immediateRun = {};
 				}
 			});
-		return (scope = {
+		const next: Scope = {
 			...key,
 			registry,
 			token,
@@ -247,10 +265,19 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			queueTargets: new Map(),
 			unsubscribe: () => {
 				unsubscribeRegistry();
-				if (unsubscribeGoal) unsubscribeGoal();
+				if (unsubscribeEvents) unsubscribeEvents();
+				unsubscribeRun?.();
 			},
 			scanned: false,
-		});
+		};
+		const unsubscribeRun =
+			options.submitImmediate && !key.guest
+				? key.session.subscribeRunState(state => {
+						if (state === "running") next.immediateRun = {};
+					})
+				: undefined;
+		if (unsubscribeRun && key.session.isRunActive) next.immediateRun = {};
+		return (scope = next);
 	};
 
 	const running = (current: Scope): boolean =>
@@ -342,7 +369,16 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			return {
 				running: running(current),
 				model: model && !model.provider.includes("/") ? formatModelString(model) : undefined,
+				effort:
+					model && model.reasoning
+						? {
+								current: current.session.configuredThinkingLevel(),
+								levels: current.session.getAvailableEffortSelectors(),
+							}
+						: undefined,
 				runningInput: options.submitRunning && !current.guest ? true : undefined,
+				runningCompletion: options.submitRunning && !current.guest ? true : undefined,
+				immediate: options.submitImmediate && !current.guest ? true : undefined,
 				goal: goal !== undefined ? goalDisplay(current, goal) : undefined,
 				images:
 					options.imageInput && !current.guest && current.session.model?.input.includes("image")
@@ -356,6 +392,10 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				agents,
 				inspection: current.inspection,
 			};
+		},
+
+		immediateRun() {
+			return scope?.immediateRun;
 		},
 
 		async agentChat(id, verify) {
@@ -501,6 +541,13 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					});
 					return;
 				}
+				case "effort": {
+					verifyModelIdle(current);
+					const resolved = resolveThinkingArgument(session, action.target ?? "");
+					if ("error" in resolved) throw new Error(resolved.error);
+					session.setThinkingLevel(resolved.level);
+					return;
+				}
 				case "model": {
 					verifyModelIdle(current);
 					const target = action.target;
@@ -532,6 +579,64 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 								throw new Error("That model is not available for this session.");
 							}
 						},
+					});
+					return;
+				}
+				case "immediate": {
+					const submit = options.submitImmediate;
+					if (!submit) throw new Error("Send Immediate is not available for this session.");
+					const text = requiredText(action.text);
+					const run = current.immediateRun;
+					const verifyAbort = () => {
+						verifyScope();
+						if (
+							!run ||
+							current.immediateRun !== run ||
+							!session.isRunActive ||
+							session.isAborting ||
+							session.isBashRunning ||
+							session.isEvalRunning ||
+							session.isCompacting ||
+							mode.hasPendingSubmission({ unstartedOnly: true })
+						) {
+							throw new Error("The active run changed or is stopping. Review the session before trying again.");
+						}
+					};
+					const verifyDestination = () => {
+						verifyScope();
+						if (
+							current.immediateRun !== run ||
+							session.isStreaming ||
+							session.isAborting ||
+							session.isCompacting ||
+							session.isBashRunning ||
+							session.isEvalRunning ||
+							mode.hasPendingSubmission()
+						) {
+							throw new Error("The session is busy. Review it before sending again.");
+						}
+					};
+					verifyAbort();
+					await submit(text, current.id, {
+						verify: verifyAbort,
+						// Preserve user queues, but don't let their idle drain race the replacement for the next turn.
+						send: dispatch =>
+							session.withQueueDrainPaused(async () => {
+								await session.abort({
+									reason: USER_INTERRUPT_LABEL,
+									verifyAbortAdmission: () => {
+										verifyAbort();
+										if (mode.loopModeEnabled) mode.pauseLoop();
+									},
+								});
+								await session.waitForAdmittedSubmissions();
+								const verifyReplacement = () => {
+									verifyDestination();
+									if (session.isRunActive) throw new Error("The interrupted run has not ended.");
+								};
+								verifyReplacement();
+								await dispatch(verifyReplacement);
+							}),
 					});
 					return;
 				}

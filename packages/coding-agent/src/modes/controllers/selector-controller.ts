@@ -11,12 +11,22 @@ import {
 	errorMessage,
 	getAgentDir,
 	getProjectDir,
+	isEnoent,
 	logger,
 	normalizePathForComparison,
 	sanitizeText,
 } from "@oh-my-pi/pi-utils";
 import { ADVISOR_DEFAULT_TOOL_NAMES } from "../../advisor/advise-tool";
-import { loadWatchdogConfigFile, resolveAdvisorConfigEditPath, saveWatchdogConfigFile } from "../../advisor/config";
+import {
+	AdvisorConfigFileChangedError,
+	advisorConfigFilePath,
+	loadWatchdogConfigFile,
+	parseWatchdogConfigForEdit,
+	resolveAdvisorConfigEditPath,
+	saveWatchdogConfigFile,
+	serializeWatchdogConfig,
+	writeWatchdogConfigFile,
+} from "../../advisor/config";
 import { reset as resetCapabilities } from "../../capability";
 import type { AdvisorConfigScope } from "../../advisor/advisor-config-types";
 import { showGitOverlay } from "../../cli/git-tui";
@@ -54,6 +64,7 @@ import type {
 	ResumeSessionOptions,
 	SubmittedUserInput,
 } from "../../modes/types";
+import { commandOutput } from "../command-output";
 import { companionOverlayScope } from "../companion-overlay";
 import { AgentRegistry } from "../../registry/agent-registry";
 import { isLocalAgentSession } from "../../session/agent-session-handle";
@@ -705,6 +716,8 @@ export class SelectorController {
 	}
 
 	showAdvisorConfigure(): void {
+		const output = commandOutput.getStore();
+		const inScope = companionOverlayScope(this.ctx);
 		const cwd = this.ctx.sessionManager.getCwd();
 		const agentDir = getAgentDir() ?? getProjectDir();
 		const initialScope: AdvisorConfigScope = "project";
@@ -718,8 +731,28 @@ export class SelectorController {
 				projectDir = cwd;
 			}
 			const dirs = { projectDir, agentDir };
-			const initialDoc = await loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(initialScope, dirs));
-			if (initialDoc.warnings?.length) {
+			let snapshot: { file: string; bytes: Uint8Array | undefined } | undefined;
+			const readConfigBytes = async (file: string): Promise<Uint8Array | undefined> => {
+				try {
+					return await Bun.file(file).bytes();
+				} catch (err) {
+					if (!isEnoent(err)) throw err;
+					return undefined;
+				}
+			};
+			const loadDoc: AdvisorConfigCallbacks["loadDoc"] = async scope => {
+				const file = await resolveAdvisorConfigEditPath(scope, dirs);
+				if (!output) return loadWatchdogConfigFile(file);
+				const bytes = await readConfigBytes(file);
+				snapshot = { file, bytes };
+				return bytes === undefined
+					? { advisors: [] }
+					: parseWatchdogConfigForEdit(file, new TextDecoder().decode(bytes));
+			};
+			const initialDoc = await loadDoc(initialScope);
+			if (!inScope()) return;
+			output?.verify();
+			if (!output && initialDoc.warnings?.length) {
 				this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(initialDoc.warnings).join("; ")}`);
 			}
 			// Fullscreen editor on the alternate screen (the /settings idiom): the
@@ -737,10 +770,12 @@ export class SelectorController {
 					resolveModelOverride([selector], this.ctx.session.modelRegistry, this.ctx.settings).model,
 				mruOrder: createModelBrowserSource(this.ctx.settings).mruOrder,
 				defaultToolNames: ADVISOR_DEFAULT_TOOL_NAMES,
-				externalEditor: text => {
-					const command = getEditorCommand();
-					return command ? this.ctx.suspend(() => openInEditor(command, text)) : Promise.resolve(null);
-				},
+				externalEditor: output
+					? undefined
+					: text => {
+							const command = getEditorCommand();
+							return command ? this.ctx.suspend(() => openInEditor(command, text)) : Promise.resolve(null);
+						},
 				scopedModels: this.ctx.session.scopedModels,
 				availableToolNames: this.ctx.session.getAdvisorAvailableToolNames(),
 				syncBacklog: cfgAdvisorSyncBacklog.get(this.ctx.settings),
@@ -749,12 +784,33 @@ export class SelectorController {
 					: undefined,
 			};
 			const callbacks: AdvisorConfigCallbacks = {
-				loadDoc: async scope => loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs)),
+				loadDoc,
 				save: async (scope, doc) => {
-					await saveWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs), doc);
-					const { count, warnings } = await this.ctx.session.reloadAdvisorConfigs();
+					const file = await resolveAdvisorConfigEditPath(scope, dirs);
+					if (snapshot) {
+						if (file !== snapshot.file) throw new AdvisorConfigFileChangedError();
+						const bytes = await readConfigBytes(file);
+						const changed =
+							bytes && snapshot.bytes ? Buffer.compare(bytes, snapshot.bytes) !== 0 : bytes !== snapshot.bytes;
+						if (changed) throw new AdvisorConfigFileChangedError();
+					}
+					if (!inScope()) throw new Error("The session or branch changed. Open advisor configuration again.");
+					const session = this.ctx.session;
+					if (snapshot) {
+						const bytes = Buffer.from(serializeWatchdogConfig(doc));
+						await writeWatchdogConfigFile(file, bytes);
+						// Compare future saves with our own write, not a fresh read that could adopt another edit.
+						snapshot =
+							bytes.length > 0
+								? { file, bytes }
+								: { file: advisorConfigFilePath(scope, dirs), bytes: undefined };
+					} else {
+						await saveWatchdogConfigFile(file, doc);
+					}
+					if (!inScope()) return;
+					const { count, warnings } = await session.reloadAdvisorConfigs();
 					this.ctx.statusLine.refresh();
-					if (warnings.length > 0) {
+					if (!output && warnings.length > 0) {
 						this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(warnings).join("; ")}`);
 					}
 					this.ctx.showStatus(
@@ -786,11 +842,29 @@ export class SelectorController {
 				() =>
 					fullscreenMenuView(
 						"advisor-config",
-						AdvisorConfigOverlay({ deps, scope: initialScope, doc: initialDoc, callbacks }),
+						AdvisorConfigOverlay({
+							deps,
+							scope: initialScope,
+							doc: initialDoc,
+							callbacks,
+							navigationOnly: output !== undefined,
+						}),
 					),
-				{ focus: root => firstOfKind(root, "prefs"), managedDialog: companionOverlayScope(this.ctx) },
+				{
+					focus: root => firstOfKind(root, "prefs"),
+					companion: output ? true : undefined,
+					managedDialog: output ? undefined : inScope,
+				},
 			);
-		})();
+		})().catch(err => {
+			if (!inScope()) return;
+			this.ctx.showWarning(`Advisor config: ${errorMessage(err)}`);
+			output?.publish({
+				title: "Advisor configuration",
+				text: "Could not open advisor configuration.",
+				status: "error",
+			});
+		});
 	}
 
 	showHistorySearch(): void {

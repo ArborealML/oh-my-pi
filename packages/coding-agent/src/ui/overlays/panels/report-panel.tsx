@@ -16,6 +16,8 @@ export interface ReportPanelProps {
 	readonly body: JSXNode;
 	/** The close key as the hint names it (`Esc`, `Ctrl+C`). */
 	readonly closeKey: string;
+	/** Companion uses a fixed set of keys, independent of the terminal's key bindings. */
+	readonly projected?: boolean;
 	/** Most rows the panel may take; absent: as tall as its body. */
 	readonly maxRows?: Accessor<number | undefined>;
 	/** The panel holds keyboard focus (hints then show key glyphs). */
@@ -48,13 +50,18 @@ export function ReportPanel(props: ReportPanelProps): JSXNode {
 			term={() => ({
 				role: "omp.report",
 				title: props.title,
-				closeKey: props.focused?.() ? bindingGlyph("tui.select.cancel", "escape") : props.closeKey,
+				closeKey: props.projected
+					? "Esc"
+					: props.focused?.()
+						? bindingGlyph("tui.select.cancel", "escape")
+						: props.closeKey,
 				offset: offset(),
 				maxRows: props.maxRows?.(),
 				geometry,
 			})}
 			onKey={key => {
-				const scroll = SCROLL_KEYS[selectKeyId(key)];
+				if (key.kind === "release") return false;
+				const scroll = SCROLL_KEYS[props.projected ? key.id : selectKeyId(key)];
 				if (scroll) {
 					const [by, target] = scroll;
 					const viewport = Math.max(
@@ -66,7 +73,7 @@ export function ReportPanel(props: ReportPanelProps): JSXNode {
 					request.set({ by, n: (untrack(request)?.n ?? 0) + 1 });
 					return true;
 				}
-				if (!matchesSelectCancel(key)) return false;
+				if (!(props.projected ? key.id === "escape" : matchesSelectCancel(key))) return false;
 				props.onClose();
 				return true;
 			}}

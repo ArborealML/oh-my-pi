@@ -12,6 +12,7 @@ import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import { type CompanionControls, type ControlAction, type ControlState, QUEUE_EDIT_BYTES } from "./companion-controls";
 import type { CompanionFile } from "./companion-files";
 import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
+import type { Admission, CompanionReceipts } from "./companion-receipts";
 import {
 	type CompanionTurnAction,
 	CompanionTurnError,
@@ -83,6 +84,7 @@ interface Context {
 
 interface SessionView {
 	id: string;
+	sessionFile?: string;
 	title: string;
 	project: string;
 	managed?: boolean;
@@ -98,6 +100,7 @@ interface SessionView {
 }
 
 interface CompanionHost {
+	receipts?: CompanionReceipts;
 	activity?(): string | undefined;
 	history?(): readonly AgentMessage[];
 	context?(): Context | undefined;
@@ -120,7 +123,8 @@ interface CompanionHost {
 	maskGoalInput?(text: string): string;
 }
 
-type Action = { id: string; request: string } & (
+type Action = { id: string; request: string; command?: string } & (
+	| { type: "receipt"; command: string }
 	| { type: "history"; branch: string; before: Cursor }
 	| { type: "agentchat"; target?: string; query?: AgentChatQuery }
 	| { type: "turns"; revision: string; before?: string }
@@ -263,6 +267,7 @@ export class CompanionBridge {
 	#goalRequest?: { controller: AbortController; sessionId: string; branch: string };
 	#turnLeaf: string | null | undefined;
 	#controls?: ControlState;
+	#immediateRun?: object;
 	#output?: {
 		id: string;
 		branch: string;
@@ -320,6 +325,7 @@ export class CompanionBridge {
 		this.#closed = true;
 		this.#goalRequest?.controller.abort();
 		this.host.controls?.dispose();
+		this.host.receipts?.close();
 		this.#agentChats.clear();
 		clearTimeout(this.#retryTimer);
 		clearTimeout(this.#dialTimer);
@@ -630,6 +636,11 @@ export class CompanionBridge {
 
 	#observeControls(view: SessionView): ControlState | undefined {
 		let next = this.host.controls?.snapshot();
+		const immediateRun = next?.immediate && this.host.controls?.immediateRun?.();
+		if (immediateRun !== this.#immediateRun) {
+			this.#immediateRun = immediateRun;
+			this.#generation++;
+		}
 		if (next?.model !== undefined && !this.#safeModelId(next.model)) next = { ...next, model: undefined };
 		const output = this.#output;
 		if (output && (output.id !== view.id || output.branch !== this.#branch(view))) this.#output = undefined;
@@ -672,8 +683,10 @@ export class CompanionBridge {
 			if (
 				next?.running !== this.#controls?.running ||
 				next?.model !== this.#controls?.model ||
+				!Bun.deepEquals(next?.effort, this.#controls?.effort) ||
 				next?.images !== this.#controls?.images ||
 				next?.files !== this.#controls?.files ||
+				next?.immediate !== this.#controls?.immediate ||
 				next?.recall !== this.#controls?.recall ||
 				next?.steering !== this.#controls?.steering ||
 				!Bun.deepEquals(next?.queue, this.#controls?.queue) ||
@@ -707,6 +720,7 @@ export class CompanionBridge {
 		socket: WebSocket,
 		command: Extract<Action, { type: "control" | "complete" | "models" }>,
 		view: SessionView,
+		admission?: Admission,
 	): Promise<boolean> {
 		const controls = this.host.controls;
 		if (
@@ -748,7 +762,7 @@ export class CompanionBridge {
 		if (command.type === "complete") {
 			if (
 				!this.host.complete ||
-				view.busy ||
+				(view.busy && !(this.#controls?.running && this.#controls.runningCompletion)) ||
 				view.terminalOnly ||
 				this.#dialogs.size ||
 				!/^\/\S+\s[^\r\n]*$/u.test(command.text)
@@ -760,7 +774,10 @@ export class CompanionBridge {
 				once: true,
 			});
 			const values = await Promise.race([this.host.complete(command.text, signal), timeout.promise]);
-			verify();
+			const current = verify();
+			if (current.terminalOnly || this.#dialogs.size || command.revision !== this.#revision(current)) {
+				throw new Error("Command suggestions are no longer current.");
+			}
 			const items = values.filter(v => this.#decisionText(v, 4096) === v).slice(0, 64);
 			this.#send(socket, { type: "completions", id: view.id, request: command.request, items });
 			return true;
@@ -831,17 +848,26 @@ export class CompanionBridge {
 			});
 			return true;
 		}
-		const input = action.op === "steer" || action.op === "followUp";
+		const immediate = action.op === "immediate";
+		const input = immediate || action.op === "steer" || action.op === "followUp";
 		const queueAction = action.op === "cancelQueued" || action.op === "editQueued";
 		if ((input || queueAction || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
 			throw new Error(TERMINAL_DIALOG_NOTICE);
-		if (this.#controlling || (queueAction && this.#submitting)) throw new Error("Another control action is pending.");
+		if (this.#controlling || ((queueAction || immediate) && this.#submitting) || (immediate && this.#goalRequest))
+			throw new Error("Another control action is pending.");
+		if (immediate && (!this.#controls?.immediate || !this.#controls.running))
+			throw new Error("Send Immediate requires an active run.");
 		// Stop is not an answer to the goal dialog. Cancel it without taking a choice, then stop the run.
 		if (action.op === "interrupt" && this.#controls?.running) this.#goalRequest?.controller.abort();
 		if (queueAction) {
 			const target = this.#last?.controls?.queueTargets?.find(item => item?.id === action.target);
 			if (!target || (action.op === "editQueued" && target.text === undefined))
 				throw new Error("That queued message is no longer available for this action.");
+		}
+		if (action.op === "effort") {
+			this.#verifyModelIdle(verify());
+			if (!action.target || !this.#controls?.effort?.levels.includes(action.target))
+				throw new Error("That effort level is not available for this session.");
 		}
 		if (action.op === "model") {
 			this.#verifyModelIdle(verify());
@@ -864,6 +890,7 @@ export class CompanionBridge {
 				const text = action.text.trim();
 				if (!text) throw new Error("Enter a follow-up question first.");
 				verify();
+				admission?.admit();
 				output.claimed = true;
 				this.#notice = undefined;
 				try {
@@ -874,8 +901,15 @@ export class CompanionBridge {
 					throw error;
 				}
 			} else if (input) {
+				admission?.admit();
 				this.#notice = undefined;
-				await this.#dispatchInput(socket, view, () => controls.execute(action, verify));
+				await this.#dispatchInput(socket, view, () =>
+					controls.execute(action, () => {
+						const current = verify();
+						if (immediate && (this.#dialogs.size || current.terminalOnly))
+							throw new Error(TERMINAL_DIALOG_NOTICE);
+					}),
+				);
 			} else if (action.op === "model") {
 				await controls.execute(action, () => {
 					const current = verify();
@@ -885,7 +919,10 @@ export class CompanionBridge {
 						throw new Error("The session changed. Review it before trying again.");
 					}
 				});
-			} else await controls.execute(action, verify);
+			} else {
+				admission?.admit();
+				await controls.execute(action, verify);
+			}
 		} finally {
 			if (exclusive) this.#controlling = false;
 		}
@@ -914,6 +951,7 @@ export class CompanionBridge {
 		socket: WebSocket,
 		command: Extract<Action, { type: "turns" | "turnControl" }>,
 		view: SessionView,
+		admission?: Admission,
 	): Promise<boolean> {
 		const turns = this.host.turns;
 		const verifyLink = () => {
@@ -938,6 +976,7 @@ export class CompanionBridge {
 		}
 		if (!command.action) throw new CompanionTurnError("The message action is missing a valid target or prompt.");
 		const target = requireCompanionTurn(entries, command.action, safe);
+		admission?.admit();
 		this.#controlling = true;
 		this.#generation++;
 		this.changed();
@@ -961,17 +1000,53 @@ export class CompanionBridge {
 	async #receive(socket: WebSocket, action: Action): Promise<void> {
 		let error: string | undefined;
 		const view = this.host.view();
-		if (
-			action.type === "submit" &&
-			action.id === view.id &&
-			!view.transitioning &&
-			(action.images !== undefined || action.files !== undefined)
-		) {
-			this.#observeControls(view);
+		const { id, request, command } = action;
+		const receipts = this.host.receipts;
+		if (id !== view.id || view.transitioning) {
+			error = id !== view.id ? "The terminal switched to another session." : "The terminal is switching sessions.";
+			this.#send(socket, { type: "result", id, request, error });
+			return;
 		}
-		if (action.id !== view.id) error = "The terminal switched to another session.";
-		else if (view.transitioning) error = "The terminal is switching sessions.";
-		else if (action.type === "history") {
+		if (action.type === "receipt") {
+			const status = receipts?.lookup(action.command, view) ?? "unknown";
+			this.#send(socket, { type: "receipt", id, request, command, status });
+			return;
+		}
+
+		let admission: Admission | undefined;
+		let attachments: { images?: ImageContent[]; files?: CompanionFile[] } | undefined;
+		try {
+			if (action.type === "submit" && (action.images !== undefined || action.files !== undefined)) {
+				this.#observeControls(view);
+				attachments = parseSubmitAttachments(action.images, action.files, this.options.token);
+			}
+			// Recover an existing result before checking the *current* busy state,
+			// dialog or revision. Only a new admission may enter a handler.
+			if (command !== undefined) {
+				const input =
+					action.type === "submit"
+						? { op: "submit", text: action.text, ...attachments }
+						: action.type === "control" || action.type === "turnControl"
+							? action.action
+							: undefined;
+				if (!receipts || !input || !("text" in input) || typeof input.text !== "string")
+					throw new Error("This action cannot use a command ID.");
+				const prepared = receipts.prepare(command, view, { ...input, text: input.text });
+				if (typeof prepared === "string") {
+					if (prepared === "failed") error = "OMP reported an error for this command. It was not repeated.";
+					else if (prepared !== "settled")
+						error = "OMP already received this command. Its outcome is not confirmed.";
+					this.#send(socket, { type: "result", id, request, error });
+					return;
+				}
+				admission = prepared;
+			}
+		} catch (cause) {
+			error = this.#text(cause instanceof Error ? cause.message : String(cause));
+			this.#send(socket, { type: "result", id, request, error });
+			return;
+		}
+		if (action.type === "history") {
 			if (action.branch !== this.#branch(view)) error = "The session history changed.";
 			else {
 				const source = this.host.history?.() ?? view.messages;
@@ -997,14 +1072,14 @@ export class CompanionBridge {
 			}
 		} else if (action.type === "turns" || action.type === "turnControl") {
 			try {
-				if (await this.#receiveTurn(socket, action, view)) return;
+				if (await this.#receiveTurn(socket, action, view, admission)) return;
 			} catch (cause) {
 				error = cause instanceof CompanionTurnError ? cause.message : "The message action could not be completed.";
 			}
 			this.#flush();
 		} else if (action.type === "control" || action.type === "complete" || action.type === "models") {
 			try {
-				if (await this.#control(socket, action, view)) return;
+				if (await this.#control(socket, action, view, admission)) return;
 			} catch (cause) {
 				error = this.#text(cause instanceof Error ? cause.message : String(cause));
 			}
@@ -1052,7 +1127,7 @@ export class CompanionBridge {
 			this.changed();
 		} else {
 			try {
-				const { images, files } = parseSubmitAttachments(action.images, action.files, this.options.token);
+				const { images, files } = attachments ?? {};
 				if (images && !this.#controls?.images)
 					throw new Error("The current session cannot accept image attachments.");
 				if (files && !this.#controls?.files) throw new Error("The current session cannot accept file attachments.");
@@ -1067,6 +1142,7 @@ export class CompanionBridge {
 								: "Enter a prompt or a slash command.",
 					);
 				}
+				admission?.admit();
 				this.#submitting = true;
 				this.#generation++;
 				this.#notice = undefined;
@@ -1081,7 +1157,10 @@ export class CompanionBridge {
 				error = this.#text(cause instanceof Error ? cause.message : String(cause));
 			}
 		}
-		this.#send(socket, { type: "result", request: action.request, id: action.id, error });
+		if (admission?.settle(error !== undefined) === "unknown")
+			error =
+				"OMP received this command but could not save the outcome. Check the conversation before sending again.";
+		this.#send(socket, { type: "result", request, id, error });
 	}
 
 	async #receiveAgentChat(
@@ -1270,6 +1349,7 @@ export class CompanionBridge {
 				state: {
 					revision: next.revision,
 					branch: next.branch,
+					receipts: this.host.receipts?.scope,
 					controls: activity ? { ...controls, activity } : controls,
 					policy: next.policy,
 					session: { id, title, project, busy, managed, live: true },
@@ -1796,7 +1876,15 @@ function parseAction(data: unknown): Action | undefined {
 		return undefined;
 	}
 	if (!isRecord(value) || typeof value.id !== "string" || typeof value.request !== "string") return undefined;
-	const { type, id, request, decision, choice, text, revision } = value;
+	const { id, request, command } = value;
+	if (value.type === "receipt" && typeof command === "string") return { type: "receipt", id, request, command };
+	const action = parseFields(value, id, request);
+	if (action && command !== undefined) action.command = typeof command === "string" ? command : "";
+	return action;
+}
+
+function parseFields(value: Record<string, unknown>, id: string, request: string): Action | undefined {
+	const { type, decision, choice, text, revision } = value;
 	if (type === "agentchat") {
 		const { target, version, before } = value;
 		const cursor = transcriptCursor(before);
@@ -1859,6 +1947,7 @@ function parseAction(data: unknown): Action | undefined {
 				if (typeof target === "string" && typeof body === "string")
 					return { type, id, request, revision, action: { op, target, text: body } };
 				break;
+			case "effort":
 			case "model":
 				if (typeof target === "string") return { type, id, request, revision, action: { op, target } };
 				break;
@@ -1878,6 +1967,10 @@ function parseAction(data: unknown): Action | undefined {
 			case "reply":
 				if (typeof target === "string" && target.length > 0 && target.length <= 128 && typeof body === "string")
 					return { type, id, request, revision, action: { op, target, text: body } };
+				break;
+			case "immediate":
+				if (typeof body === "string" && Object.keys(value.action).length === 2)
+					return { type, id, request, revision, action: { op, text: body } };
 				break;
 			case "steer":
 			case "followUp":

@@ -10,6 +10,7 @@ import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageR
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
+import { PromptActionAutocompleteProvider } from "../autocomplete/prompt-actions";
 import type { KeyId } from "../config/keybindings/key-id";
 import type { ModelSpeed } from "../config/service-tier";
 
@@ -170,11 +171,7 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-import {
-	BUILTIN_SLASH_COMMAND_RESERVED_NAMES,
-	BUILTIN_SLASH_COMMANDS,
-	buildTuiBuiltinSlashCommands,
-} from "../slash-commands/builtin-registry";
+import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
@@ -272,15 +269,18 @@ import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-over
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
 import { CompanionBridge, companionOptions } from "./companion-bridge";
+import { completeCompanionSlashArgument } from "./companion-completion";
 import {
 	createCompanionControls,
 	type GoalControlAction,
 	type GoalControlAdmission,
+	type ImmediateInput,
 	outputMask,
 	type RunningInput,
 } from "./companion-controls";
 import type { CompanionFile } from "./companion-files";
 import { DIALOG_MAX_COLUMNS, DIALOG_MAX_ROWS } from "./companion-overlay";
+import { CompanionReceipts } from "./companion-receipts";
 import { createCompanionTurns } from "./companion-turns";
 import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
@@ -1468,6 +1468,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				files?: readonly CompanionFile[],
 				run?: RunningInput,
 				verifyEdit?: () => void,
+				immediate?: ImmediateInput,
 		  ) => Promise<void>)
 		| undefined;
 	#recorder: SessionRecorder | undefined;
@@ -1481,6 +1482,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** First queued panel the preview shows; Esc hides earlier ones (they still mount at the settle). */
 	#pendingCommandOutputPreviewFrom = 0;
 	#pendingSlashCommands: SlashCommand[] = [];
+	#slashAutocompleteCommands: SlashCommand[] = [];
 	#slashIconPreset: string | undefined;
 	#baseAutocompleteProvider: AutocompleteProvider | undefined;
 	#companionAutocomplete: AutocompleteProvider | undefined;
@@ -2998,8 +3000,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		const promptTemplateCommands: SlashCommand[] = this.session.promptTemplates
 			.filter(template => !reservedNames.has(template.name))
 			.map(template => ({ name: template.name, description: template.description, ...promptIcon }));
+		this.#slashAutocompleteCommands = [...commands, ...promptTemplateCommands];
 		this.#baseAutocompleteProvider = this.#inputController.createAutocompleteProvider(
-			[...commands, ...promptTemplateCommands],
+			this.#slashAutocompleteCommands,
 			basePath,
 		);
 		this.#applyAutocompleteProvider();
@@ -6397,6 +6400,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const options = companionOptions(token, port);
 			if (!options) return;
 			this.#companion = new CompanionBridge(options, {
+				receipts: new CompanionReceipts(),
 				activity: () => {
 					if (this.session.isAborting) return "Stopping";
 					if (this.session.isCompacting) return "Compacting context";
@@ -6410,6 +6414,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					const { session, sessionManager } = this;
 					return {
 						id: sessionManager.getSessionId(),
+						sessionFile: sessionManager.getSessionFile() ?? undefined,
 						title: sessionManager.getSessionName() ?? "Untitled session",
 						project: sessionManager.getCwd(),
 						managed: managed?.(),
@@ -6511,6 +6516,8 @@ export class InteractiveMode implements InteractiveModeContext {
 						execute: (verb, admission) => this.#handleCompanionGoalAction(verb, admission),
 					},
 					submitRunning: (text, id, run) => submit(text, id, undefined, undefined, run),
+					submitImmediate: (text, id, input) =>
+						submit(text, id, undefined, undefined, undefined, undefined, input),
 					isCompactionDispatching: item => this.#uiHelpers.isCompactionDispatching(item),
 					terminalOnly: () =>
 						this.editorAreaDialogOpen() ||
@@ -6518,19 +6525,16 @@ export class InteractiveMode implements InteractiveModeContext {
 						this.approvalOwnsComposer ||
 						!!this.#extensionUiController.composerAsk(),
 				}),
-				complete: async (text, signal) => {
-					const provider = this.#companionAutocomplete;
-					if (!provider) return [];
-					const result = await provider.getSuggestions([text], 0, text.length, signal);
-					if (!result || signal.aborted) return [];
-					const suggestions: string[] = [];
-					for (const item of result.items.slice(0, 64)) {
-						// Never run an inline action or onApplied callback on a remote preview.
-						const next = provider.applyCompletion([text], 0, text.length, item, result.prefix);
-						if (next.lines.length === 1 && next.lines[0]?.startsWith("/")) suggestions.push(next.lines[0]);
-					}
-					return suggestions;
-				},
+				complete: (text, signal) =>
+					completeCompanionSlashArgument(
+						text,
+						signal,
+						this.#slashAutocompleteCommands,
+						this.#baseAutocompleteProvider instanceof PromptActionAutocompleteProvider
+							? this.#baseAutocompleteProvider
+							: undefined,
+						this.#companionAutocomplete,
+					),
 				mask: text => this.session.obfuscator?.obfuscate(text) ?? text,
 				maskGoalInput: text => outputMask(this.session.obfuscator, text),
 				submit,
@@ -6552,16 +6556,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	*#companionCommandNames(): IterableIterator<string> {
-		for (const command of BUILTIN_SLASH_COMMANDS) {
+		for (const command of this.#slashAutocompleteCommands) {
 			yield command.name;
 			if (command.aliases) yield* command.aliases;
 		}
-		const { extensionRunner, customCommands, slashCommands, promptTemplates } = this.session;
-		if (extensionRunner) yield* extensionRunner.registeredCommandNames(BUILTIN_SLASH_COMMAND_RESERVED_NAMES);
-		for (const loaded of customCommands) yield loaded.command.name;
-		yield* this.skillCommands.keys();
-		for (const command of slashCommands) yield command.name;
-		for (const template of promptTemplates) yield template.name;
 	}
 
 	async #startGoalFromObjective(
@@ -7432,9 +7430,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.checkShutdownRequested().catch(error => this.showError(`Shutdown failed: ${errorMessage(error)}`));
 	}
 
-	/** True while a foreground submission is accepted but not yet handed to the session. */
-	hasPendingSubmission(): boolean {
-		return this.#pendingSubmittedInput !== undefined;
+	/** A foreground submission stays pending until its running prompt returns. */
+	hasPendingSubmission(options?: { unstartedOnly: boolean }): boolean {
+		const input = this.#pendingSubmittedInput;
+		return input !== undefined && !(options?.unstartedOnly && input.started);
 	}
 
 	async checkShutdownRequested(): Promise<void> {

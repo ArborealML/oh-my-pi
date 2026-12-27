@@ -89,7 +89,7 @@ import { AudioError, prepareAudioContent } from "../../utils/audio";
 import { audioMimeForPath, isAudioPath } from "../../utils/audio-preview";
 import { persistSessionMediaFile } from "../../utils/media-file";
 import { isVideoPath } from "../../utils/video-preview";
-import type { RunningInput } from "../companion-controls";
+import type { ImmediateInput, RunningInput } from "../companion-controls";
 import { type CompanionFile, persistCompanionFiles } from "../companion-files";
 import { CompanionTurnError } from "../companion-turns";
 import { openLocalFileInEditor } from "../local-file-editor";
@@ -135,6 +135,7 @@ const MAX_COMPANION_IMAGE_PIXELS = 24 * 1024 * 1024;
 interface CompanionSubmission {
 	dispatched?: () => void;
 	run?: RunningInput;
+	immediate?: ImmediateInput;
 	verifyEdit?: () => void;
 	sessionId: string;
 	images?: ImageContent[];
@@ -679,6 +680,7 @@ export class InputController {
 		onPromptAdmitted?: () => void,
 		run?: RunningInput,
 		onPromptDispatched?: () => void,
+		verifyPromptAdmission?: () => void,
 	): Promise<void> {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
@@ -690,6 +692,7 @@ export class InputController {
 						richText,
 						...(onPromptAdmitted && { onPromptAdmitted }),
 						...(onPromptDispatched && { onPromptDispatched }),
+						...(verifyPromptAdmission && { verifyPromptAdmission }),
 						...(restoreDraft
 							? { streamingBehavior: "steer" as const }
 							: { notifyOnDrop: false, throwOnDrop: true }),
@@ -1666,17 +1669,26 @@ export class InputController {
 		return { text, images, imageLinks, richText };
 	}
 
-	validateCompanionEditText(raw: string, richText?: RichText): void {
+	#isCompanionPromptText(raw: string, richText?: RichText): boolean {
 		const text = raw.trim();
-		if (
-			text.startsWith("/") ||
-			parseBtwShortcutInput(text) !== undefined ||
-			isCommandDraft(text, richText) ||
-			parseQueueShorthand(text) !== undefined ||
-			isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())
-		) {
+		return (
+			!text.startsWith("/") &&
+			parseBtwShortcutInput(text) === undefined &&
+			!isCommandDraft(text, richText) &&
+			parseQueueShorthand(text) === undefined &&
+			!isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())
+		);
+	}
+
+	validateCompanionEditText(text: string, richText?: RichText): void {
+		if (!this.#isCompanionPromptText(text, richText))
 			throw new CompanionTurnError("Edit the prompt as a message, not a command.");
-		}
+	}
+
+	#validateImmediateText(text: string, richText?: RichText): void {
+		if (!text.trim()) throw new Error("Enter a message first.");
+		if (!this.#isCompanionPromptText(text, richText))
+			throw new Error("Send Immediate accepts prompts, not commands.");
 	}
 
 	setupEditorSubmitHandler(): (
@@ -1686,6 +1698,7 @@ export class InputController {
 		files?: readonly CompanionFile[],
 		run?: RunningInput,
 		verifyEdit?: () => void,
+		immediate?: ImmediateInput,
 	) => Promise<void> {
 		const submit = async (raw: string, document: readonly RichTextPart[], companion?: CompanionSubmission) => {
 			const remote = companion !== undefined;
@@ -1695,6 +1708,7 @@ export class InputController {
 			const verifyEdit = companion?.verifyEdit;
 			const navigation = remote ? this.ctx.sessionManager.branchNavigationRevision : undefined;
 			const run = companion?.run;
+			const immediate = companion?.immediate;
 			const transcriptEpoch = remote ? this.ctx.session.transcriptEpoch : undefined;
 			const verifyDestination = () => {
 				if (!remote) return;
@@ -1706,7 +1720,7 @@ export class InputController {
 				)
 					throw new Error("The terminal switched sessions or branches. Review it before sending again.");
 				if (
-					(!run && (this.ctx.session.isRunActive || this.ctx.session.isStreaming)) ||
+					(!run && !immediate && (this.ctx.session.isRunActive || this.ctx.session.isStreaming)) ||
 					(hasFiles &&
 						(this.ctx.isShuttingDown ||
 							this.ctx.session.isCompacting ||
@@ -1719,7 +1733,8 @@ export class InputController {
 					verifyEdit();
 				}
 				run?.verify();
-				if (hasFiles || run) {
+				immediate?.verify();
+				if (hasFiles || run || immediate) {
 					if (this.ctx.collabGuest) throw new Error("Send input from the Collab host.");
 					if (this.ctx.editorAreaDialogOpen() || this.ctx.shell.overlays.open() || this.ctx.approvalOwnsComposer)
 						throw new Error("Finish the open dialog in the terminal.");
@@ -1758,6 +1773,7 @@ export class InputController {
 
 			const verifyAttachmentPrompt = () => {
 				if (verifyEdit) this.validateCompanionEditText(text, richText);
+				if (immediate) this.#validateImmediateText(text, richText);
 				if (!uploadedImages?.length && !hasFiles) return;
 				if (
 					text.startsWith("/") ||
@@ -1902,6 +1918,7 @@ export class InputController {
 					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks, richText, hasFiles);
 					if (!input) {
 						if (verifyEdit) throw new CompanionTurnError("An extension cancelled the edit.");
+						if (immediate) throw new Error("An extension cancelled the submission.");
 						if (hasFiles) throw new Error("An extension cancelled the file prompt.");
 						// The handler consumed the submission. The editor text was reset
 						// before this callback ran, so anything in it now is a newer draft;
@@ -1917,6 +1934,35 @@ export class InputController {
 			}
 			verifyDestination();
 			verifyAttachmentPrompt();
+			if (immediate) {
+				const started = Promise.withResolvers<void>();
+				let dispatch: Promise<void> | undefined;
+				await immediate.send(verify => {
+					this.ctx.flushPendingExecRuns();
+					dispatch = this.#promptSteer(
+						text,
+						richText,
+						inputImages,
+						inputImageLinks,
+						forwarded => {
+							if (!forwarded) throw new Error("The session did not accept the prompt.");
+						},
+						undefined,
+						undefined,
+						false,
+						undefined,
+						undefined,
+						started.resolve,
+						verify,
+					);
+					return Promise.race([dispatch, started.promise]);
+				});
+				companion?.dispatched?.();
+				await dispatch;
+				this.ctx.updatePendingMessagesDisplay();
+				this.ctx.composer.addToHistory(text, richText);
+				return;
+			}
 			if (run && this.ctx.focusedAgentId && text.startsWith("/"))
 				throw new Error("Return to the main session before running a command.");
 			const submittedMode = parseSlashCommand(text)?.name;
@@ -2322,18 +2368,20 @@ export class InputController {
 		// expansion, `/queue`, mode commands), the same as for the follow-up key. The returned promise
 		// settles when this submission's dispatch ends.
 		this.ctx.composer.onSubmit = (text, richText) => this.#trackSubmission(text, richText, submit);
-		return async (text, sessionId, images, files, run, verifyEdit) => {
+		return async (text, sessionId, images, files, run, verifyEdit, immediate) => {
+			if (immediate) this.#validateImmediateText(text);
 			const transformed = this.ctx.composer.transformSubmission(text);
 			if (transformed === undefined) throw new Error("An extension cancelled the submission.");
-			// Uploads bypass the terminal's input waiter. Acknowledge the actual
-			// dispatch, not the end of inference. Keep tracking the full operation
-			// for compaction and cleanup; preflight errors still reach the sender.
-			const started = images?.length || files?.length || verifyEdit ? Promise.withResolvers<void>() : undefined;
+			// Uploads and verified replacements bypass the terminal's input waiter.
+			// Acknowledge actual dispatch, but track the full operation for compaction and cleanup.
+			const started =
+				images?.length || files?.length || verifyEdit || immediate ? Promise.withResolvers<void>() : undefined;
 			const dispatch = this.#trackSubmission(transformed, [transformed], submit, {
 				sessionId,
 				images,
 				files,
 				run,
+				immediate,
 				verifyEdit,
 				dispatched: started?.resolve,
 			});
