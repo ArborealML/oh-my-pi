@@ -747,6 +747,29 @@ it("keeps successful siblings of a failed task batch and resolves nested assignm
 	expect(replaced.details?.todos?.[0]?.tasks[0]?.links).toEqual({ registered: "init" });
 });
 
+it("shows elapsed time only for a single recorded work interval", async () => {
+	const task = { phase: "Build", content: "Ship" };
+	const phases: TodoPhase[] = [{ name: "Build", tasks: [{ content: "Ship", status: "completed" }] }];
+	const start = { op: "start", phases: [{ name: "Build", tasks: [{ content: "Ship", status: "in_progress" }] }] };
+	const finish = { op: "done", phases, completedTasks: [task] };
+	for (const resumed of [false, true]) {
+		const messages = [linkedTodoResult("first", start)];
+		if (resumed) messages.push(linkedTodoResult("again", start));
+		messages.push({ ...linkedTodoResult("finish", finish), timestamp: 134100 });
+		const source = { messages, partial: null, details: { todos: phases }, mask: (s: string) => s };
+		const worker = new CompanionAgentChat();
+		const result = await new CompanionAgentChat().readRemote(
+			{ version: "" },
+			{
+				remote: async query => worker.read(query, source, undefined, true),
+				mask: source.mask,
+			},
+			"token",
+		);
+		expect(result.details?.todos?.[0]?.tasks[0]?.links?.elapsedMs).toBe(resumed ? undefined : 134000);
+	}
+});
+
 it("preserves child todo jumps and timeline labels on remote earlier pages with both masks", async () => {
 	const phases: TodoPhase[] = [
 		{ name: "Review", tasks: [{ content: "Check CHILD_SECRET PARENT_SECRET", status: "in_progress" }] },
@@ -2291,6 +2314,92 @@ it("fences queue edits by the published target even when a replacement has the s
 	} finally {
 		connection.close();
 	}
+});
+
+it("shows one safe error after a live turn settles without dropping the partial reply", async () => {
+	const connection = link(async () => {});
+	try {
+		const { session, bridge } = connection;
+		await connection.next("state");
+		const partial = assistantMessage([{ type: "text", text: "Partial answer" }]);
+		const failed: AssistantMessage = {
+			...partial,
+			content: [...partial.content, { type: "toolCall", id: "read", name: "read", arguments: {} }],
+			stopReason: "error",
+			errorMessage: `connection reset: ${connection.token} [unknown credential](private.txt)`,
+		};
+		session.messages.push({ role: "user", content: "Prompt", timestamp: 1 }, failed);
+		session.busy = true;
+		bridge.onSessionEvent({ type: "message_end", message: failed });
+		const busy = (await connection.next("state")).state;
+		expect(busy.messages.map(row => row.role)).toEqual(["user", "assistant", "toolCall"]);
+		expect(busy.messages[1]?.text).toBe("Partial answer");
+
+		session.busy = false;
+		bridge.onSessionEvent({ type: "agent_end", messages: [failed] });
+		const final = (await connection.next("state")).state;
+		expect(final.messages).toEqual([
+			...busy.messages,
+			{ role: "assistantError", text: "The connection to the provider failed." },
+		]);
+		expect(final.stream).toBe("");
+		expect(JSON.stringify(connection.received)).not.toMatch(
+			/unknown credential|private\.txt|TestCompanionBearerToken/,
+		);
+	} finally {
+		connection.close();
+	}
+});
+
+it("shows empty terminal failures in subagent chat without surfacing recovered attempts", () => {
+	const chat = new CompanionAgentChat();
+	const prompt: AgentMessage = { role: "user", content: "Question", timestamp: 1 };
+	const attempt: AssistantMessage = {
+		...assistantMessage([]),
+		stopReason: "error",
+		errorStatus: 429,
+		errorMessage: "private provider detail",
+	};
+	const steer: AgentMessage = { role: "user", content: "Focus on the detail", steering: true, timestamp: 2 };
+	const source = { messages: [prompt, attempt, steer], partial: null, running: true, mask: (text: string) => text };
+	const open = chat.read({ version: "" }, source);
+	expect(open.messages?.map(row => row.role)).toEqual(["user", "user"]);
+
+	const recovered: AssistantMessage = {
+		...attempt,
+		retryRecovery: {
+			kind: "auto-retry",
+			status: "recovered",
+			attempt: 1,
+			recovery: "plain",
+			note: "retried",
+			recoveredAt: "2026-12-27T00:00:00Z",
+		},
+	};
+	const later: AgentMessage = { role: "user", content: "Another question", timestamp: 2 };
+	const empty: AssistantMessage = { ...assistantMessage([]), stopReason: "error" };
+	const final = chat.read(
+		{ version: open.version },
+		{
+			...source,
+			running: false,
+			messages: [
+				prompt,
+				recovered,
+				steer,
+				assistantMessage([{ type: "text", text: "Recovered answer" }]),
+				later,
+				empty,
+			],
+		},
+	);
+	expect(final.messages).toEqual([
+		{ role: "user", text: "Question" },
+		{ role: "user", text: "Focus on the detail" },
+		{ role: "assistant", text: "Recovered answer", timestamp: 1 },
+		{ role: "user", text: "Another question" },
+		{ role: "assistantError", text: "The assistant could not finish the reply." },
+	]);
 });
 
 it("shows explicitly classified, masked reasoning in completed and paged transcripts", async () => {

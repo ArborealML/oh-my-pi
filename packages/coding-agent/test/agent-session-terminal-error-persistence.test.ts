@@ -4,9 +4,58 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { COMPANION_TURN_FAILURE } from "../src/session/transcript/companion-turn-failure";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
 const h = useSessionHarness({ mock: "test-key" });
+
+it("records safe display metadata for a settled refusal that never enters model context", async () => {
+	const privateDetail = "unpublished refusal detail";
+	const model = createMockModel({
+		responses: [
+			{
+				content: [],
+				stopReason: "error",
+				stopDetails: { type: "refusal", category: "cyber", explanation: privateDetail },
+				errorMessage: privateDetail,
+			},
+		],
+	});
+	const sessionManager = SessionManager.create(h.dir.path(), h.dir.path());
+	const { session } = h.create({
+		model,
+		streamFn: model.stream,
+		settings: { "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false, "todo.reminders": false },
+		defaultRole: true,
+		sessionManager,
+	});
+	await session.prompt("Explain this failure");
+	await session.waitForIdle();
+	await sessionManager.flush();
+
+	const journal = Bun.JSONL.parse(await Bun.file(sessionManager.getSessionFile()!).text()) as Array<{
+		type: string;
+		customType?: string;
+		data?: unknown;
+	}>;
+	const markers = journal.filter(entry => entry.type === "custom" && entry.customType === COMPANION_TURN_FAILURE);
+	expect(markers).toMatchObject([{ type: "custom", customType: COMPANION_TURN_FAILURE, data: "blocked" }]);
+	expect(JSON.stringify(markers)).not.toContain(privateDetail);
+	expect(
+		sessionManager
+			.buildSessionContext()
+			.messages.some(message => message.role === "custom" && message.customType === COMPANION_TURN_FAILURE),
+	).toBe(false);
+	expect(session.buildTranscriptSessionContext({ includeLiveTranscript: true }).messages).toContainEqual(
+		expect.objectContaining({
+			role: "custom",
+			customType: COMPANION_TURN_FAILURE,
+			details: "blocked",
+			excludeFromContext: true,
+		}),
+	);
+});
+
 const failingTool: AgentTool = {
 	name: "boom",
 	label: "Boom",

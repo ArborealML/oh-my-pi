@@ -70,6 +70,7 @@ import {
 } from "./session-context";
 import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
+import { COMPANION_TURN_FAILURE } from "./transcript/companion-turn-failure";
 import {
 	type AssistantCacheStatistics,
 	type BranchSummaryEntry,
@@ -2231,12 +2232,14 @@ export class SessionManager {
 		return { lines, bytes, stamp };
 	}
 
-	#historyContainsAssistantMessage(): boolean {
-		return this.#entries.some(isAssistantEntry);
+	#historyContainsAssistantOutcome(): boolean {
+		return this.#entries.some(
+			entry => isAssistantEntry(entry) || (entry.type === "custom" && entry.customType === COMPANION_TURN_FAILURE),
+		);
 	}
 
 	#shouldHaveSessionFile(): boolean {
-		return this.#forceFileCreation || this.#fileIsCurrent || this.#historyContainsAssistantMessage();
+		return this.#forceFileCreation || this.#fileIsCurrent || this.#historyContainsAssistantOutcome();
 	}
 
 	/**
@@ -2531,9 +2534,8 @@ export class SessionManager {
 			this.#rewriteRequired = true;
 		}
 
-		// Lazy gate: a brand-new session is not written until it has an assistant
-		// message (or someone forced creation), so sessions that never produce
-		// output never create a file.
+		// Lazy gate: a new session needs an assistant reply, a settled failure,
+		// or explicit creation before it creates a file.
 		if (!this.#shouldHaveSessionFile()) {
 			this.#fileIsCurrent = false;
 			return;
@@ -3784,8 +3786,8 @@ export class SessionManager {
 
 			// Rewrite at the new location when the file already existed (update cwd) or
 			// there is in-memory output worth materializing; otherwise stay lazy.
-			const hasAssistant = this.#historyContainsAssistantMessage();
-			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant)) {
+			const hasOutcome = this.#historyContainsAssistantOutcome();
+			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasOutcome)) {
 				this.#forceFileCreation = true;
 				await this.#rewriteAtomically();
 			}

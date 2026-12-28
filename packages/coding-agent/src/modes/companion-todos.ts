@@ -10,6 +10,7 @@ export type TodoAgentLookup = (id: string, resultTime: number, taskCallId: strin
 export type TodoTimelineOp = "init" | "append" | "start" | "done";
 
 export interface TodoLinks {
+	elapsedMs?: number;
 	registered?: string;
 	starts?: string[];
 	completed?: string;
@@ -19,6 +20,8 @@ export interface TodoLinks {
 }
 
 interface TodoRecord {
+	startedAt?: number;
+	completedAt?: number;
 	status: TodoStatus;
 	registered?: string;
 	starts?: string[];
@@ -140,12 +143,16 @@ export class CompanionTodoHistory {
 			const starts = (item.starts ??= []);
 			if (starts.length === MAX_TODO_LINKS) starts.shift();
 			starts.push(toolCallId);
+			item.startedAt = timestamp;
 		} else if (op === "done" && Array.isArray(completed)) {
 			for (const transition of completed) {
 				if (!isRecord(transition) || typeof transition.phase !== "string" || typeof transition.content !== "string")
 					continue;
 				const item = this.#items.get(transition.phase)?.get(transition.content);
-				if (item?.status === "completed") item.completed = toolCallId;
+				if (item?.status === "completed") {
+					item.completed = toolCallId;
+					item.completedAt = timestamp;
+				}
 			}
 		}
 	}
@@ -200,7 +207,28 @@ export class CompanionTodoHistory {
 			}
 		}
 		if (registered || completed || starts?.length || agents || assignments) {
-			return { registered, completed, starts: starts?.length ? starts : undefined, agents, assignments };
+			const links: TodoLinks = {
+				registered,
+				completed,
+				starts: starts?.length ? starts : undefined,
+				agents,
+				assignments,
+			};
+			// A resume doesn't tell us how long the task was paused.
+			const { startedAt, completedAt } = item;
+			if (
+				completed &&
+				starts?.length === 1 &&
+				item.starts?.length === 1 &&
+				startedAt !== undefined &&
+				completedAt !== undefined &&
+				Number.isSafeInteger(startedAt) &&
+				Number.isSafeInteger(completedAt) &&
+				startedAt > 0 &&
+				completedAt > startedAt
+			)
+				links.elapsedMs = completedAt - startedAt;
+			return links;
 		}
 	}
 }

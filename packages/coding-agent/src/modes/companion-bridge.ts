@@ -6,6 +6,12 @@ import { base64ImageDataFailureReason, parseImageMetadata, SUPPORTED_IMAGE_MIME_
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { SessionEntry } from "../session/session-entries";
+import {
+	companionFailureCategory,
+	companionFailureText,
+	COMPANION_TURN_FAILURE,
+	safeCompanionFailureText,
+} from "../session/transcript/companion-turn-failure";
 import type { TodoPhase, TodoStatus } from "../tools/details/todo";
 import { truncateHeadBytes, truncateTailBytes } from "../tools/streaming-output";
 import type { OverlayProjection } from "../ui/shell/shell";
@@ -279,6 +285,7 @@ export interface AgentChatTranscript {
 	details?: AgentChatDetails;
 	messages: readonly AgentMessage[];
 	partial: AgentMessage | null;
+	running?: boolean;
 	agentMaskKey?: object;
 	parentMaskKey?: object;
 	todoAgentIdentity?: TodoAgentLookup;
@@ -400,6 +407,7 @@ export class CompanionBridge {
 	#commandRefresh = 0;
 	#epoch = -1;
 	#sourceMessages: readonly AgentMessage[] | undefined;
+	#sourceBusy = false;
 	#sourceTail: AgentMessage | undefined;
 	#sourceLength = 0;
 	#partialSequence = 0;
@@ -1416,7 +1424,7 @@ export class CompanionBridge {
 				const source = this.host.history?.() ?? view.messages;
 				if (action.before[0] > source.length) error = "The session history changed.";
 				else {
-					const page = this.#transcript.snapshot(source, action.before);
+					const page = this.#transcript.snapshot(source, action.before, this.#sourceBusy);
 					this.#send(socket, {
 						type: "history",
 						id: view.id,
@@ -1631,6 +1639,7 @@ export class CompanionBridge {
 			previous?.branch !== branch ||
 			this.#epoch !== view.transcriptEpoch ||
 			this.#transcriptDirty ||
+			this.#sourceBusy !== view.busy ||
 			this.#sourceMessages !== view.messages ||
 			this.#sourceLength !== view.messages.length ||
 			this.#sourceTail !== view.messages.at(-1);
@@ -1647,10 +1656,11 @@ export class CompanionBridge {
 		if (transcriptChanged && source) {
 			this.#epoch = view.transcriptEpoch;
 			this.#sourceMessages = view.messages;
+			this.#sourceBusy = view.busy;
 			this.#sourceLength = view.messages.length;
 			this.#sourceTail = view.messages.at(-1);
 			this.#transcriptDirty = false;
-			({ messages, history } = this.#transcript.snapshot(source));
+			({ messages, history } = this.#transcript.snapshot(source, undefined, view.busy));
 			// Older clients do not know how to request the preceding window.
 			if (history.before[0]) messages.unshift({ role: "custom", text: TRANSCRIPT_OMITTED });
 		}
@@ -2067,8 +2077,20 @@ function projectWorkerTodoLinks(
 			if (target) (agents ??= []).push(target);
 		}
 	}
-	if (registered || completed || starts?.length || agents)
-		return { registered, completed, starts: starts?.length ? starts : undefined, agents };
+	if (registered || completed || starts?.length || agents) {
+		const links: TodoLinks = { registered, completed, starts: starts?.length ? starts : undefined, agents };
+		if (
+			completed &&
+			starts?.length === 1 &&
+			Array.isArray(raw.starts) &&
+			raw.starts.length === 1 &&
+			typeof raw.elapsedMs === "number" &&
+			Number.isSafeInteger(raw.elapsedMs) &&
+			raw.elapsedMs > 0
+		)
+			links.elapsedMs = raw.elapsedMs;
+		return links;
+	}
 }
 
 function projectAgentDetails(
@@ -2107,6 +2129,7 @@ export class CompanionAgentChat {
 	#todoHistory?: CompanionTodoHistory;
 	#todoJournalTail?: SessionEntry;
 	#pageVersion = "";
+	#running = false;
 	#streamVersion = "";
 	#stream = "";
 	#streamParts: string[] = [];
@@ -2115,7 +2138,8 @@ export class CompanionAgentChat {
 
 	read(query: AgentChatQuery, source: AgentChatTranscript, token?: string, beforeParentMask = false): AgentChatPage {
 		const changedMask = source.agentMaskKey !== this.#agentMaskKey || source.parentMaskKey !== this.#parentMaskKey;
-		const changed = !this.#page || changedMask || source.messages !== this.#messages;
+		const running = source.running === true;
+		const changed = !this.#page || changedMask || source.messages !== this.#messages || running !== this.#running;
 		const separator = query.version.indexOf(":");
 		const samePage = !changed && separator >= 0 && query.version.slice(0, separator) === this.#pageVersion;
 		const mask = (raw: string, streaming = false) => {
@@ -2126,7 +2150,11 @@ export class CompanionAgentChat {
 		if (query.before) {
 			if (changed || !samePage || !this.#cursors.has(query.before.join(":")))
 				throw new Error("The agent transcript changed. Refresh it before loading earlier messages.");
-			const page = new TranscriptProjection(mask, true, beforeParentMask).snapshot(source.messages, query.before);
+			const page = new TranscriptProjection(mask, true, beforeParentMask).snapshot(
+				source.messages,
+				query.before,
+				running,
+			);
 			return { version: query.version, messages: page.messages, before: this.#rememberCursor(page.history.before) };
 		}
 		const details = source.details;
@@ -2139,12 +2167,13 @@ export class CompanionAgentChat {
 			this.#todoHistory = new CompanionTodoHistory(source.messages, details.todoBranch);
 		if (changed) {
 			this.#messages = source.messages;
+			this.#running = running;
 			this.#agentMaskKey = source.agentMaskKey;
 			this.#parentMaskKey = source.parentMaskKey;
 			this.#pageVersion = crypto.randomUUID();
 			this.#cursors.clear();
 			projection = new TranscriptProjection(mask, true, beforeParentMask);
-			this.#page = projection.snapshot(source.messages);
+			this.#page = projection.snapshot(source.messages, undefined, running);
 		}
 		const content = source.partial?.role === "assistant" ? source.partial.content : undefined;
 		const streamParts = this.#streamParts;
@@ -2217,6 +2246,7 @@ export class CompanionAgentChat {
 				: projectAgentDetails(page.details, mask, false, undefined, source.todoAgentIdentity, true),
 			before: page.before,
 			messages: page.messages?.map(({ role, text, timestamp, tool }) => {
+				if (role === "assistantError") return { role, text: safeCompanionFailureText(text) };
 				const operation = role === "toolResult" && !tool?.failed ? tool?.todoOp : undefined;
 				const todoOp =
 					operation === "init" || operation === "append" || operation === "start" || operation === "done"
@@ -2267,6 +2297,7 @@ class TranscriptProjection {
 	snapshot(
 		source: readonly AgentMessage[],
 		[end, skip]: Cursor = [source.length, 0],
+		running = false,
 	): {
 		messages: TranscriptMessage[];
 		history: History;
@@ -2277,6 +2308,18 @@ class TranscriptProjection {
 		let remaining = CHAT_PAGE_BYTES;
 		let imageBytes = ATTACHMENT_BYTES;
 		let before: Cursor = [first, 0];
+		// A provider attempt is not yet a turn failure while retries can replace it.
+		// Earlier turns, and failures already recorded at settle, stay visible.
+		const unsettled = running
+			? source.findLastIndex(
+					message =>
+						(message.role === "user" &&
+							!message.steering &&
+							!message.synthetic &&
+							message.attribution !== "agent") ||
+						(message.role === "custom" && message.customType === COMPANION_TURN_FAILURE),
+				) + 1
+			: source.length;
 		outer: for (let i = end - 1; i >= first; i--) {
 			const message = source[i]!;
 			// Providers may stamp the start of a request. Prefer OMP's local
@@ -2289,7 +2332,7 @@ class TranscriptProjection {
 					: undefined;
 			const hasTimestamp = isRecordedAssistantTimestamp(timestamp);
 			let offset = 0;
-			for (const row of this.#project(message)) {
+			for (const row of this.#project(message, i < unsettled)) {
 				if (i === end - 1 && offset < skip) {
 					offset++;
 					continue;
@@ -2321,9 +2364,17 @@ class TranscriptProjection {
 	}
 
 	// The snapshot collects newest rows first, then reverses them for display.
-	*#project(message: AgentMessage): IterableIterator<TranscriptRow> {
+	*#project(message: AgentMessage, settled: boolean): IterableIterator<TranscriptRow> {
 		switch (message.role) {
-			case "assistant":
+			case "assistant": {
+				const failure = companionFailureCategory(message);
+				// Keep cursor offsets stable while an attempt awaits or finishes recovery.
+				if (failure) {
+					yield {
+						role: "assistantError",
+						text: settled && !message.retryRecovery ? companionFailureText(failure) : "",
+					};
+				}
 				if (this.agent) {
 					for (let index = message.content.length - 1; index >= 0; index--) {
 						const part = message.content[index]!;
@@ -2334,6 +2385,7 @@ class TranscriptProjection {
 					yield* this.#assistantRows(message.content);
 				}
 				break;
+			}
 			case "user":
 				if (!message.synthetic && message.attribution !== "agent") {
 					yield* this.#images(message.content);
@@ -2361,7 +2413,14 @@ class TranscriptProjection {
 			}
 			case "custom":
 			case "hookMessage":
-				if (message.display) {
+				if (
+					message.role === "custom" &&
+					message.customType === COMPANION_TURN_FAILURE &&
+					!message.display &&
+					message.excludeFromContext
+				) {
+					yield { role: "assistantError", text: companionFailureText(message.details) };
+				} else if (message.display) {
 					yield* this.#images(message.content);
 					yield { role: "custom", text: this.#content(message.content) };
 				}

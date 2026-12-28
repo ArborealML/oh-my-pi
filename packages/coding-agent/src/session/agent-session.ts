@@ -561,6 +561,7 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	isUserWrittenPrompt,
 } from "./messages";
+import { companionFailureCategory, COMPANION_TURN_FAILURE } from "./transcript/companion-turn-failure";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
 import {
 	isPrewalkPlanNudge,
@@ -7539,6 +7540,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const end = this.#loopEnd;
+		// A few terminal failures are deliberately withheld from normal assistant
+		// history (for example, an empty context-overflow reply). Keep only their
+		// safe category, and only after all automatic recovery has settled.
+		const terminal =
+			this.#prunedTerminalFailure ?? end.event.messages.findLast(message => message.role === "assistant");
+		if (end.yielded && terminal && !terminal.retryRecovery) {
+			const category = companionFailureCategory(terminal);
+			if (category && !this.#sessionMessageAlreadyPersisted(terminal)) {
+				try {
+					this.sessionManager.appendCustomEntry(COMPANION_TURN_FAILURE, category);
+				} catch (error) {
+					logger.warn("Could not record Companion turn failure", { error: String(error) });
+				}
+			}
+		}
 		this.#closeRun();
 		void this.#emitSessionEvent(end.event).catch(error =>
 			logger.warn("agent_end session event emission failed", { error: String(error) }),

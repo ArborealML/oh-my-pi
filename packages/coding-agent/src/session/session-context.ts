@@ -5,6 +5,7 @@ import {
 	liveTranscriptEntryMessage,
 	textContent,
 } from "./transcript/transcript-entry";
+import { COMPANION_TURN_FAILURE } from "./transcript/companion-turn-failure";
 import { LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
@@ -701,6 +702,9 @@ export function buildBranchContext(
 			} else if (options.includeLiveTranscript && entry.customType === LIVE_TRANSCRIPT_ENTRY_TYPE) {
 				const message = liveTranscriptEntryMessage(entry.data, entry.timestamp);
 				if (message) pushMessage(message);
+			} else if (options.includeLiveTranscript && entry.customType === COMPANION_TURN_FAILURE) {
+				// This is Companion-only metadata, not a model message or a TUI notice.
+				pushMessage(createCustomMessage(entry.customType, "", false, entry.data, entry.timestamp, "agent", true));
 			}
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));

@@ -283,6 +283,7 @@ export class SessionPublisher {
 			{
 				messages: chat.messages.read(session),
 				partial: session.agent.state.streamMessage,
+				running: session.isRunActive || session.isStreaming,
 				get details() {
 					return chat.messages.details(session);
 				},

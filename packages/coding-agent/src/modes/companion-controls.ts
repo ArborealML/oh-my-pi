@@ -533,6 +533,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			return {
 				messages: local && liveChat ? liveChat.read(local) : stored.messages,
 				partial: local?.agent.state.streamMessage ?? null,
+				running: local ? local.isRunActive || local.isStreaming : ref.status === "running",
 				get details() {
 					return local && liveChat ? liveChat.details(local) : stored.details;
 				},
