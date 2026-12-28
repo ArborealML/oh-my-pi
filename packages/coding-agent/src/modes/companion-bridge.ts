@@ -1,5 +1,5 @@
 import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ProviderActivity, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { isReasoningPlaceholder } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord, sanitizeText, stringProperty } from "@oh-my-pi/pi-utils";
 import { base64ImageDataFailureReason, parseImageMetadata, SUPPORTED_IMAGE_MIME_TYPES } from "@oh-my-pi/pi-utils/mime";
@@ -78,6 +78,8 @@ const TRANSCRIPT_OMITTED = "Earlier live transcript omitted.";
 const CHAT_PAGE_BYTES = SNAPSHOT_TEXT_BYTES - TRANSCRIPT_OMITTED.length;
 const TERMINAL_DIALOG_NOTICE = "Finish the open dialog in the terminal.";
 const MAX_AGENT_CHAT_CACHE = 4;
+const LEGACY_ACTIVITY = "external-agent-activity";
+const LEGACY_TOOL_LOG = "dev.arboreal.omp-antigravity.tool-log";
 
 interface ToolMetadata {
 	id: string;
@@ -273,10 +275,13 @@ export interface AgentChatDetails {
 	todoBranch?: readonly SessionEntry[];
 }
 
-type WireAgentChatDetails = Omit<AgentChatDetails, "todoBranch" | "todos"> & { todos?: Todo[] };
+type WireAgentChatDetails = Omit<AgentChatDetails, "todoBranch" | "todos"> & {
+	todos?: Todo[];
+	providerRows?: TranscriptMessage[];
+};
 
 export interface AgentChatPage extends AgentChatQuery {
-	messages?: Message[];
+	messages?: TranscriptMessage[];
 	stream?: string;
 	details?: WireAgentChatDetails;
 }
@@ -350,6 +355,7 @@ interface SentView {
 	compactedAt?: number;
 	stream: string;
 	reasoning?: ReasoningBlock[];
+	providerRows?: TranscriptMessage[];
 }
 
 export interface CompanionOptions {
@@ -418,7 +424,9 @@ export class CompanionBridge {
 	#streamDirty = true;
 	#reasoningDirty = true;
 	#activeReasoning?: number;
+	#activeText?: number | null;
 	#transcript = new TranscriptProjection(text => this.#masked(text));
+	#providerPlan?: readonly unknown[];
 	#todoHistory?: CompanionTodoHistory;
 	#todoJournalTail?: SessionEntry;
 	#readingChanges = false;
@@ -519,7 +527,22 @@ export class CompanionBridge {
 						this.#reasoningDirty = true;
 						break;
 					case "text_start":
+						this.#activeText = update.contentIndex;
+						this.#reasoningDirty = true;
+						this.#streamDirty = true;
+						this.#endActiveReasoning();
+						break;
 					case "text_end":
+						if (this.#activeText === update.contentIndex || this.#activeText === undefined)
+							this.#activeText = null;
+						this.#reasoningDirty = true;
+						this.#streamDirty = true;
+						this.#endActiveReasoning();
+						break;
+					case "provider_activity":
+						this.#reasoningDirty = true;
+						this.#streamDirty = true;
+						break;
 					case "toolcall_start":
 					case "toolcall_end":
 					case "image_end":
@@ -528,6 +551,7 @@ export class CompanionBridge {
 						this.#endActiveReasoning();
 						break;
 					case "text_delta":
+						this.#activeText = update.contentIndex;
 						this.#streamDirty = true;
 						this.#endActiveReasoning();
 						break;
@@ -591,6 +615,7 @@ export class CompanionBridge {
 		this.#partialSequence++;
 		this.#streamScope = this.#scope(this.host.view());
 		this.#activeReasoning = undefined;
+		this.#activeText = undefined;
 		this.#reasoningDirty = true;
 		this.#streamDirty = true;
 	}
@@ -605,6 +630,7 @@ export class CompanionBridge {
 		this.#retiredPartial = partial ?? this.#retiredPartial;
 		this.#eventPartial = null;
 		this.#activeReasoning = undefined;
+		this.#activeText = undefined;
 		this.#reasoningDirty = true;
 		this.#streamDirty = true;
 	}
@@ -1605,8 +1631,10 @@ export class CompanionBridge {
 			this.#journal = undefined;
 			this.#overlay = undefined;
 			this.#retirePartial(view.partial ?? this.#eventPartial ?? this.#partial);
-			if (previous?.reasoning) {
+			if (previous && (previous.reasoning || previous.providerRows)) {
 				previous.reasoning = undefined;
+				if (previous.providerRows) previous.stream = "";
+				previous.providerRows = undefined;
 				this.#send(socket, {
 					type: "stream",
 					id: previous.id,
@@ -1660,6 +1688,7 @@ export class CompanionBridge {
 			this.#sourceLength = view.messages.length;
 			this.#sourceTail = view.messages.at(-1);
 			this.#transcriptDirty = false;
+			this.#providerPlan = latestProviderPlan(source);
 			({ messages, history } = this.#transcript.snapshot(source, undefined, view.busy));
 			// Older clients do not know how to request the preceding window.
 			if (history.before[0]) messages.unshift({ role: "custom", text: TRANSCRIPT_OMITTED });
@@ -1680,34 +1709,59 @@ export class CompanionBridge {
 			this.#contextDirty = false;
 			context = this.host.context?.();
 		}
-		// Todo edits need not alter the transcript or invalidate pending controls.
-		const mask = (value: string) => this.#masked(value);
-		const todoSnapshot =
-			phases && snapshotTodos(phases, mask, false, this.#todoHistory, this.host.controls?.todoAgentIdentity);
-		const todos = Bun.deepEquals(todoSnapshot, previous?.todos) ? previous?.todos : todoSnapshot;
 		const scope = this.#scope(view);
 		if (this.#streamScope !== undefined && this.#streamScope !== scope) this.#retirePartial();
 		this.#streamScope = scope;
 		const partial = view.partial === this.#retiredPartial ? null : view.partial;
-		const content = partial?.role === "assistant" ? partial.content : undefined;
+		const assistant = partial?.role === "assistant" ? partial : undefined;
+		const provider = assistant?.providerActivity;
+		// Todo edits need not alter the transcript or invalidate pending controls.
+		const mask = (value: string) => this.#masked(value);
+		const providerPlan = provider?.findLast(item => item.tasks !== undefined)?.tasks ?? this.#providerPlan;
+		const todoSnapshot =
+			phases || providerPlan?.length
+				? snapshotTodos(
+						phases ?? [],
+						mask,
+						false,
+						this.#todoHistory,
+						this.host.controls?.todoAgentIdentity,
+						false,
+						providerPlan,
+					)
+				: undefined;
+		const todos = Bun.deepEquals(todoSnapshot, previous?.todos) ? previous?.todos : todoSnapshot;
 		const partialChanged = this.#partial !== partial;
-		if (!content || (partialChanged && partial !== this.#eventPartial)) this.#endActiveReasoning();
+		if (!assistant || (partialChanged && partial !== this.#eventPartial)) {
+			this.#endActiveReasoning();
+			this.#activeText = undefined;
+		}
 		this.#partial = partial;
 		let reasoning = previous?.reasoning;
-		// Known text deltas replace the assistant snapshot but leave closed reasoning
-		// blocks unchanged. Do not scan or mask those blocks again for each answer update.
-		if (switched || this.#reasoningDirty || (partialChanged && partial !== this.#eventPartial)) {
-			this.#reasoningDirty = false;
-			const next = content && this.#snapshotReasoning(content);
+		let providerRows = previous?.providerRows;
+		let stream = previous?.stream ?? "";
+		const thinkingChanged = switched || this.#reasoningDirty || (partialChanged && partial !== this.#eventPartial);
+		const textChanged = switched || this.#streamDirty || partialChanged;
+		this.#reasoningDirty = false;
+		this.#streamDirty = false;
+		if (thinkingChanged) {
+			const next = assistant && this.#snapshotReasoning(assistant.content, provider !== undefined);
 			if (!Bun.deepEquals(next, reasoning)) reasoning = next;
 		}
-		let stream = previous?.stream ?? "";
-		if (switched || this.#streamDirty || partialChanged) {
-			this.#streamDirty = false;
-			stream = content ? this.#transcript.chatText(content) : "";
-			if (Buffer.byteLength(stream) > CHAT_PAGE_BYTES) {
-				stream = `Earlier text will be available when the reply finishes.\n\n${truncateTailBytes(stream, CHAT_PAGE_BYTES - 64).text}`;
+		if (assistant && provider) {
+			if (thinkingChanged || textChanged) {
+				const preview = this.#transcript.providerPreview(
+					assistant,
+					text => this.#masked(text, true),
+					this.#activeReasoning,
+					this.#activeText,
+				);
+				if (!Bun.deepEquals(preview.rows, providerRows)) providerRows = preview.rows;
+				stream = preview.stream;
 			}
+		} else if (textChanged) {
+			providerRows = undefined;
+			stream = assistant ? boundedStream(this.#transcript.chatText(assistant.content)) : "";
 		}
 		const remote = this.#activeDialog(view.id)?.remote;
 		const decision = remote?.claimed ? undefined : remote?.decision;
@@ -1768,6 +1822,7 @@ export class CompanionBridge {
 			compactedAt,
 			stream,
 			reasoning,
+			providerRows,
 		};
 		this.#last = next;
 		if (
@@ -1820,14 +1875,20 @@ export class CompanionBridge {
 					compactedAt,
 					stream,
 					reasoning,
+					providerRows,
 				},
 			});
-		} else if (previous.stream !== stream || previous.activity !== activity || previous.reasoning !== reasoning) {
-			this.#send(socket, { type: "stream", id: view.id, stream, activity, reasoning });
+		} else if (
+			previous.stream !== stream ||
+			previous.activity !== activity ||
+			previous.reasoning !== reasoning ||
+			previous.providerRows !== providerRows
+		) {
+			this.#send(socket, { type: "stream", id: view.id, stream, activity, reasoning, providerRows });
 		}
 	}
 
-	#snapshotReasoning(content: AssistantMessage["content"]): ReasoningBlock[] | undefined {
+	#snapshotReasoning(content: AssistantMessage["content"], activeOnly: boolean): ReasoningBlock[] | undefined {
 		const mask = (text: string) => this.#masked(text, true);
 		const activeIndex = this.#activeReasoning ?? -1;
 		const activePart = content[activeIndex];
@@ -1836,6 +1897,7 @@ export class CompanionBridge {
 			const text = boundedText(activePart.thinking, MESSAGE_BYTES, mask);
 			if (text) active = { id: this.#reasoningId(activeIndex), text, summary: activePart.summary, active: true };
 		}
+		if (activeOnly) return active ? [active] : undefined;
 		// Keep room for the active block even if the provider streams items out of order.
 		const max = MAX_REASONING_BLOCKS - (active ? 1 : 0);
 		let remaining = STREAM_BYTES - (active ? Buffer.byteLength(active.text) : 0);
@@ -2004,14 +2066,18 @@ function snapshotTodos(
 	history?: CompanionTodoHistory,
 	agentIdentity?: TodoAgentLookup,
 	fromWorker = false,
+	providerPlan?: readonly unknown[],
 ): Todo[] {
 	const todos: Todo[] = [];
 	const identity = (id: string) => projectedToolId(id, mask);
 	let rows = MAX_TODO_ROWS;
 	let bytes = TODO_BYTES;
 	let linkBytes = TODO_LINK_BYTES;
-	for (const phase of phases) {
+	const count = phases.length + (providerPlan?.length ? 1 : 0);
+	for (let index = 0; index < count; index++) {
 		if (rows-- <= 0 || bytes <= 0) break;
+		const provider = index === phases.length;
+		const phase = provider ? { name: "Provider plan", tasks: providerPlan } : phases[index];
 		if (!isRecord(phase) || typeof phase.name !== "string" || !Array.isArray(phase.tasks)) continue;
 		const name = boundedText(phase.name, Math.min(bytes, 256), mask, beforeParentMask);
 		bytes -= Buffer.byteLength(name);
@@ -2026,7 +2092,7 @@ function snapshotTodos(
 			const content = boundedText(task.content, Math.min(bytes, TODO_LABEL_BYTES), mask, beforeParentMask);
 			bytes -= Buffer.byteLength(content);
 			const links =
-				linkBytes > 0
+				!provider && linkBytes > 0
 					? fromWorker
 						? projectWorkerTodoLinks("links" in task ? task.links : undefined, identity, agentIdentity)
 						: history?.links(phase.name, task.content, status, identity, agentIdentity, beforeParentMask)
@@ -2100,9 +2166,10 @@ function projectAgentDetails(
 	history?: CompanionTodoHistory,
 	agentIdentity?: TodoAgentLookup,
 	fromWorker = false,
+	providerPlan?: readonly unknown[],
 ): WireAgentChatDetails | undefined {
-	if (!details) return undefined;
-	const { model, effort, activity, context, todos } = details;
+	if (!details && !providerPlan?.length) return undefined;
+	const { model, effort, activity, context, todos } = details ?? {};
 	const valid =
 		context &&
 		Number.isSafeInteger(context.tokens) &&
@@ -2114,9 +2181,10 @@ function projectAgentDetails(
 		effort: effort && visibleIdentity(effort, 64, mask),
 		activity: activity && boundedText(activity, 256, mask, beforeParentMask),
 		context: valid ? { tokens: context.tokens, window: context.window } : undefined,
-		todos: todos?.length
-			? snapshotTodos(todos, mask, beforeParentMask, history, agentIdentity, fromWorker)
-			: undefined,
+		todos:
+			todos?.length || providerPlan?.length
+				? snapshotTodos(todos ?? [], mask, beforeParentMask, history, agentIdentity, fromWorker, providerPlan)
+				: undefined,
 	};
 }
 
@@ -2125,14 +2193,16 @@ export class CompanionAgentChat {
 	#messages?: readonly AgentMessage[];
 	#agentMaskKey?: object;
 	#parentMaskKey?: object;
-	#page?: { messages: Message[]; history: History };
+	#page?: { messages: TranscriptMessage[]; history: History };
 	#todoHistory?: CompanionTodoHistory;
+	#providerPlan?: readonly unknown[];
 	#todoJournalTail?: SessionEntry;
 	#pageVersion = "";
 	#running = false;
 	#streamVersion = "";
 	#stream = "";
 	#streamParts: string[] = [];
+	#providerPartial = false;
 	#cursors = new Set<string>();
 	#remoteVersionPrefix = "";
 
@@ -2166,6 +2236,7 @@ export class CompanionAgentChat {
 		if (details?.todos?.length && !this.#todoHistory)
 			this.#todoHistory = new CompanionTodoHistory(source.messages, details.todoBranch);
 		if (changed) {
+			if (source.messages !== this.#messages) this.#providerPlan = latestProviderPlan(source.messages);
 			this.#messages = source.messages;
 			this.#running = running;
 			this.#agentMaskKey = source.agentMaskKey;
@@ -2175,49 +2246,69 @@ export class CompanionAgentChat {
 			projection = new TranscriptProjection(mask, true, beforeParentMask);
 			this.#page = projection.snapshot(source.messages, undefined, running);
 		}
-		const content = source.partial?.role === "assistant" ? source.partial.content : undefined;
+		const partial = source.partial?.role === "assistant" ? source.partial : undefined;
+		const provider = partial?.providerActivity;
+		let providerRows: TranscriptMessage[] | undefined;
+		let stream = this.#stream;
+		if (partial && provider) {
+			projection ??= new TranscriptProjection(mask, true, beforeParentMask);
+			const preview = projection.providerPreview(partial, text => mask(text, true));
+			providerRows = preview.rows;
+			stream = preview.stream;
+			this.#streamParts.length = 0;
+		} else if (this.#textChanged(partial?.content, changedMask || this.#providerPartial) || !this.#streamVersion) {
+			if (partial) {
+				projection ??= new TranscriptProjection(mask, true, beforeParentMask);
+				stream = boundedStream(
+					projection.chatText(partial.content, text => mask(text, true)),
+					beforeParentMask,
+				);
+			} else stream = "";
+		}
+		this.#providerPartial = provider !== undefined;
+		if (!this.#streamVersion || stream !== this.#stream) {
+			this.#stream = stream;
+			this.#streamVersion = crypto.randomUUID();
+		}
+		const providerPlan = provider?.findLast(item => item.tasks !== undefined)?.tasks ?? this.#providerPlan;
+		const projected = projectAgentDetails(
+			details,
+			mask,
+			beforeParentMask,
+			this.#todoHistory,
+			source.todoAgentIdentity,
+			false,
+			providerPlan,
+		);
+		const page = !samePage ? this.#page : undefined;
+		return {
+			version: `${this.#pageVersion}:${this.#streamVersion}`,
+			details: providerRows ? { ...projected, providerRows } : projected,
+			messages: page?.messages,
+			before: page && this.#rememberCursor(page.history.before),
+			stream:
+				separator >= 0 && query.version.slice(separator + 1) === this.#streamVersion ? undefined : this.#stream,
+		};
+	}
+
+	#textChanged(content: AssistantMessage["content"] | undefined, changed: boolean): boolean {
 		const streamParts = this.#streamParts;
 		let index = 0;
-		let changedStream = changedMask;
 		if (content) {
 			for (const part of content) {
 				if (part.type !== "text" || !part.text) continue;
 				if (streamParts[index] !== part.text) {
-					changedStream = true;
+					changed = true;
 					streamParts[index] = part.text;
 				}
 				index++;
 			}
 		}
 		if (streamParts.length !== index) {
-			changedStream = true;
+			changed = true;
 			streamParts.length = index;
 		}
-		if (!this.#streamVersion || changedStream) {
-			let stream = "";
-			if (content) {
-				projection ??= new TranscriptProjection(mask, true, beforeParentMask);
-				stream = projection.chatText(content, text => mask(text, true));
-				if (Buffer.byteLength(stream) > CHAT_PAGE_BYTES) {
-					stream = beforeParentMask
-						? ELLIPSIS
-						: `Earlier text will be available when the reply finishes.\n\n${truncateTailBytes(stream, CHAT_PAGE_BYTES - 64).text}`;
-				}
-			}
-			if (!this.#streamVersion || stream !== this.#stream) {
-				this.#stream = stream;
-				this.#streamVersion = crypto.randomUUID();
-			}
-		}
-		const page = !samePage ? this.#page : undefined;
-		return {
-			version: `${this.#pageVersion}:${this.#streamVersion}`,
-			details: projectAgentDetails(details, mask, beforeParentMask, this.#todoHistory, source.todoAgentIdentity),
-			messages: page?.messages,
-			before: page && this.#rememberCursor(page.history.before),
-			stream:
-				separator >= 0 && query.version.slice(separator + 1) === this.#streamVersion ? undefined : this.#stream,
-		};
+		return changed;
 	}
 
 	async readRemote(query: AgentChatQuery, source: RemoteAgentChatTranscript, token: string): Promise<AgentChatPage> {
@@ -2239,20 +2330,29 @@ export class CompanionAgentChat {
 			// placeholders push the frame over its size limit.
 			return text === raw ? raw : truncateHeadBytes(text, Buffer.byteLength(raw) + 64).text;
 		};
+		const details = query.before
+			? undefined
+			: projectAgentDetails(page.details, mask, false, undefined, source.todoAgentIdentity, true);
+		if (details && page.details?.providerRows)
+			details.providerRows = collectProviderRows(remoteProviderRows(page.details.providerRows, bound));
 		return {
 			version: prefix + page.version,
-			details: query.before
-				? undefined
-				: projectAgentDetails(page.details, mask, false, undefined, source.todoAgentIdentity, true),
+			details,
 			before: page.before,
-			messages: page.messages?.map(({ role, text, timestamp, tool }) => {
+			messages: page.messages?.map(({ role, text, timestamp, tool, reasoningText }) => {
 				if (role === "assistantError") return { role, text: safeCompanionFailureText(text) };
+				if (role === "reasoning" || role === "reasoningSummary" || role === "providerApproval")
+					return {
+						role,
+						text: "",
+						reasoningText: typeof reasoningText === "string" ? bound(reasoningText) : undefined,
+					};
 				const operation = role === "toolResult" && !tool?.failed ? tool?.todoOp : undefined;
 				const todoOp =
 					operation === "init" || operation === "append" || operation === "start" || operation === "done"
 						? operation
 						: undefined;
-				const row: Message = {
+				const row: TranscriptMessage = {
 					role,
 					text: bound(text),
 					tool: tool && {
@@ -2279,6 +2379,89 @@ export class CompanionAgentChat {
 		if (cursor[0] === 0) return undefined;
 		this.#cursors.add(cursor.join(":"));
 		return cursor;
+	}
+}
+
+function startsTurn(message: AgentMessage): boolean {
+	return message.role === "user" && !message.steering && !message.synthetic && message.attribution !== "agent";
+}
+
+interface LegacyActivity {
+	provider: string;
+	items: readonly unknown[];
+}
+
+function legacyActivity(message: AgentMessage | undefined): LegacyActivity | undefined {
+	if (message?.role !== "custom" || !message.display || message.customType !== LEGACY_ACTIVITY) return undefined;
+	const { details } = message;
+	if (!isRecord(details) || details.schemaVersion !== 1) return undefined;
+	const { provider, items } = details;
+	if (typeof provider === "string" && Array.isArray(items) && items.length) return { provider, items };
+}
+
+function beyondLegacyToolLogs(source: readonly AgentMessage[], index: number, step: 1 | -1): number {
+	for (;;) {
+		const message = source[index];
+		if (message?.role !== "custom" || message.customType !== LEGACY_TOOL_LOG) return index;
+		index += step;
+	}
+}
+
+function latestProviderPlan(source: readonly AgentMessage[]): readonly unknown[] | undefined {
+	for (let index = source.length - 1; index >= 0; index--) {
+		const message = source[index]!;
+		if (startsTurn(message)) break;
+		if (message.role === "assistant") {
+			const plan = message.providerActivity?.findLast(item => item.tasks !== undefined);
+			if (plan) return plan.tasks;
+		} else {
+			const plan = legacyActivity(message)?.items.findLast(
+				item => isRecord(item) && item.kind === "plan" && Array.isArray(item.entries),
+			);
+			if (isRecord(plan) && Array.isArray(plan.entries)) return plan.entries;
+		}
+	}
+}
+
+function boundedStream(text: string, beforeParentMask = false): string {
+	if (Buffer.byteLength(text) <= CHAT_PAGE_BYTES) return text;
+	if (beforeParentMask) return ELLIPSIS;
+	return `Earlier text will be available when the reply finishes.\n\n${truncateTailBytes(text, CHAT_PAGE_BYTES - 64).text}`;
+}
+
+function rowTextBytes(row: TranscriptMessage): number {
+	return Buffer.byteLength(row.reasoningText ?? row.text) + (row.tool ? toolTextBytes(row.tool) : 0);
+}
+
+function collectProviderRows(source: Iterable<TranscriptRow>): TranscriptMessage[] | undefined {
+	let remaining = CHAT_PAGE_BYTES;
+	let rows: TranscriptMessage[] | undefined;
+	for (const row of source) {
+		if ("image" in row || (!row.text && !row.reasoningText && !row.tool)) continue;
+		remaining -= rowTextBytes(row);
+		if (remaining < 0 || rows?.length === MAX_MESSAGES) break;
+		(rows ??= []).push(row);
+	}
+	return rows?.reverse();
+}
+
+function* remoteProviderRows(
+	rows: readonly TranscriptMessage[],
+	bound: (raw: string, streaming?: boolean) => string,
+): IterableIterator<TranscriptMessage> {
+	for (let index = rows.length - 1; index >= 0; index--) {
+		const { role, tool, text, reasoningText } = rows[index]!;
+		if (role === "reasoning" || role === "reasoningSummary" || role === "providerApproval") {
+			if (typeof reasoningText === "string") yield { role, text: "", reasoningText: bound(reasoningText, true) };
+		} else if (role === "assistant") {
+			yield { role, text: bound(text, true) };
+		} else if ((role === "toolCall" || role === "toolResult") && tool) {
+			// Restate the display-only contract at the parent boundary; never relay action metadata.
+			const safe: ToolMetadata = { id: "", name: bound(tool.name, true) };
+			if (tool.intent !== undefined) safe.intent = bound(tool.intent, true);
+			if (tool.failed === true && role === "toolResult") safe.failed = true;
+			yield { role, text: bound(text, true), tool: safe };
+		}
 	}
 }
 
@@ -2313,11 +2496,7 @@ class TranscriptProjection {
 		const unsettled = running
 			? source.findLastIndex(
 					message =>
-						(message.role === "user" &&
-							!message.steering &&
-							!message.synthetic &&
-							message.attribution !== "agent") ||
-						(message.role === "custom" && message.customType === COMPANION_TURN_FAILURE),
+						startsTurn(message) || (message.role === "custom" && message.customType === COMPANION_TURN_FAILURE),
 				) + 1
 			: source.length;
 		outer: for (let i = end - 1; i >= first; i--) {
@@ -2332,7 +2511,7 @@ class TranscriptProjection {
 					: undefined;
 			const hasTimestamp = isRecordedAssistantTimestamp(timestamp);
 			let offset = 0;
-			for (const row of this.#project(message, i < unsettled)) {
+			for (const row of this.#project(source, i, i < unsettled)) {
 				if (i === end - 1 && offset < skip) {
 					offset++;
 					continue;
@@ -2346,7 +2525,7 @@ class TranscriptProjection {
 					item = { role: "image", text: `data:${image.mimeType};base64,${image.data}` };
 				} else {
 					if (!row.text && !row.reasoningText && !row.tool) continue;
-					remaining -= Buffer.byteLength(row.reasoningText ?? row.text) + (row.tool ? toolTextBytes(row.tool) : 0);
+					remaining -= rowTextBytes(row);
 					item = row;
 				}
 				if (remaining < 0 || messages.length >= MAX_MESSAGES) {
@@ -2364,7 +2543,8 @@ class TranscriptProjection {
 	}
 
 	// The snapshot collects newest rows first, then reverses them for display.
-	*#project(message: AgentMessage, settled: boolean): IterableIterator<TranscriptRow> {
+	*#project(source: readonly AgentMessage[], index: number, settled: boolean): IterableIterator<TranscriptRow> {
+		const message = source[index]!;
 		switch (message.role) {
 			case "assistant": {
 				const failure = companionFailureCategory(message);
@@ -2375,14 +2555,26 @@ class TranscriptProjection {
 						text: settled && !message.retryRecovery ? companionFailureText(failure) : "",
 					};
 				}
-				if (this.agent) {
+				const logEnd = beyondLegacyToolLogs(source, index + 1, 1);
+				const legacy = legacyActivity(source[logEnd]);
+				const attached = legacy?.provider === message.provider ? legacy : undefined;
+				if (this.agent && !message.providerActivity) {
 					for (let index = message.content.length - 1; index >= 0; index--) {
 						const part = message.content[index]!;
 						if (part.type === "toolCall") yield this.#toolCall(part);
 					}
 					yield* this.#chatRows("assistant", this.chatText(message.content));
 				} else {
-					yield* this.#assistantRows(message.content);
+					yield* this.#assistantRows(message);
+				}
+				// Old ACP activity has no block positions. Keep its logs and cards before the reply,
+				// under the same source cursor even when the group spans multiple history pages.
+				if (attached && !message.providerActivity?.length) yield* this.#legacyRows(attached);
+				if (message.provider === "agy") {
+					for (let logIndex = logEnd - 1; logIndex > index; logIndex--) {
+						const log = source[logIndex]!;
+						if (log.role === "custom" && log.display) yield* this.#legacyLog(log.content);
+					}
 				}
 				break;
 			}
@@ -2421,8 +2613,19 @@ class TranscriptProjection {
 				) {
 					yield { role: "assistantError", text: companionFailureText(message.details) };
 				} else if (message.display) {
-					yield* this.#images(message.content);
-					yield { role: "custom", text: this.#content(message.content) };
+					const legacy = legacyActivity(message);
+					if (legacy) {
+						const previous = source[beyondLegacyToolLogs(source, index - 1, -1)];
+						if (previous?.role !== "assistant" || previous.provider !== legacy.provider)
+							yield* this.#legacyRows(legacy);
+					} else if (message.role === "custom" && message.customType === LEGACY_TOOL_LOG) {
+						const previous = source[beyondLegacyToolLogs(source, index - 1, -1)];
+						if (previous?.role !== "assistant" || previous.provider !== "agy")
+							yield* this.#legacyLog(message.content);
+					} else {
+						yield* this.#images(message.content);
+						yield { role: "custom", text: this.#content(message.content) };
+					}
 				}
 				break;
 			case "compactionSummary": {
@@ -2455,34 +2658,157 @@ class TranscriptProjection {
 		}
 	}
 
-	*#assistantRows(content: AssistantMessage["content"]): IterableIterator<TranscriptRow> {
-		// Keep a Markdown row intact until the next visible non-text block.
+	providerPreview(
+		message: AssistantMessage,
+		mask: (raw: string) => string,
+		activeThinking?: number,
+		activeText?: number | null,
+	): { rows?: TranscriptMessage[]; stream: string } {
+		const preview = { stream: "", activeThinking, activeText };
+		const rows = collectProviderRows(this.#assistantRows(message, mask, preview));
+		return { rows, stream: boundedStream(preview.stream, this.beforeParentMask) };
+	}
+
+	*#assistantRows(
+		{ content, providerActivity }: AssistantMessage,
+		mask = this.mask,
+		preview?: { stream: string; activeThinking?: number; activeText?: number | null },
+	): IterableIterator<TranscriptRow> {
+		// Read each gap before the content block on its left, newest first.
+		let activityIndex = (providerActivity?.length ?? 0) - 1;
+		let index = content.length;
+		let textStart = 0;
 		let textEnd = 0;
-		for (let index = content.length - 1; index >= 0; index--) {
-			const part = content[index]!;
-			let row: TranscriptRow;
-			if (part.type === "text") {
-				if (part.text && !textEnd) textEnd = index + 1;
-				continue;
-			} else if (part.type === "toolCall") {
-				row = this.#toolCall(part);
-			} else if (part.type === "image") {
-				row = { image: part };
-			} else if (displayableThinking(part)) {
-				const reasoningText = this.#text(part.thinking);
-				if (!reasoningText) continue;
-				// Old hubs and clients only read text, including when they scan Markdown for files.
-				row = { role: part.summary ? "reasoningSummary" : "reasoning", text: "", reasoningText };
+		let tail = true;
+		const flushText = () => {
+			const text = this.chatText(content, mask, textStart, textEnd);
+			const active = preview?.activeText;
+			if (
+				preview &&
+				tail &&
+				(active === undefined || (active !== null && active >= textStart && active < textEnd))
+			) {
+				preview.stream = text;
+				return "";
+			}
+			return text;
+		};
+
+		while (index > 0 || activityIndex >= 0) {
+			const activity = providerActivity?.[activityIndex];
+			let row: TranscriptRow | undefined;
+			if (activity && (index === 0 || activity.before >= index)) {
+				activityIndex--;
+				row = this.#providerRow(activity, mask);
 			} else {
-				continue;
+				const part = content[--index]!;
+				if (part.type === "text") {
+					if (part.text) {
+						textStart = index;
+						if (!textEnd) textEnd = index + 1;
+					}
+					continue;
+				}
+				if (index !== preview?.activeThinking) {
+					if (part.type === "toolCall" && !preview) row = this.#toolCall(part);
+					else if (part.type === "image" && !this.agent && !preview) row = { image: part };
+					else if (displayableThinking(part)) {
+						const reasoningText = boundedText(part.thinking, MESSAGE_BYTES, mask, this.beforeParentMask);
+						// Do not use text: older clients scan that field for Markdown and files.
+						if (reasoningText)
+							row = { role: part.summary ? "reasoningSummary" : "reasoning", text: "", reasoningText };
+					}
+					if (!row) continue;
+				}
 			}
 			if (textEnd) {
-				yield* this.#chatRows("assistant", this.chatText(content, this.mask, index + 1, textEnd));
+				yield* this.#chatRows("assistant", flushText());
 				textEnd = 0;
 			}
-			yield row;
+			if (row) yield row;
+			tail = false;
 		}
-		if (textEnd) yield* this.#chatRows("assistant", this.chatText(content, this.mask, 0, textEnd));
+		if (textEnd) yield* this.#chatRows("assistant", flushText());
+	}
+
+	#providerRow(
+		{ name, title, status, detail }: Pick<ProviderActivity, "name" | "title" | "status" | "detail">,
+		mask: (raw: string) => string,
+	): TranscriptMessage {
+		const text = (raw: string, bytes: number) => boundedText(raw, bytes, mask, this.beforeParentMask);
+		if (name === "approval")
+			return { role: "providerApproval", text: "", reasoningText: text(detail, MESSAGE_BYTES) };
+		const tool: ToolMetadata = { id: "", name: text(name, 128), intent: text(title, 256) };
+		if (status === "failed" || status === "cancelled") tool.failed = true;
+		return {
+			role: status === "pending" || status === "in_progress" ? "toolCall" : "toolResult",
+			text: text(detail, MESSAGE_BYTES - toolTextBytes(tool)),
+			tool,
+		};
+	}
+
+	*#legacyLog(content: Extract<AgentMessage, { role: "custom" }>["content"]): IterableIterator<TranscriptRow> {
+		const text = this.#content(content);
+		if (text.startsWith("[agy approval · ")) yield { role: "providerApproval", text: "", reasoningText: text };
+		else {
+			yield* this.#images(content);
+			yield { role: "custom", text };
+		}
+	}
+
+	*#legacyRows(snapshot: LegacyActivity): IterableIterator<TranscriptMessage> {
+		for (let index = snapshot.items.length - 1; index >= 0; index--) {
+			const item: unknown = snapshot.items[index];
+			if (!isRecord(item)) continue;
+			switch (item.kind) {
+				case "tool": {
+					const name = typeof item.toolKind === "string" ? item.toolKind : "tool";
+					const title = typeof item.title === "string" ? item.title : name;
+					const status = item.status === "failed" || item.status === "cancelled" ? item.status : "completed";
+					let detail = "";
+					if (Array.isArray(item.diffs)) {
+						for (const diff of item.diffs.slice(0, 12)) {
+							if (!isRecord(diff)) continue;
+							const { path, oldLines, newLines, addedLines, removedLines } = diff;
+							if (typeof path !== "string" || path.length > MASK_INPUT_CHARS) continue;
+							const count = (value: unknown) =>
+								typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+							detail += `${detail ? "\n" : ""}diff: ${path} (+${count(addedLines)}/-${count(removedLines)}, ${count(oldLines)} → ${count(newLines)} lines)`;
+						}
+					}
+					yield this.#providerRow({ name: name === "approval" ? "tool" : name, title, status, detail }, this.mask);
+					break;
+				}
+				case "plan": {
+					if (!Array.isArray(item.entries)) break;
+					const tasks = item.entries.slice(0, MAX_TODO_ROWS);
+					const completed = tasks.filter(task => isRecord(task) && task.status === "completed").length;
+					yield this.#providerRow(
+						{
+							name: "todo",
+							title: "Provider plan",
+							status: "completed",
+							detail: `${completed}/${tasks.length} completed`,
+						},
+						this.mask,
+					);
+					break;
+				}
+				case "steer":
+					if (typeof item.text === "string")
+						yield this.#providerRow(
+							{ name: "steer", title: "Steered", status: "completed", detail: item.text },
+							this.mask,
+						);
+					break;
+				case "compaction":
+					yield this.#providerRow(
+						{ name: "compaction", title: "Context compacted", status: "completed", detail: "" },
+						this.mask,
+					);
+					break;
+			}
+		}
 	}
 
 	*#images(content: string | readonly { type: string }[]): IterableIterator<TranscriptRow> {

@@ -9,6 +9,7 @@
  * revival) and are only removed on explicit release/teardown.
  */
 
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
@@ -119,6 +120,13 @@ export function agentTranscriptStorage(ref: AgentRef): SessionStorage | undefine
 	return ref.sessionFile ? ref[kTranscriptStorage] : undefined;
 }
 
+// Keep transient output out of the roster and its cross-thread identity snapshots.
+const extensionPartials = new WeakMap<AgentRef, AssistantMessage>();
+
+export function extensionAgentPartial(ref: AgentRef): AssistantMessage | null {
+	return extensionPartials.get(ref) ?? null;
+}
+
 function localTranscriptStorage(session: AgentSessionHandle | null): SessionStorage | undefined {
 	return session && isLocalAgentSession(session) ? session.sessionManager?.getStorage?.() : undefined;
 }
@@ -217,6 +225,7 @@ export interface AgentRegistryApi {
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a roster heartbeat for `id` when it still matches `expected`. */
 	setActivity(id: string, activity: string, expected?: AgentRefExpectation): void;
+	setExtensionPartial(id: string, partial: AssistantMessage | null, expected: AgentRef): void;
 	/** Attach a live session to `id` when it still matches `expected`. */
 	attachSession(
 		id: string,
@@ -445,7 +454,10 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.status = status;
 		// Activity describes current work; it is meaningless once the agent
 		// leaves `running`, so drop it to avoid showing stale work in rosters.
-		if (status !== "running") ref.activity = undefined;
+		if (status !== "running") {
+			ref.activity = undefined;
+			extensionPartials.delete(ref);
+		}
 		ref.lastActivity = Date.now();
 		if (status === "running") {
 			// Milestones are run-scoped. A ref reused by a follow-up or wake
@@ -526,6 +538,17 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.lastActivity = Date.now();
 		if (ref.activity === gist) return;
 		ref.activity = gist;
+	}
+
+	setExtensionPartial(id: string, partial: AssistantMessage | null, expected: AgentRef): void {
+		const ref = this.#refs.get(id);
+		if (ref !== expected || !ref.runsElsewhere || ref.status !== "running") return;
+		if (partial) {
+			extensionPartials.set(ref, partial);
+			ref.lastActivity = Date.now();
+		} else {
+			extensionPartials.delete(ref);
+		}
 	}
 
 	attachSession(

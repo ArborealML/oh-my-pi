@@ -69,6 +69,7 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 						obfuscator: model.deps.obfuscator,
 						finalized: true,
 						expandThinking: model.expanded,
+						activityExpanded: model.expanded,
 						turnUsage: block.usage,
 						usageItems: model.deps.settings ? usageItems(model.deps.settings) : undefined,
 						actions: actions !== undefined,

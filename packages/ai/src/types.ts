@@ -1773,8 +1773,21 @@ export interface RefusalTimeline {
 	readonly events: readonly RefusalStreamEvent[];
 }
 
+/** Ordered, immutable display records for work the provider owns. Never a request to run a tool. */
+export interface ProviderActivity {
+	readonly id: string;
+	/** Number of assistant content blocks preceding the first update. */
+	readonly before: number;
+	readonly name: string;
+	readonly title: string;
+	readonly status: "pending" | "in_progress" | "completed" | "failed" | "cancelled";
+	readonly detail: string;
+	readonly tasks?: readonly { content: string; status: "pending" | "in_progress" | "completed" | "abandoned" }[];
+}
+
 export interface AssistantMessage {
 	role: "assistant";
+	providerActivity?: readonly ProviderActivity[];
 	content: (
 		| TextContent
 		| ThinkingContent
@@ -2279,6 +2292,7 @@ export interface Context {
 }
 
 export type AssistantMessageEvent =
+	| { type: "provider_activity"; contentIndex?: undefined; partial: AssistantMessage }
 	| { type: "start"; contentIndex?: undefined; partial: AssistantMessage }
 	| { type: "text_start"; contentIndex: number; partial: AssistantMessage }
 	| { type: "text_delta"; contentIndex: number; delta: string; partial: AssistantMessage }

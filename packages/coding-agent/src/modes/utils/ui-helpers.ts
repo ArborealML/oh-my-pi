@@ -142,6 +142,34 @@ const TRANSCRIPT_RENDER_CHUNK_MS = 8;
  */
 const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
 
+// Older extensions queued display-only notices behind the reply. Move only the
+// adjacent receipts and their activity summary, never another turn or the journal.
+function replayOrder(messages: readonly AgentMessage[]): readonly AgentMessage[] {
+	let ordered: AgentMessage[] | undefined;
+	for (let i = 0; i < messages.length; i++) {
+		const reply = messages[i];
+		if (reply?.role !== "assistant" || reply.provider !== "agy" || reply.providerActivity?.length) continue;
+		let end = i;
+		while (end + 1 < messages.length) {
+			const row = messages[end + 1];
+			if (row?.role !== "custom" || !row.display) break;
+			if (row.customType === "external-agent-activity") {
+				const details = row.details as { provider?: unknown; schemaVersion?: unknown } | undefined;
+				if (details?.provider === reply.provider && details.schemaVersion === 1) end++;
+				break;
+			}
+			if (row.customType !== "dev.arboreal.omp-antigravity.tool-log") break;
+			end++;
+		}
+		if (end === i) continue;
+		ordered ??= messages.slice();
+		ordered.copyWithin(i, i + 1, end + 1);
+		ordered[end] = reply;
+		i = end;
+	}
+	return ordered ?? messages;
+}
+
 /** The assistant replies of `context` (their prose links resolve before a replay). */
 function assistantMessages(context: SessionContext, from = 0): AssistantMessage[] {
 	const replies: AssistantMessage[] = [];
@@ -707,7 +735,7 @@ export class UiHelpers {
 			}
 		}
 		const native = ctx.shell.native();
-		const messages = sessionContext.messages;
+		const messages = replayOrder(sessionContext.messages);
 		const count = resume?.end ?? messages.length;
 		const from = resume?.from ?? 0;
 		let results: Map<string, ToolResultMessage | undefined> | undefined;

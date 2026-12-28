@@ -23,7 +23,7 @@ import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { readRpcSubagentTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, extensionAgentPartial } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -266,12 +266,17 @@ describe("ExtensionContext.startAgent", () => {
 			runCtx = run;
 			return agent.run(run);
 		});
+		const ref = AgentRegistry.global().get(id)!;
+		runCtx!.setPartial(assistant("Unfinished draft"));
+		expect(extensionAgentPartial(ref)?.content).toContainEqual({ type: "text", text: "Unfinished draft" });
 		runCtx!.append([assistant("Looking at the test.", "read"), assistant("Found the race.")]);
 		const sessionFile = AgentRegistry.global().get(id)!.sessionFile!;
 		await untilFileContains(sessionFile, "Found the race.");
 
 		const live = await loadSessionMessagesReadOnly(sessionFile);
 		expect(live.map(message => message.role)).toEqual(["user", "assistant", "assistant"]);
+		expect(extensionAgentPartial(ref)).toBeNull();
+		expect(JSON.stringify(live)).not.toContain("Unfinished draft");
 		const rpc = await readRpcSubagentTranscript(sessionFile);
 		expect(rpc.messages).toHaveLength(3);
 		const history = await InternalUrlRouter.instance().resolve(`history://${id}`);

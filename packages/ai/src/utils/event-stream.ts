@@ -235,6 +235,11 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 		);
 	}
 
+	/** Publish a replacement display snapshot, separate from executable content. */
+	pushProviderActivity(partial: AssistantMessage): void {
+		this.push({ type: "provider_activity", partial: { ...partial, content: partial.content.slice() } });
+	}
+
 	override push(event: AssistantMessageEvent): void {
 		if (this.done) return;
 		this.#timeThinking(event);

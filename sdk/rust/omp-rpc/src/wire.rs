@@ -1083,6 +1083,7 @@ pub struct AssistantMessage {
 	pub usage: Option<Usage>,
 	pub stop_reason: Option<StopReason>,
 	pub timestamp: Option<f64>,
+	pub provider_activity: Option<Vec<ProviderActivity>>,
 	pub response_id: Option<String>,
 	pub upstream_provider: Option<String>,
 	pub upstream_model: Option<String>,
@@ -1124,6 +1125,9 @@ impl Serialize for AssistantMessage {
 		if let Some(value) = &self.timestamp {
 			map.serialize_entry("timestamp", value)?;
 		}
+		if let Some(value) = &self.provider_activity {
+			map.serialize_entry("providerActivity", value)?;
+		}
 		if let Some(value) = &self.response_id {
 			map.serialize_entry("responseId", value)?;
 		}
@@ -1164,6 +1168,7 @@ impl Serialize for AssistantMessage {
 				"usage" if self.usage.is_some() => continue,
 				"stopReason" if self.stop_reason.is_some() => continue,
 				"timestamp" if self.timestamp.is_some() => continue,
+				"providerActivity" if self.provider_activity.is_some() => continue,
 				"responseId" if self.response_id.is_some() => continue,
 				"upstreamProvider" if self.upstream_provider.is_some() => continue,
 				"upstreamModel" if self.upstream_model.is_some() => continue,
@@ -1194,6 +1199,7 @@ impl<'de> Deserialize<'de> for AssistantMessage {
 			usage: take(&mut extra, "usage"),
 			stop_reason: take(&mut extra, "stopReason"),
 			timestamp: take(&mut extra, "timestamp"),
+			provider_activity: take(&mut extra, "providerActivity"),
 			response_id: take(&mut extra, "responseId"),
 			upstream_provider: take(&mut extra, "upstreamProvider"),
 			upstream_model: take(&mut extra, "upstreamModel"),
@@ -1915,6 +1921,159 @@ impl<'de> Deserialize<'de> for AgentMessage {
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
 /// in `extra`) and every other key is kept in `extra`.
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProviderTask {
+	pub content: Option<String>,
+	pub status: Option<ProviderTaskStatus>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for ProviderTask {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.content {
+			map.serialize_entry("content", value)?;
+		}
+		if let Some(value) = &self.status {
+			map.serialize_entry("status", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"content" if self.content.is_some() => continue,
+				"status" if self.status.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for ProviderTask {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			content: take(&mut extra, "content"),
+			status: take(&mut extra, "status"),
+			extra,
+		})
+	}
+}
+
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProviderActivity {
+	pub id: Option<String>,
+	pub before: Option<i64>,
+	pub name: Option<String>,
+	pub title: Option<String>,
+	pub status: Option<ProviderActivityStatus>,
+	pub detail: Option<String>,
+	pub tasks: Option<Vec<ProviderTask>>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for ProviderActivity {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.id {
+			map.serialize_entry("id", value)?;
+		}
+		if let Some(value) = &self.before {
+			map.serialize_entry("before", value)?;
+		}
+		if let Some(value) = &self.name {
+			map.serialize_entry("name", value)?;
+		}
+		if let Some(value) = &self.title {
+			map.serialize_entry("title", value)?;
+		}
+		if let Some(value) = &self.status {
+			map.serialize_entry("status", value)?;
+		}
+		if let Some(value) = &self.detail {
+			map.serialize_entry("detail", value)?;
+		}
+		if let Some(value) = &self.tasks {
+			map.serialize_entry("tasks", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"id" if self.id.is_some() => continue,
+				"before" if self.before.is_some() => continue,
+				"name" if self.name.is_some() => continue,
+				"title" if self.title.is_some() => continue,
+				"status" if self.status.is_some() => continue,
+				"detail" if self.detail.is_some() => continue,
+				"tasks" if self.tasks.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for ProviderActivity {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			id: take(&mut extra, "id"),
+			before: take(&mut extra, "before"),
+			name: take(&mut extra, "name"),
+			title: take(&mut extra, "title"),
+			status: take(&mut extra, "status"),
+			detail: take(&mut extra, "detail"),
+			tasks: take(&mut extra, "tasks"),
+			extra,
+		})
+	}
+}
+
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AssistantProviderActivityEvent {
+	pub partial: Option<AssistantMessage>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for AssistantProviderActivityEvent {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.partial {
+			map.serialize_entry("partial", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"partial" if self.partial.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for AssistantProviderActivityEvent {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			partial: take(&mut extra, "partial"),
+			extra,
+		})
+	}
+}
+
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AssistantStartEvent {
 	pub partial: Option<AssistantMessage>,
 	/// Every key not decoded into a declared field.
@@ -2510,6 +2669,7 @@ impl<'de> Deserialize<'de> for AssistantErrorEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssistantMessageEvent {
 	Start(AssistantStartEvent),
+	ProviderActivity(AssistantProviderActivityEvent),
 	TextStart(AssistantTextStartEvent),
 	TextDelta(AssistantTextDeltaEvent),
 	TextEnd(AssistantTextEndEvent),
@@ -2529,6 +2689,7 @@ impl AssistantMessageEvent {
 	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("start") => |value| serde_json::from_value(value).map(Self::Start),
+			Some("provider_activity") => |value| serde_json::from_value(value).map(Self::ProviderActivity),
 			Some("text_start") => |value| serde_json::from_value(value).map(Self::TextStart),
 			Some("text_delta") => |value| serde_json::from_value(value).map(Self::TextDelta),
 			Some("text_end") => |value| serde_json::from_value(value).map(Self::TextEnd),
@@ -2553,6 +2714,7 @@ impl Serialize for AssistantMessageEvent {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		match self {
 			Self::Start(member) => serialize_tagged(member, &[("type", "start")], serializer),
+			Self::ProviderActivity(member) => serialize_tagged(member, &[("type", "provider_activity")], serializer),
 			Self::TextStart(member) => serialize_tagged(member, &[("type", "text_start")], serializer),
 			Self::TextDelta(member) => serialize_tagged(member, &[("type", "text_delta")], serializer),
 			Self::TextEnd(member) => serialize_tagged(member, &[("type", "text_end")], serializer),
@@ -6285,6 +6447,57 @@ impl FileMentionItemSkippedReason {
 		match self {
 			Self::TooLarge => "tooLarge",
 			Self::Binary => "binary",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProviderTaskStatus {
+	#[serde(rename = "pending")]
+	Pending,
+	#[serde(rename = "in_progress")]
+	InProgress,
+	#[serde(rename = "completed")]
+	Completed,
+	#[serde(rename = "abandoned")]
+	Abandoned,
+}
+
+impl ProviderTaskStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => "pending",
+			Self::InProgress => "in_progress",
+			Self::Completed => "completed",
+			Self::Abandoned => "abandoned",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProviderActivityStatus {
+	#[serde(rename = "pending")]
+	Pending,
+	#[serde(rename = "in_progress")]
+	InProgress,
+	#[serde(rename = "completed")]
+	Completed,
+	#[serde(rename = "failed")]
+	Failed,
+	#[serde(rename = "cancelled")]
+	Cancelled,
+}
+
+impl ProviderActivityStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => "pending",
+			Self::InProgress => "in_progress",
+			Self::Completed => "completed",
+			Self::Failed => "failed",
+			Self::Cancelled => "cancelled",
 		}
 	}
 }

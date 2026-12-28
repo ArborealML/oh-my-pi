@@ -795,6 +795,8 @@ export interface ExtensionAgentRunContext {
 	 * that is not a user, assistant or tool-result message. Ignored once this turn ended.
 	 */
 	append(messages: ExtensionAgentMessage | readonly ExtensionAgentMessage[]): void;
+	/** Replace this turn's unfinished display message. Only append() saves a message. */
+	setPartial(message: AssistantMessage | null): void;
 	/** Set the one-line gist of what it is doing now. Ignored once this turn ended. */
 	setActivity(text: string): void;
 }

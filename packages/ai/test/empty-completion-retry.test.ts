@@ -73,6 +73,16 @@ function attempt(message: AssistantMessage, events: AssistantMessageEvent[] = []
 	]);
 }
 
+it("does not replay provider actions when no prose follows", async () => {
+	const message = assistant();
+	message.providerActivity = [
+		{ id: "1", before: 0, name: "edit", title: "Edited", detail: "Done", status: "completed" },
+	];
+	const run = retry(() => attempt(message, [{ type: "provider_activity", partial: message }]));
+	expect((await run.stream.result()).providerActivity?.[0]?.status).toBe("completed");
+	expect(run.attempts()).toBe(1);
+});
+
 function emptyAttempt(): AssistantMessageEventStream {
 	return attempt(assistant());
 }

@@ -37,6 +37,7 @@ const NON_WHITESPACE_RE = /\S/;
  * — or one that only ever produced thinking — is the "empty response" failure.
  */
 export function hasVisibleAssistantContent(message: AssistantMessage): boolean {
+	if (message.providerActivity?.length) return true;
 	for (const block of message.content) {
 		if (block.type === "image") return true;
 		if (block.type === "toolCall") return true;
@@ -55,6 +56,7 @@ function isMeaningfulCompletionEvent(event: AssistantMessageEvent): boolean {
 		case "text_end":
 		case "thinking_end":
 			return event.content.length > 0;
+		case "provider_activity":
 		case "image_end":
 			return true;
 		case "toolcall_start":
@@ -175,6 +177,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				policy.retryProviderErrors === true &&
 				!committed &&
 				failedMessage?.stopReason === "error" &&
+				!failedMessage.providerActivity?.length &&
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				!transportExhaustedMessages.has(failedMessage) &&

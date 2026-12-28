@@ -495,6 +495,8 @@ export class TranscriptPresenter {
 			rewound: signals.rewound,
 			request: signals.request,
 			requestExpanded: display.toolOutputExpanded,
+			activityExpanded: display.toolOutputExpanded,
+			activityVisible: () => display.toolActivity() !== "hidden",
 			thinkingRate,
 			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,

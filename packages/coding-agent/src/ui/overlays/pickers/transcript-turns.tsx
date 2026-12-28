@@ -48,7 +48,9 @@ function TurnBlocks(props: {
 	if (message?.role !== "assistant") return null;
 	const expanded = untrack(props.expanded);
 	const blocks: JSXNode[] = [
-		<AssistantMessageBlock model={{ message, finalized: true, expandThinking: props.expanded }} />,
+		<AssistantMessageBlock
+			model={{ message, finalized: true, expandThinking: props.expanded, activityExpanded: props.expanded }}
+		/>,
 	];
 	let reads: ReadGroup | undefined;
 	for (const part of message.content) {

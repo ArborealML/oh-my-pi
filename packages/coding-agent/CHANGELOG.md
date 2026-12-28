@@ -4,6 +4,8 @@
 
 ### Added
 
+- See Antigravity tools, public reasoning summaries and plans in the terminal and Companion as they arrive. Approval receipts stay with the work instead of appearing below the answer. Requires the updated Antigravity extension.
+
 - Connect interactive terminals to a local OMP Companion hub for remote prompts, slash commands and supported decisions. Set `OMP_BRIDGE_TOKEN` or put `OMP_BRIDGE_TOKEN=<token>` in the active profile’s private `companion/bridge.env` file for the default port.
 - Review a proposed session in Companion. Edit the starting prompt, ask the agent for a revision, or decline. Only **Approve and start** creates a session in the same workspace.
 - Compatible terminals can switch to an updated CLI when idle or after saving a completed batch of tool results. An open question, draft or queue delays the switch.

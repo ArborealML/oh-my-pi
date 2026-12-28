@@ -797,6 +797,7 @@ type DeltaOf<Type extends AssistantMessageEvent["type"]> = WithoutPartial<
  * block's `*_end` is authoritative. `block` is absent only if the provider's `contentIndex` points at no block.
  */
 export type RpcDeltaAssistantMessageEvent =
+	| { type: "provider_activity"; providerActivity: NonNullable<AssistantMessage["providerActivity"]> }
 	| DeltaOf<"text_delta" | "thinking_delta" | "toolcall_delta" | "image_end" | "toolcall_end">
 	| (DeltaOf<"text_start" | "thinking_start" | "toolcall_start"> & { block?: AssistantMessage["content"][number] })
 	| (DeltaOf<"text_end"> & { block?: Omit<TextContent, "text"> })

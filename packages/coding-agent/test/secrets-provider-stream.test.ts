@@ -59,6 +59,28 @@ async function collect(stream: AssistantMessageEventStream): Promise<AssistantMe
 	return events;
 }
 
+it("keeps provider activity live and masks titles, details and plan text in every snapshot", async () => {
+	const { inner, raw, stream } = fixture({ healThinking: true });
+	inner.push({ type: "start", partial: snapshot(raw) });
+	raw.providerActivity = [
+		{
+			id: "1",
+			before: 0,
+			name: "todo",
+			title: LITERAL,
+			detail: LITERAL,
+			status: "completed",
+			tasks: [{ content: LITERAL, status: "completed" }],
+		},
+	];
+	inner.pushProviderActivity(raw);
+	inner.push({ type: "done", reason: "stop", message: raw });
+	const events = await collect(stream);
+	expect(events.find(event => event.type === "provider_activity")?.partial.providerActivity?.[0]?.name).toBe("todo");
+	expect(JSON.stringify(events)).not.toContain("synthetic-stream-");
+	expect((await stream.result()).providerActivity?.[0]?.tasks?.[0]?.content).not.toBe(LITERAL);
+});
+
 /** `raw` as it stands now: the projector reads a delta's partial after later deltas have arrived. */
 function snapshot(raw: AssistantMessage): AssistantMessage {
 	return { ...raw, content: raw.content.map(block => ({ ...block })) };

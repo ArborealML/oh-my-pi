@@ -215,6 +215,11 @@ export async function startExtensionAgent(
 		if (message.role === "assistant") {
 			progress.requests += 1;
 			const usage = message.usage;
+			for (const item of message.providerActivity ?? []) {
+				if (item.name !== "approval" && !item.tasks && item.name !== "compaction" && item.name !== "steer") {
+					progress.toolCount += 1;
+				}
+			}
 			progress.tokens += (usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.cacheWrite ?? 0);
 			progress.cost += usage?.cost?.total ?? 0;
 			if (!model && message.model) progress.resolvedModel = message.model;
@@ -323,12 +328,19 @@ export async function startExtensionAgent(
 	/** Start a turn running `fn` as a `task` job; returns its job id. Throws (phase unchanged) at the job cap. */
 	const startTurn = (fn: (turn: ExtensionAgentRunContext) => Promise<string>, before?: () => void): string => {
 		let turnEnded = false;
+		let showingPartial = false;
+		const clearPartial = () => {
+			if (!showingPartial) return;
+			showingPartial = false;
+			registry.setExtensionPartial(id, null, ref);
+		};
 		let ending: Promise<boolean> | undefined;
 		/** End this turn once, by whichever comes first: `fn` settling, or the job's abort. Never rejects. */
 		const endTurn = (end: TurnEnd, jobId: string): Promise<boolean> => {
 			ending ??= (async () => {
 				turnEnded = true;
 				phase = "settling";
+				clearPartial();
 				if (turnStartedAt !== undefined) activeMs += Date.now() - turnStartedAt;
 				turnStartedAt = undefined;
 				let outputPath: string | undefined;
@@ -460,8 +472,15 @@ export async function startExtensionAgent(
 					for (const message of list) {
 						transcript.appendMessage(message);
 						fold(message);
+						if (message.role === "assistant") clearPartial();
 					}
 					publishProgress();
+				},
+				setPartial: message => {
+					if (turnEnded) return;
+					if (!message) return clearPartial();
+					showingPartial = true;
+					registry.setExtensionPartial(id, message, ref);
 				},
 				setActivity: text => {
 					if (turnEnded) return;

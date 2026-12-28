@@ -89,6 +89,7 @@ export class RemoteAgentRegistry
 		markResultAccepted: "callSync",
 		staleAcceptedRuns: "callSync",
 		setActivity: "notify",
+		setExtensionPartial: "notify",
 		attachSession: "callSync",
 		detachSession: "callSync",
 		unregister: "callSync",

@@ -5,6 +5,7 @@ import {
 	agentLoop,
 	agentLoopContinue,
 	agentLoopDetailed,
+	normalizeMessagesForProvider,
 	resolveToolEffect,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	TOOL_INTERRUPT_ABORT_REASON,
@@ -263,6 +264,26 @@ function scriptedStream(...scripts: StreamScript[]): StreamFn & { calls: number 
 	fn.calls = 0;
 	return fn;
 }
+
+it("displays provider work without executing it or sending its receipts back to the model", async () => {
+	const executed: string[] = [];
+	const message = createAssistantMessage([{ type: "text", text: "Finished" }]);
+	message.providerActivity = [
+		{ id: "1", before: 0, name: "echo", title: "External echo", status: "completed", detail: "Receipt" },
+	];
+	const streamFn = scriptedStream(stream => {
+		stream.push({ type: "start", partial: { ...message, content: [], providerActivity: undefined } });
+		stream.pushProviderActivity({ ...message, content: [] });
+		stream.push({ type: "done", reason: "stop", message });
+	});
+	const { messages, events, config } = await runLoop({ tools: [echoTool(executed)], streamFn });
+	expect(eventsOf(events, "message_update").map(e => e.assistantMessageEvent.type)).toContain("provider_activity");
+	expect(assistants(messages)[0]?.providerActivity?.[0]?.detail).toBe("Receipt");
+	expect(executed).toEqual([]);
+	expect(toolResults(messages)).toEqual([]);
+	expect(streamFn.calls).toBe(1);
+	expect(normalizeMessagesForProvider(assistants(messages), config.model)[0]).not.toHaveProperty("providerActivity");
+});
 
 // Pass-through converter that also preserves developer messages, so tests can
 // observe injected passive context on the next provider request.

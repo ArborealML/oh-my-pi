@@ -2,6 +2,7 @@
  * Remote-object protocols of the main-owned agent singletons, as spoken by a
  * worker's proxies to the main thread's instances (see `./agents`).
  */
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
 import type { IrcReceiver, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
@@ -43,6 +44,7 @@ export type AgentRegistryProtocol = {
 	markResultAccepted: RpcMethod<[id: string, expected?: AgentRefExpectation, responseAt?: number], boolean>;
 	staleAcceptedRuns: RpcMethod<[], AgentRef[]>;
 	setActivity: RpcMethod<[id: string, activity: string, expected?: AgentRefExpectation], void>;
+	setExtensionPartial: RpcMethod<[id: string, partial: AssistantMessage | null, expected: AgentRef], void>;
 	attachSession: RpcMethod<
 		[id: string, session: AgentSessionHandle, sessionFile?: string | null, expected?: AgentRefExpectation],
 		boolean

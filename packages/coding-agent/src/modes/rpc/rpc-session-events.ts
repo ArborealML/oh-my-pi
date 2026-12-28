@@ -36,6 +36,8 @@ function toDelta(event: AssistantMessageEvent): RpcDeltaAssistantMessageEvent {
 		case "done":
 		case "error":
 			return event;
+		case "provider_activity":
+			return { type: event.type, providerActivity: event.partial.providerActivity ?? [] };
 		case "start": {
 			const { partial, ...rest } = event;
 			return { ...rest, message: partial };

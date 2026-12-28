@@ -712,6 +712,7 @@ type AssistantMessage struct {
 	Usage            Usage                      `json:"usage"`
 	StopReason       StopReason                 `json:"stopReason"`
 	Timestamp        float64                    `json:"timestamp"`
+	ProviderActivity []ProviderActivity         `json:"providerActivity,omitempty"`
 	ResponseID       *string                    `json:"responseId,omitempty"`
 	UpstreamProvider *string                    `json:"upstreamProvider,omitempty"`
 	UpstreamModel    *string                    `json:"upstreamModel,omitempty"`
@@ -742,6 +743,7 @@ func (v *AssistantMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("usage", &out.Usage)
 	d.required("stopReason", &out.StopReason)
 	d.required("timestamp", &out.Timestamp)
+	d.optional("providerActivity", &out.ProviderActivity)
 	d.optional("responseId", &out.ResponseID)
 	d.optional("upstreamProvider", &out.UpstreamProvider)
 	d.optional("upstreamModel", &out.UpstreamModel)
@@ -1213,6 +1215,150 @@ func (v *AgentMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type ProviderTask struct {
+	Content string             `json:"content"`
+	Status  ProviderTaskStatus `json:"status"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *ProviderTask) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ProviderTask", v.decodeFrom)
+}
+
+func (v *ProviderTask) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ProviderTask
+	d := fieldDecoder{raw: raw, owner: "ProviderTask", open: true}
+	d.required("content", &out.Content)
+	d.required("status", &out.Status)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ProviderTask) MarshalJSON() ([]byte, error) {
+	type plain ProviderTask
+	return encodeObject(plain(v), "", v.Extra)
+}
+
+type ProviderTaskStatus string
+
+const (
+	ProviderTaskStatusPending    ProviderTaskStatus = "pending"
+	ProviderTaskStatusInProgress ProviderTaskStatus = "in_progress"
+	ProviderTaskStatusCompleted  ProviderTaskStatus = "completed"
+	ProviderTaskStatusAbandoned  ProviderTaskStatus = "abandoned"
+)
+
+func (v *ProviderTaskStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ProviderTaskStatus")
+	if err != nil {
+		return err
+	}
+	switch value := ProviderTaskStatus(s); value {
+	case ProviderTaskStatusPending, ProviderTaskStatusInProgress, ProviderTaskStatusCompleted, ProviderTaskStatusAbandoned:
+		*v = value
+		return nil
+	}
+	return unknownValue("ProviderTaskStatus", s)
+}
+
+type ProviderActivity struct {
+	ID     string                 `json:"id"`
+	Before int64                  `json:"before"`
+	Name   string                 `json:"name"`
+	Title  string                 `json:"title"`
+	Status ProviderActivityStatus `json:"status"`
+	Detail string                 `json:"detail"`
+	Tasks  []ProviderTask         `json:"tasks,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *ProviderActivity) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ProviderActivity", v.decodeFrom)
+}
+
+func (v *ProviderActivity) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ProviderActivity
+	d := fieldDecoder{raw: raw, owner: "ProviderActivity", open: true}
+	d.required("id", &out.ID)
+	d.required("before", &out.Before)
+	d.required("name", &out.Name)
+	d.required("title", &out.Title)
+	d.required("status", &out.Status)
+	d.required("detail", &out.Detail)
+	d.optional("tasks", &out.Tasks)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ProviderActivity) MarshalJSON() ([]byte, error) {
+	type plain ProviderActivity
+	return encodeObject(plain(v), "", v.Extra)
+}
+
+type ProviderActivityStatus string
+
+const (
+	ProviderActivityStatusPending    ProviderActivityStatus = "pending"
+	ProviderActivityStatusInProgress ProviderActivityStatus = "in_progress"
+	ProviderActivityStatusCompleted  ProviderActivityStatus = "completed"
+	ProviderActivityStatusFailed     ProviderActivityStatus = "failed"
+	ProviderActivityStatusCancelled  ProviderActivityStatus = "cancelled"
+)
+
+func (v *ProviderActivityStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ProviderActivityStatus")
+	if err != nil {
+		return err
+	}
+	switch value := ProviderActivityStatus(s); value {
+	case ProviderActivityStatusPending, ProviderActivityStatusInProgress, ProviderActivityStatusCompleted, ProviderActivityStatusFailed, ProviderActivityStatusCancelled:
+		*v = value
+		return nil
+	}
+	return unknownValue("ProviderActivityStatus", s)
+}
+
+type AssistantProviderActivityEvent struct {
+	Partial AssistantMessage `json:"partial"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *AssistantProviderActivityEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AssistantProviderActivityEvent", v.decodeFrom)
+}
+
+func (v *AssistantProviderActivityEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AssistantProviderActivityEvent
+	d := fieldDecoder{raw: raw, owner: "AssistantProviderActivityEvent", open: true}
+	d.constant("type", "provider_activity")
+	d.required("partial", &out.Partial)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AssistantProviderActivityEvent) MarshalJSON() ([]byte, error) {
+	type plain AssistantProviderActivityEvent
+	return encodeObject(plain(v), `"type":"provider_activity"`, v.Extra)
+}
+
 type AssistantStartEvent struct {
 	Partial AssistantMessage `json:"partial"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
@@ -1680,19 +1826,20 @@ type AssistantMessageEventVariant interface {
 	isAssistantMessageEvent()
 }
 
-func (AssistantStartEvent) isAssistantMessageEvent()         {}
-func (AssistantTextStartEvent) isAssistantMessageEvent()     {}
-func (AssistantTextDeltaEvent) isAssistantMessageEvent()     {}
-func (AssistantTextEndEvent) isAssistantMessageEvent()       {}
-func (AssistantThinkingStartEvent) isAssistantMessageEvent() {}
-func (AssistantThinkingDeltaEvent) isAssistantMessageEvent() {}
-func (AssistantThinkingEndEvent) isAssistantMessageEvent()   {}
-func (AssistantImageEndEvent) isAssistantMessageEvent()      {}
-func (AssistantToolCallStartEvent) isAssistantMessageEvent() {}
-func (AssistantToolCallDeltaEvent) isAssistantMessageEvent() {}
-func (AssistantToolCallEndEvent) isAssistantMessageEvent()   {}
-func (AssistantDoneEvent) isAssistantMessageEvent()          {}
-func (AssistantErrorEvent) isAssistantMessageEvent()         {}
+func (AssistantStartEvent) isAssistantMessageEvent()            {}
+func (AssistantProviderActivityEvent) isAssistantMessageEvent() {}
+func (AssistantTextStartEvent) isAssistantMessageEvent()        {}
+func (AssistantTextDeltaEvent) isAssistantMessageEvent()        {}
+func (AssistantTextEndEvent) isAssistantMessageEvent()          {}
+func (AssistantThinkingStartEvent) isAssistantMessageEvent()    {}
+func (AssistantThinkingDeltaEvent) isAssistantMessageEvent()    {}
+func (AssistantThinkingEndEvent) isAssistantMessageEvent()      {}
+func (AssistantImageEndEvent) isAssistantMessageEvent()         {}
+func (AssistantToolCallStartEvent) isAssistantMessageEvent()    {}
+func (AssistantToolCallDeltaEvent) isAssistantMessageEvent()    {}
+func (AssistantToolCallEndEvent) isAssistantMessageEvent()      {}
+func (AssistantDoneEvent) isAssistantMessageEvent()             {}
+func (AssistantErrorEvent) isAssistantMessageEvent()            {}
 
 func (v AssistantMessageEvent) MarshalJSON() ([]byte, error) {
 	return encodeVariant("AssistantMessageEvent", v.Value)
@@ -1711,6 +1858,8 @@ func (v *AssistantMessageEvent) decodeFrom(raw map[string]json.RawMessage) error
 	switch tag {
 	case "start":
 		value, err = decodeVariant[AssistantStartEvent](raw)
+	case "provider_activity":
+		value, err = decodeVariant[AssistantProviderActivityEvent](raw)
 	case "text_start":
 		value, err = decodeVariant[AssistantTextStartEvent](raw)
 	case "text_delta":

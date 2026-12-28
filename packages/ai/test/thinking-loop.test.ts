@@ -824,6 +824,30 @@ describe("thinking-loop error accounting", () => {
 		}).result();
 	};
 
+	test("does not replay a loop after the provider performed work", async () => {
+		const output = attempt("edit");
+		output.providerActivity = [
+			{ id: "1", name: "edit", title: "Apply edit", detail: "", before: 0, status: "completed" },
+		];
+		let repeated = false;
+		const result = await guard(
+			inner => {
+				inner.push({ type: "start", partial: output });
+				inner.pushProviderActivity(output);
+				inner.push(delta(tightDuplicateLoop(12), output));
+			},
+			{
+				next: inner => {
+					repeated = true;
+					return loopAgain(inner);
+				},
+			},
+		);
+		expect(repeated).toBe(false);
+		expect(result.stopReason).toBe("error");
+		expect(result.providerActivity).toEqual(output.providerActivity);
+	});
+
 	test("bills and times a continued turn from the cut attempt's start, led by its reasoning", async () => {
 		const result = await guard(
 			async inner => {

@@ -237,7 +237,7 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	let rendered = false;
 	let toolImages = false;
 	let pulsed = false;
-	let afterFigure = false;
+	let afterStandalone = false;
 	let deferredAt = Number.POSITIVE_INFINITY;
 	const dots = termOf<AssistantTerm>(node).thinkingDots;
 	const pulse = (): void => {
@@ -260,7 +260,7 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 		} else if (role === "omp.figure.chart.pending") {
 			// A late chart goes here, not after prose already committed to scrollback.
 			deferredAt = Math.min(deferredAt, rows.length);
-			afterFigure = rendered;
+			afterStandalone = rendered;
 		} else if (
 			role === "omp.embed" ||
 			role === "omp.figure.svg" ||
@@ -272,14 +272,14 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 				if (rendered) rows.push("");
 				rows.push(...figure.rows);
 				rendered = true;
-				afterFigure = true;
+				afterStandalone = true;
 			} else if (role === "omp.figure.chart") {
-				afterFigure = rendered;
+				afterStandalone = rendered;
 			}
 		} else if (child.kind === "md") {
 			const frame = markdownRows(child, cx, false);
-			if (afterFigure && frame.rows.length) rows.push("");
-			afterFigure = false;
+			if (afterStandalone && frame.rows.length) rows.push("");
+			afterStandalone = false;
 			// The streaming source is replaced by its figure, so its rows cannot retire yet.
 			if (termOf<ProseTerm>(child).deferFigures) deferredAt = Math.min(deferredAt, rows.length);
 			for (const hit of frame.hits ?? []) hits.push({ ...hit, row: rows.length + hit.row });
@@ -300,6 +300,16 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			const extension = cx.paint(child, cx.width).rows;
 			rows.push(...extension);
 			rendered ||= extension.length > 0;
+		} else if (child.kind === "tool" && role === "omp.provider.activity") {
+			const card = cx.paint(child, cx.width);
+			if (card.rows.length === 0) continue;
+			// Even a finished card can receive another snapshot before the reply ends.
+			// Keep it off append-only scrollback while later prose is streaming.
+			if (termOf<{ live: boolean }>(child).live) deferredAt = Math.min(deferredAt, rows.length);
+			if (rendered && rows.at(-1) !== "") rows.push("");
+			rows.push(...card.rows);
+			rendered = true;
+			afterStandalone = true;
 		} else if (child.kind === "image" && key.startsWith("i")) {
 			if (rendered) rows.push("");
 			rows.push(...imageRows(cx, child));

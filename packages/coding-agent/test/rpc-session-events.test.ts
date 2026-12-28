@@ -273,6 +273,7 @@ function applyDelta(message: AssistantMessage, event: RpcDeltaMessageUpdateFrame
 	const update = event.assistantMessageEvent;
 	if (update.type === "start") return structuredClone(update.message);
 	if (update.type === "done" || update.type === "error") return message;
+	if (update.type === "provider_activity") return { ...message, providerActivity: update.providerActivity };
 	const index = update.contentIndex;
 	switch (update.type) {
 		case "text_start":
@@ -352,6 +353,10 @@ describe("delta message updates over a real session run", () => {
 						}
 						(partial.content[0] as { thinkingSignature?: string }).thinkingSignature = "sig-think";
 						await push({ type: "thinking_end", contentIndex: 0, content: "let me think", partial });
+						partial.providerActivity = [
+							{ id: "1", before: 1, name: "read", title: "Read file", status: "completed", detail: "Done" },
+						];
+						await push({ type: "provider_activity", partial });
 					}
 					partial.content.push({ type: "text", text: "" });
 					const textIndex = partial.content.length - 1;
@@ -422,6 +427,7 @@ describe("delta message updates over a real session run", () => {
 				}
 				if (deltaFrame.type === "message_end" && deltaFrame.message.role === "assistant") {
 					expect(rebuilt!.content).toEqual(deltaFrame.message.content);
+					expect(rebuilt!.providerActivity).toEqual(deltaFrame.message.providerActivity);
 				}
 				if (fullFrame.type !== "message_update" || deltaFrame.type !== "message_update") continue;
 				expect(deltaFrame.messageId).toBe(fullFrame.messageId);

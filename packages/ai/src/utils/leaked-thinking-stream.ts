@@ -100,6 +100,10 @@ export function wrapLeakedThinkingStream(
 					case "start":
 						projector = new LeakedThinkingProjector(out, event.partial, options);
 						break;
+					case "provider_activity":
+						projector ??= new LeakedThinkingProjector(out, event.partial, options);
+						projector.activity();
+						break;
 					case "text_delta": {
 						projector ??= new LeakedThinkingProjector(out, event.partial, options);
 						const block = event.partial.content[event.contentIndex];
@@ -245,6 +249,11 @@ class LeakedThinkingProjector {
 		const content = this.#partial.content;
 		Object.assign(this.#partial, source);
 		this.#partial.content = content;
+	}
+
+	activity(): void {
+		this.#closeTextSource();
+		this.#out.pushProviderActivity(this.#partial);
 	}
 
 	/** Feed a visible-text delta through the healer, splitting leaked fences live. */

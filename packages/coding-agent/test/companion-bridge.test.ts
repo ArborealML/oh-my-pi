@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { CompanionAlerts } from "../src/modes/companion-alerts";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ImageContent, Message, ProviderActivity } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as natives from "@oh-my-pi/pi-natives";
@@ -58,6 +58,7 @@ interface StateFrame {
 		context?: { tokens: number; window: number };
 		stream: string;
 		reasoning?: { id: string; text: string; summary: boolean; active: boolean }[];
+		providerRows?: StateFrame["state"]["messages"];
 		messages: {
 			role: string;
 			text: string;
@@ -107,7 +108,14 @@ type Frame =
 	| { type: "forked"; id: string; request: string; session: string }
 	| { type: "result"; id: string; request: string; error?: string }
 	| { type: "completions"; id: string; request: string; items: string[]; windows?: number[] }
-	| { type: "stream"; id: string; stream: string; activity?: string; reasoning?: StateFrame["state"]["reasoning"] };
+	| {
+			type: "stream";
+			id: string;
+			stream: string;
+			activity?: string;
+			reasoning?: StateFrame["state"]["reasoning"];
+			providerRows?: StateFrame["state"]["messages"];
+	  };
 
 const pixel: ImageContent = {
 	type: "image",
@@ -859,6 +867,99 @@ it("updates child details on unchanged pages and applies worker and parent maski
 	expect(next.details?.context?.tokens).toBe(135);
 	expect(next.details?.todos?.[0]?.tasks[0]?.content).toBe("…");
 	expect(JSON.stringify(next)).not.toContain("not for display");
+});
+
+it("replaces child provider rows without paging and masks live and saved rows at both boundaries", async () => {
+	const worker = new CompanionAgentChat();
+	const parent = new CompanionAgentChat();
+	const token = "a".repeat(48);
+	const content: AssistantMessage["content"] = [
+		{ type: "thinking", summary: true, thinking: "Review WORKER and PARENT.", thinkingSignature: "hidden-signature" },
+		{ type: "text", text: "Answer" },
+	];
+	const tool: ProviderActivity = {
+		id: "provider-private-id",
+		before: 1,
+		name: "edit",
+		title: "Edit PARENT",
+		status: "pending",
+		detail: "Waiting for WORKER",
+	};
+	const task = { content: `Check WORKER PARENT ${token}`, status: "pending" as const };
+	const plan: ProviderActivity = {
+		id: "provider-plan-id",
+		before: 1,
+		name: "todo",
+		title: "Make a plan",
+		status: "completed",
+		detail: "",
+		tasks: [task],
+	};
+	const approval: ProviderActivity = {
+		id: "provider-approval-id",
+		before: 1,
+		name: "approval",
+		title: "Permission",
+		status: "completed",
+		detail: '[agy approval · checker] ALLOW_ONCE "Edit PARENT"',
+	};
+	const source: { messages: readonly AgentMessage[]; partial: AssistantMessage | null; mask(text: string): string } = {
+		messages: [],
+		partial: { ...assistantMessage(content), providerActivity: [tool, plan, approval] },
+		mask: (text: string) => text.replaceAll("WORKER", "[worker]"),
+	};
+	const remote = {
+		remote: async (query: { version: string }) => worker.read(query, source, undefined, true),
+		mask: (text: string) => text.replaceAll("PARENT", "[parent]"),
+	};
+
+	const first = await parent.readRemote({ version: "" }, remote, token);
+	expect(first.stream).toBe("Answer");
+	const receipt = {
+		role: "providerApproval",
+		text: "",
+		reasoningText: '[agy approval · checker] ALLOW_ONCE "Edit [parent]"',
+	};
+	expect(first.details?.providerRows).toEqual([
+		{ role: "reasoningSummary", text: "", reasoningText: "Review [worker] and [parent]." },
+		{ role: "toolCall", text: "Waiting for [worker]", tool: { id: "", name: "edit", intent: "Edit [parent]" } },
+		{ role: "toolResult", text: "", tool: { id: "", name: "todo", intent: "Make a plan" } },
+		receipt,
+	]);
+	expect(first.details?.todos).toEqual([
+		{ name: "Provider plan", tasks: [{ content: "Check [worker] [parent] [redacted]", status: "pending" }] },
+	]);
+
+	const failed: ProviderActivity = { ...tool, status: "failed", detail: "Blocked by PARENT" };
+	const settled = { ...assistantMessage(content), providerActivity: [failed, plan, approval] };
+	source.partial = settled;
+	const next = await parent.readRemote({ version: first.version }, remote, token);
+	expect(next.version).toBe(first.version);
+	expect(next.messages).toBeUndefined();
+	expect(next.stream).toBeUndefined();
+	const result = {
+		role: "toolResult",
+		text: "Blocked by [parent]",
+		tool: { id: "", name: "edit", intent: "Edit [parent]", failed: true },
+	};
+	expect(next.details?.providerRows).toEqual([
+		{ role: "reasoningSummary", text: "", reasoningText: "Review [worker] and [parent]." },
+		result,
+		{ role: "toolResult", text: "", tool: { id: "", name: "todo", intent: "Make a plan" } },
+		receipt,
+	]);
+
+	source.messages = [settled];
+	source.partial = null;
+	const last = await parent.readRemote({ version: next.version }, remote, token);
+	expect(last.stream).toBe("");
+	expect(last.details?.providerRows).toBeUndefined();
+	expect(last.details?.todos).toEqual(first.details?.todos);
+	expect(last.messages?.slice(0, 4)).toEqual(next.details?.providerRows);
+	expect(last.messages?.at(-1)?.text).toBe("Answer");
+	expect(JSON.stringify([first, next, last])).not.toMatch(
+		/WORKER|PARENT|provider-(private|plan|approval)-id|hidden-signature/,
+	);
 });
 
 it("keeps recorded send times on remote agent pages without dating legacy replies", async () => {
@@ -2525,6 +2626,87 @@ it("keeps provider reasoning, tool calls, and answers in source order across a p
 	}
 });
 
+it("places legacy activity before the answer across a history page boundary without duplicating its fallback", async () => {
+	const connection = link(async () => {}, { mask: text => text.replaceAll("MASKED_PATH", "[path]") });
+	try {
+		await connection.next("state");
+		connection.session.messages.push(
+			{ ...assistantMessage([{ type: "text", text: "The edit is done." }]), provider: "agy" },
+			{
+				role: "custom",
+				customType: "dev.arboreal.omp-antigravity.tool-log",
+				display: true,
+				content: "Separate notice",
+				timestamp: 2,
+			},
+			{
+				role: "custom",
+				customType: "dev.arboreal.omp-antigravity.tool-log",
+				display: true,
+				content: '[agy approval · checker] ALLOW_ONCE "Read" — Read only.',
+				timestamp: 3,
+			},
+			{
+				role: "custom",
+				customType: "external-agent-activity",
+				display: true,
+				excludeFromContext: true,
+				content: "Long legacy dump",
+				details: {
+					provider: "agy",
+					schemaVersion: 1,
+					items: [
+						{ kind: "tool", toolKind: "read", status: "cancelled", title: "Read", id: "private-read-id" },
+						{
+							kind: "tool",
+							toolKind: "edit",
+							status: "completed",
+							title: "Edit",
+							id: "private-edit-id",
+							diffs: [{ path: "MASKED_PATH", oldLines: 1, newLines: 3, addedLines: 2, removedLines: 0 }],
+						},
+					],
+				},
+				timestamp: 4,
+			},
+			...Array.from({ length: 196 }, (_, index): AgentMessage => ({
+				role: "user",
+				content: `Prompt ${index}`,
+				timestamp: 5 + index,
+			})),
+		);
+		connection.bridge.changed();
+		const { state } = await connection.next("state");
+		expect(state.history.before).toEqual([1, 4]);
+		connection.send({
+			type: "history",
+			id: "first",
+			request: "legacy",
+			branch: state.branch,
+			before: state.history.before,
+		});
+		const earlier = await connection.next("history");
+		expect([...earlier.messages, ...state.messages.slice(1, 5)]).toEqual([
+			{ role: "custom", text: "Separate notice" },
+			{
+				role: "providerApproval",
+				text: "",
+				reasoningText: '[agy approval · checker] ALLOW_ONCE "Read" — Read only.',
+			},
+			{ role: "toolResult", text: "", tool: { id: "", name: "read", intent: "Read", failed: true } },
+			{
+				role: "toolResult",
+				text: "diff: [path] (+2/-0, 1 → 3 lines)",
+				tool: { id: "", name: "edit", intent: "Edit" },
+			},
+			{ role: "assistant", text: "The edit is done.", timestamp: 1 },
+		]);
+		expect(JSON.stringify(connection.received)).not.toMatch(/Long legacy dump|private-(read|edit)-id|MASKED_PATH/);
+	} finally {
+		connection.close();
+	}
+});
+
 it("charges completed reasoning bodies to the page byte limit and resumes without losing rows", async () => {
 	const connection = link(async () => {});
 	try {
@@ -3055,6 +3237,105 @@ it("sends coalesced absolute text without private thinking and clears partial te
 		const { state } = await connection.next("state");
 		expect(state.stream).toBe("");
 		expect(state.messages).toEqual([{ role: "assistant", text: "the answer is here", timestamp: message.timestamp }]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("moves provider activity, prose, and completed thoughts through live rows into one settled turn", async () => {
+	const realTodos: TodoPhase[] = [{ name: "OMP work", tasks: [{ content: "Lint", status: "pending" }] }];
+	const connection = link(async () => {}, {
+		todos: () => realTodos,
+		mask: text => text.replaceAll("PRIVATE_WORD", "[masked]"),
+	});
+	try {
+		await connection.next("state");
+		const initial = {
+			...assistantMessage([
+				{ type: "thinking", summary: true, thinking: "Inspect PRIVATE_WORD", thinkingSignature: "opaque-state" },
+			]),
+			providerActivity: [] as readonly ProviderActivity[],
+		};
+		connection.update({ type: "thinking_delta", contentIndex: 0, delta: "Inspect PRIVATE_WORD", partial: initial });
+		const thinking = await connection.next("stream");
+		expect(thinking.reasoning).toMatchObject([{ text: "Inspect [masked]", active: true }]);
+		expect(thinking.providerRows).toBeUndefined();
+
+		const lookup: ProviderActivity = {
+			id: "private-provider-id",
+			before: 2,
+			name: "read",
+			title: "Read PRIVATE_WORD",
+			detail: `Result ${connection.token}`,
+			status: "in_progress",
+		};
+		const content: AssistantMessage["content"] = [...initial.content, { type: "text", text: "Checking." }];
+		const partial = { ...initial, content, providerActivity: [lookup] };
+		connection.update({ type: "thinking_end", contentIndex: 0, content: "Inspect PRIVATE_WORD", partial });
+		connection.update({ type: "text_end", contentIndex: 1, content: "Checking.", partial });
+		connection.update({ type: "provider_activity", partial });
+		const pending = await connection.next("stream");
+		expect(pending.stream).toBe("");
+		expect(pending.reasoning).toBeUndefined();
+		expect(pending.providerRows).toEqual([
+			{ role: "reasoningSummary", text: "", reasoningText: "Inspect [masked]" },
+			{ role: "assistant", text: "Checking." },
+			{ role: "toolCall", text: "Result [redacted]", tool: { id: "", name: "read", intent: "Read [masked]" } },
+		]);
+
+		const task = { content: "Finish PRIVATE_WORD", status: "completed" as const, links: { completed: "fake-jump" } };
+		const final = {
+			...partial,
+			content: [...content, { type: "text" as const, text: "Done." }],
+			providerActivity: [
+				{ ...lookup, status: "completed" },
+				{ id: "plan", before: 2, name: "todo", title: "Plan", detail: "Done", status: "completed", tasks: [task] },
+				{
+					id: "approval",
+					before: 2,
+					name: "approval",
+					title: "Permission",
+					detail: "[agy approval PRIVATE_WORD]",
+					status: "completed",
+				},
+			] satisfies ProviderActivity[],
+		};
+		connection.update({ type: "provider_activity", partial: final });
+		connection.update({ type: "text_delta", contentIndex: 2, delta: "Done.", partial: final });
+		const { state: live } = await connection.next("state");
+		expect(live.stream).toBe("Done.");
+		expect(live.reasoning).toBeUndefined();
+		expect(live.providerRows).toEqual([
+			{ role: "reasoningSummary", text: "", reasoningText: "Inspect [masked]" },
+			{ role: "assistant", text: "Checking." },
+			{ role: "toolResult", text: "Result [redacted]", tool: { id: "", name: "read", intent: "Read [masked]" } },
+			{ role: "toolResult", text: "Done", tool: { id: "", name: "todo", intent: "Plan" } },
+			{ role: "providerApproval", text: "", reasoningText: "[agy approval [masked]]" },
+		]);
+		expect(live.todos).toEqual([
+			...realTodos,
+			{ name: "Provider plan", tasks: [{ content: "Finish [masked]", status: "completed" }] },
+		]);
+
+		connection.session.partial = null;
+		connection.session.messages.push(final);
+		connection.bridge.onSessionEvent({ type: "message_end", message: final });
+		const { state: settled } = await connection.next("state");
+		expect(settled.stream).toBe("");
+		expect(settled.providerRows).toBeUndefined();
+		expect(settled.messages.map(({ timestamp: _, ...row }) => row)).toEqual([
+			...live.providerRows!,
+			{ role: "assistant", text: "Done." },
+		]);
+		expect(settled.todos).toEqual(live.todos);
+
+		const user: AgentMessage = { role: "user", content: "Next turn", timestamp: 2 };
+		connection.session.messages.push(user);
+		connection.bridge.onSessionEvent({ type: "message_end", message: user });
+		expect((await connection.next("state")).state.todos).toEqual(realTodos);
+		expect(JSON.stringify(connection.received)).not.toMatch(
+			/opaque-state|private-provider-id|PRIVATE_WORD|fake-jump|TestCompanionBearerToken/,
+		);
 	} finally {
 		connection.close();
 	}

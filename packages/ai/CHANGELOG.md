@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Providers can stream display-only activity with `pushProviderActivity`. OMP does not retry an empty response after the provider reports work.
+
 ### Fixed
 
 - Show public reasoning from Responses providers while it streams, and keep Codex reasoning summaries labeled as summaries.

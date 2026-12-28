@@ -162,6 +162,10 @@ class StreamProjector {
 			this.out.push({ ...event, partial: this.#partial(event.partial) });
 			return;
 		}
+		if (event.type === "provider_activity") {
+			this.out.pushProviderActivity(this.#partial(event.partial));
+			return;
+		}
 		const { contentIndex, partial } = event;
 		this.#lastIndex = Math.max(this.#lastIndex, contentIndex);
 		const source = partial.content[contentIndex];
@@ -613,6 +617,7 @@ export function maskAssistantMessage(
 			const explanation = redactData(stopDetails.explanation);
 			if (explanation !== stopDetails.explanation) stopDetails = { ...stopDetails, explanation };
 		}
+		const providerActivity = redactData(result.providerActivity);
 		const errorMessage = redactData(result.errorMessage);
 		const errorClassificationMessage = redactData(result.errorClassificationMessage);
 		const toolCallAbortMessages = redactData(result.toolCallAbortMessages);
@@ -621,6 +626,7 @@ export function maskAssistantMessage(
 			mapChanged(result.inputTransformations, change => maskTextFields(change, ["path", "reason"], redact));
 		if (
 			providerPayload === result.providerPayload &&
+			providerActivity === result.providerActivity &&
 			fallbackCreditHandle === result.fallbackCreditHandle &&
 			stopDetails === result.stopDetails &&
 			errorMessage === result.errorMessage &&
@@ -632,6 +638,7 @@ export function maskAssistantMessage(
 		}
 		return {
 			...result,
+			providerActivity,
 			providerPayload,
 			fallbackCreditHandle,
 			stopDetails,

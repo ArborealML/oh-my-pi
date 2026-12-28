@@ -127,6 +127,7 @@ export const messageDefs = {
 	},
 	AssistantMessage: {
 		role: "'assistant'",
+		"providerActivity?": "ProviderActivity[]",
 		content: "AssistantContent[]",
 		api: "string",
 		provider: "string",
@@ -225,6 +226,17 @@ export const messageDefs = {
 		"A transcript message, discriminated by `role`.",
 	),
 
+	ProviderTask: { content: "string", status: "'pending' | 'in_progress' | 'completed' | 'abandoned'" },
+	ProviderActivity: {
+		id: "string",
+		before: "number.integer",
+		name: "string",
+		title: "string",
+		status: "'pending' | 'in_progress' | 'completed' | 'failed' | 'cancelled'",
+		detail: "string",
+		"tasks?": "ProviderTask[]",
+	},
+	AssistantProviderActivityEvent: { type: "'provider_activity'", partial: "AssistantMessage" },
 	AssistantStartEvent: { type: "'start'", partial: "AssistantMessage" },
 	AssistantTextStartEvent: { type: "'text_start'", contentIndex: "number.integer", partial: "AssistantMessage" },
 	AssistantTextDeltaEvent: {
@@ -282,7 +294,7 @@ export const messageDefs = {
 	AssistantDoneEvent: { type: "'done'", reason: "'stop' | 'length' | 'toolUse'", message: "AssistantMessage" },
 	AssistantErrorEvent: { type: "'error'", reason: "'aborted' | 'error'", error: "AssistantMessage" },
 	AssistantMessageEvent: doc(
-		"AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent",
+		"AssistantStartEvent | AssistantProviderActivityEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent",
 		"Streaming update for one assistant message, discriminated by `type`.",
 	),
 } satisfies WireDefs;

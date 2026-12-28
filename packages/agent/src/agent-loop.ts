@@ -629,6 +629,7 @@ function snapshotAssistantMessageEvent(
 	partialSnapshot?: AssistantMessage,
 ): AssistantMessageEvent {
 	switch (event.type) {
+		case "provider_activity":
 		case "start":
 			return { ...event, partial: partialSnapshot ?? snapshotAssistantMessage(event.partial) };
 		case "text_start":
@@ -1075,30 +1076,19 @@ export function normalizeMessagesForProvider(
 	// own turn-shape rules; chat completions has no wire-level handling, so the
 	// history is stripped here.
 	const compat = model.api === "openai-completions" ? model.compat : undefined;
-	if (!compat || !("stripThinkingHistory" in compat) || compat.stripThinkingHistory !== true) {
-		return messages;
+	const stripThinking = compat && "stripThinkingHistory" in compat && compat.stripThinkingHistory === true;
+	let projected: Context["messages"] | undefined;
+	for (const [index, message] of messages.entries()) {
+		if (message.role !== "assistant") continue;
+		const filter =
+			stripThinking && Array.isArray(message.content) && message.content.some(b => b.type === "thinking");
+		if (!message.providerActivity && !filter) continue;
+		const { providerActivity: _display, ...next } = message;
+		if (filter) next.content = message.content.filter(block => block.type !== "thinking");
+		projected ??= messages.slice();
+		projected[index] = next;
 	}
-
-	let hasThinking = false;
-	for (const message of messages) {
-		if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
-		for (const block of message.content) {
-			if (block.type === "thinking") {
-				hasThinking = true;
-				break;
-			}
-		}
-		if (hasThinking) break;
-	}
-	if (!hasThinking) return messages;
-
-	return messages.map(message => {
-		if (message.role !== "assistant" || !Array.isArray(message.content)) {
-			return message;
-		}
-		const filtered = message.content.filter(block => block.type !== "thinking");
-		return filtered.length === message.content.length ? message : { ...message, content: filtered };
-	});
+	return projected ?? messages;
 }
 
 /** Schema description of the injected `i` field when neither `PI_INTENT_DESC` nor the caller sets one. */
@@ -2630,7 +2620,11 @@ async function streamAssistantResponse(
 
 					const event = next.value;
 					if (event.type === "done" || event.type === "error") {
-						const result = await response.result();
+						let result = await response.result();
+						// A watchdog error may omit the provider's last display snapshot.
+						if (!result.providerActivity && turnSnapshot?.providerActivity?.length) {
+							result = { ...result, providerActivity: turnSnapshot.providerActivity };
+						}
 						const streamedContent = turnSnapshot?.content;
 						// The shared watchdog can finish with an empty error after the UI
 						// received output. Preserve the last snapshot so recovery sees it.
@@ -2791,6 +2785,7 @@ async function streamAssistantResponse(
 							}
 							break;
 
+						case "provider_activity":
 						case "text_start":
 						case "text_delta":
 						case "text_end":

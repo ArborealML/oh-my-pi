@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, expect, test } from "bun:test";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ProviderActivity } from "@oh-my-pi/pi-ai";
 import { isSettled, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
@@ -391,6 +391,126 @@ test("replayed thinking joins across item boundaries but stops at answers, tools
 		["Four", 500],
 		["Five", 500],
 	]);
+});
+
+test("Tern keeps provider cards ordered and preserves a plan's open state when its status changes", async () => {
+	await using ui = await nativeShell();
+	const first: Content = { type: "thinking", thinking: "Choosing a change", summary: true };
+	const read: ProviderActivity = {
+		id: "read",
+		before: 0,
+		name: "read",
+		title: "\x1b[32mRead config\x1b[0m",
+		detail: "2 files",
+		status: "completed",
+	};
+	const plan: ProviderActivity = {
+		id: "plan",
+		before: 1,
+		name: "todo",
+		title: "Update plan",
+		detail: "\x1b]8;;https://hidden.invalid\x1b\\[Open](file:///example)\x1b]8;;\x1b\\\r\n+\t2 \x07$$C2FFEE$$",
+		status: "in_progress",
+		tasks: [
+			{ content: "Pick\timplementation", status: "in_progress" },
+			{ content: "Run focused tests", status: "pending" },
+		],
+	};
+	const edit: ProviderActivity = {
+		id: "edit",
+		before: 1,
+		name: "edit",
+		title: "Edit config",
+		detail: "+2 −1",
+		status: "pending",
+	};
+	const message = signal(assistant([], 0, { providerActivity: [read] }));
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={{ message, transient: true }} />);
+	expect(ui.node("tool", "activity:read").p.title).toBe("Read config");
+	message.set(assistant([first], 10, { providerActivity: [read, plan, edit] }));
+	const card = ui.node("tool", "activity:plan");
+	const thought = ui.node("section", "k0");
+	expect(thought.p.role).toBe("omp.thinking");
+	expect(card.p).toMatchObject({ status: "running", collapsed: true });
+	const detail = ui.children(card).find(node => node.k === "text")!;
+	expect(detail.p.text).toContain("[Open](file:///example)\n+");
+	expect(detail.p.text).not.toMatch(/[\x00-\x08\x1b\t]|hidden\.invalid|C2FFEE/);
+	expect(detail.p.marks).toBeUndefined();
+	expect(card.p.tools).toBeUndefined();
+
+	ui.send({ ev: "toggle", sf: ui.sf, id: card.id, collapsed: false });
+	message.set(
+		assistant(
+			[
+				first,
+				{ type: "thinking", thinking: "Checking the diff", summary: true },
+				{ type: "text", text: "Looks good." },
+			],
+			20,
+			{
+				providerActivity: [
+					read,
+					{
+						...plan,
+						status: "completed",
+						tasks: [
+							{ content: "Pick implementation", status: "completed" },
+							{ content: "Run focused tests", status: "abandoned" },
+						],
+					},
+					{ ...edit, status: "failed" },
+				],
+			},
+		),
+	);
+	expect(ui.get(card.id).p).toMatchObject({ status: "done", collapsed: false });
+	expect(ui.children(ui.get(card.id)).find(node => node.k === "checklist")?.p.phases).toMatchObject([
+		{
+			items: [
+				{ text: "Pick implementation", status: "done" },
+				{ text: "Run focused tests", status: "dropped" },
+			],
+		},
+	]);
+	expect(ui.node("tool", "activity:edit").p.status).toBe("error");
+	const parts = ui.children(ui.get(card.parent!));
+	expect(parts.map(node => node.id.slice(node.id.lastIndexOf("/") + 1))).toEqual([
+		"activity:read",
+		"k0",
+		"activity:plan",
+		"activity:edit",
+		"k1",
+		"t2",
+	]);
+});
+
+test("plain terminal scrollback does not freeze activity ahead of a later streaming paragraph", () => {
+	const activity: ProviderActivity = {
+		id: "compare",
+		before: 1,
+		name: "edit",
+		title: "Compare revisions",
+		detail: "Waiting for diff",
+		status: "in_progress",
+	};
+	const content: Content[] = [
+		{ type: "text", text: "Earlier prose." },
+		{
+			type: "text",
+			text: "Later paragraph with enough text to render.\n\nAnother paragraph still being written.",
+		},
+	];
+	const message = signal(assistant(content, 15, { providerActivity: [activity] }));
+	const view = mountSixel(() => <AssistantMessageBlock model={{ message, transient: true }} />);
+	const frame = view.frame();
+	const committed = frame.rows.slice(0, frame.stable ?? 0).join("\n");
+	expect(committed).toContain("Earlier prose.");
+	expect(committed).not.toContain("Compare revisions");
+	expect(frame.rows.join("\n")).toMatch(/Waiting for diff[\s\S]*Later paragraph/);
+	message.set(assistant(content, 15, { providerActivity: [{ ...activity, detail: "+2 −1", status: "completed" }] }));
+	const rows = view.paint();
+	expect(rows).toMatch(/Compare revisions[\s\S]*\+2 −1[\s\S]*Later paragraph/);
+	expect(rows).not.toContain("Waiting for diff");
 });
 
 test("in Tern a finished reply keeps its SVG fence in its Markdown, for Tern to draw as it streamed", async () => {

@@ -1390,6 +1390,12 @@
 				"timestamp": {
 					"type": "number"
 				},
+				"providerActivity": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ProviderActivity"
+					}
+				},
 				"responseId": {
 					"type": "string"
 				},
@@ -1797,6 +1803,89 @@
 			],
 			"description": "A transcript message, discriminated by `role`."
 		},
+		"ProviderTask": {
+			"type": "object",
+			"properties": {
+				"content": {
+					"type": "string"
+				},
+				"status": {
+					"enum": [
+						"pending",
+						"in_progress",
+						"completed",
+						"abandoned"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"content",
+				"status"
+			],
+			"x-open": true
+		},
+		"ProviderActivity": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"before": {
+					"type": "integer"
+				},
+				"name": {
+					"type": "string"
+				},
+				"title": {
+					"type": "string"
+				},
+				"status": {
+					"enum": [
+						"pending",
+						"in_progress",
+						"completed",
+						"failed",
+						"cancelled"
+					],
+					"type": "string"
+				},
+				"detail": {
+					"type": "string"
+				},
+				"tasks": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ProviderTask"
+					}
+				}
+			},
+			"required": [
+				"id",
+				"before",
+				"name",
+				"title",
+				"status",
+				"detail"
+			],
+			"x-open": true
+		},
+		"AssistantProviderActivityEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "provider_activity"
+				},
+				"partial": {
+					"$ref": "#/$defs/AssistantMessage"
+				}
+			},
+			"required": [
+				"type",
+				"partial"
+			],
+			"x-open": true
+		},
 		"AssistantStartEvent": {
 			"type": "object",
 			"properties": {
@@ -2094,6 +2183,9 @@
 			"anyOf": [
 				{
 					"$ref": "#/$defs/AssistantStartEvent"
+				},
+				{
+					"$ref": "#/$defs/AssistantProviderActivityEvent"
 				},
 				{
 					"$ref": "#/$defs/AssistantTextStartEvent"

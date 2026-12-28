@@ -1364,6 +1364,7 @@ export class TurnRecovery {
 	}
 
 	#isRecoverableProviderEmptyOutput(message: AssistantMessage): boolean {
+		if (message.providerActivity?.length) return false;
 		if (message.stopReason !== "error") return false;
 		const id = this.#classifyRetryMessage(message);
 		if (!AIError.is(id, AIError.Flag.EmptyResponse)) return false;
@@ -2127,6 +2128,7 @@ export class TurnRecovery {
 	 * or committed non-whitespace text.
 	 */
 	#unexecutedToolCallsReplaySafe(message: AssistantMessage): boolean {
+		if (message.providerActivity?.length) return false;
 		const emittedToolCallIds = new Set<string>();
 		for (const block of message.content) {
 			if (block.type === "toolCall") {
@@ -2239,6 +2241,7 @@ export class TurnRecovery {
 	 * so replaying the turn can duplicate user-visible output or work.
 	 */
 	#hasReplayUnsafeOutput(message: AssistantMessage): boolean {
+		if (message.providerActivity?.length) return true;
 		return message.content.some(
 			block =>
 				block.type === "toolCall" ||

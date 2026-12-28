@@ -148,6 +148,7 @@ export interface AssistantMessage {
 	usage: Usage;
 	stopReason: StopReason;
 	timestamp: number;
+	providerActivity?: ProviderActivity[];
 	responseId?: string;
 	upstreamProvider?: string;
 	upstreamModel?: string;
@@ -256,6 +257,26 @@ export interface FileMentionMessage {
 /** A transcript message, discriminated by `role`. */
 export type AgentMessage = UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage | BashExecutionMessage | PythonExecutionMessage | CustomMessage | HookMessage | BranchSummaryMessage | CompactionSummaryMessage | FileMentionMessage;
 
+export interface ProviderTask {
+	content: string;
+	status: "pending" | "in_progress" | "completed" | "abandoned";
+}
+
+export interface ProviderActivity {
+	id: string;
+	before: number;
+	name: string;
+	title: string;
+	status: "pending" | "in_progress" | "completed" | "failed" | "cancelled";
+	detail: string;
+	tasks?: ProviderTask[];
+}
+
+export interface AssistantProviderActivityEvent {
+	type: "provider_activity";
+	partial: AssistantMessage;
+}
+
 export interface AssistantStartEvent {
 	type: "start";
 	partial: AssistantMessage;
@@ -341,7 +362,7 @@ export interface AssistantErrorEvent {
 }
 
 /** Streaming update for one assistant message, discriminated by `type`. */
-export type AssistantMessageEvent = AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent;
+export type AssistantMessageEvent = AssistantStartEvent | AssistantProviderActivityEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent;
 
 export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 

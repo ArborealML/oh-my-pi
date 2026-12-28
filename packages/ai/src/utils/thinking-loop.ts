@@ -569,7 +569,8 @@ export function withThinkingLoopGuard<
 			const cut = await pumpAttempt(first.events, outer, config);
 			if (!cut) return;
 			const prior = abandon(first.controller, model, cut);
-			if (caller?.aborted) {
+			// A continuation could repeat work already performed by the provider.
+			if (caller?.aborted || prior.failed.providerActivity?.length) {
 				outer.push({ type: "error", reason: "error", error: prior.failed });
 				return;
 			}
@@ -726,6 +727,7 @@ async function pumpAttempt(
 function abandon(controller: AbortController, model: Model<Api>, cut: LoopCut): CutAttempt {
 	// Built before the abort: the provider keeps mutating its output while it tears down.
 	const failed = buildThinkingLoopError(model, cut.detail, cut.snapshot, cut.firstDeltaAt);
+	if (cut.snapshot?.providerActivity?.length) failed.providerActivity = cut.snapshot.providerActivity;
 	controller.abort(AIError.attach(new Error(THINKING_LOOP_ERROR_MARKER), AIError.create(AIError.Flag.ThinkingLoop)));
 	if (!cut.inThinking || !cut.progress) return { failed, reasoning: undefined };
 	const summary = cut.snapshot?.content.find((block): block is ThinkingContent => block.type === "thinking")?.summary;
@@ -770,6 +772,7 @@ function behindCut(event: AssistantMessageEvent, prior: CutAttempt): AssistantMe
 			return { ...event, message: foldCut(event.message, prior) };
 		case "error":
 			return { ...event, error: foldCut(event.error, prior) };
+		case "provider_activity":
 		case "start":
 			return reasoning ? { ...event, partial: ledBy(reasoning, event.partial) } : event;
 		default:
@@ -780,7 +783,11 @@ function behindCut(event: AssistantMessageEvent, prior: CutAttempt): AssistantMe
 }
 
 function ledBy(reasoning: ThinkingContent, message: AssistantMessage): AssistantMessage {
-	return { ...message, content: [reasoning, ...message.content] };
+	const led = { ...message, content: [reasoning, ...message.content] };
+	if (message.providerActivity?.length) {
+		led.providerActivity = message.providerActivity.map(item => ({ ...item, before: item.before + 1 }));
+	}
+	return led;
 }
 
 /**
@@ -793,8 +800,7 @@ function foldCut(message: AssistantMessage, prior: CutAttempt): AssistantMessage
 	const { failed, reasoning } = prior;
 	const end = message.duration === undefined ? undefined : message.timestamp + message.duration;
 	return {
-		...message,
-		content: reasoning && message.stopReason !== "error" ? [reasoning, ...message.content] : message.content,
+		...(reasoning && message.stopReason !== "error" ? ledBy(reasoning, message) : message),
 		usage: addUsage(failed.usage, message.usage),
 		timestamp: failed.timestamp,
 		...(failed.ttft !== undefined && { ttft: failed.ttft }),

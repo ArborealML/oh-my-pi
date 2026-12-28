@@ -107,9 +107,19 @@ export function visibleUnits(
 	proseOnly = true,
 	countOf: GraphemeCounter = (_index, text) => countGraphemes(text),
 ): number {
+	return countVisibleUnits(message.content, message.content.length, hideThinking, proseOnly, countOf);
+}
+
+function countVisibleUnits(
+	content: AssistantMessage["content"],
+	end: number,
+	hideThinking: boolean,
+	proseOnly: boolean,
+	countOf: GraphemeCounter,
+): number {
 	let total = 0;
-	for (let i = 0; i < message.content.length; i++) {
-		const text = revealedText(message.content[i]!, hideThinking, proseOnly);
+	for (let i = 0; i < end; i++) {
+		const text = revealedText(content[i]!, hideThinking, proseOnly);
 		if (text !== undefined) total += countOf(i, text);
 	}
 	return total;
@@ -216,11 +226,13 @@ export class StreamingRevealController {
 			this.#snapToolBoundary(message.content);
 			return;
 		}
+		this.#revealed = this.#activityPrefix(message, total);
 		this.#show(component, message, this.#revealed);
 		this.#syncTimer(total);
 	}
 
 	setTarget(message: AssistantMessage, hasToolCalls: boolean): void {
+		const previousActivity = this.#target?.providerActivity;
 		message = this.#adopt(message);
 		const component = this.#component;
 		if (!component) return;
@@ -239,6 +251,17 @@ export class StreamingRevealController {
 		}
 		this.#snap = undefined;
 		this.#revealed = Math.min(this.#revealed, total);
+		if (message.providerActivity !== previousActivity) {
+			// Show new cards and status updates without waiting for the typing animation. A new
+			// boundary finishes its preceding text; text after it still reveals at the normal pace.
+			if (message.providerActivity?.at(-1)?.before !== previousActivity?.at(-1)?.before) {
+				this.#revealed = Math.max(this.#revealed, this.#activityPrefix(message, total));
+			}
+			this.#targetDirty = false;
+			this.#show(component, message, this.#revealed);
+			this.#syncTimer(total);
+			return;
+		}
 		if (this.#revealed < total) {
 			// Behind: the running reveal tick renders the newest target at the
 			// cadence; skip the redundant per-delta render (the reveal cadence
@@ -275,9 +298,9 @@ export class StreamingRevealController {
 		if (!target || !component) return;
 		this.#hideThinkingBlock = this.#options.getHideThinkingBlock();
 		this.#proseOnlyThinking = this.#options.getProseOnlyThinking();
-		// Hiding thinking blocks may reduce the total below the reveal position.
+		// Hiding thinking may reduce the budget; showing it must not reopen text before a card.
 		const total = this.#visibleUnits(target);
-		this.#revealed = Math.min(this.#revealed, total);
+		this.#revealed = Math.max(Math.min(this.#revealed, total), this.#activityPrefix(target, total));
 		this.#show(component, target, this.#revealed);
 		this.#syncTimer(total);
 	}
@@ -326,6 +349,14 @@ export class StreamingRevealController {
 	/** Total reveal units of `message`, memoized per block across ticks. */
 	#visibleUnits(message: AssistantMessage): number {
 		return visibleUnits(message, this.#hideThinkingBlock, this.#proseOnlyThinking, this.#countOf);
+	}
+
+	/** Full text before the last provider activity, which must show before the card does. */
+	#activityPrefix(message: AssistantMessage, total: number): number {
+		const end = message.providerActivity?.at(-1)?.before ?? 0;
+		if (end === 0) return 0;
+		if (end >= message.content.length) return total;
+		return countVisibleUnits(message.content, end, this.#hideThinkingBlock, this.#proseOnlyThinking, this.#countOf);
 	}
 
 	/** Every controller render is an in-flight streaming snapshot, even when smooth

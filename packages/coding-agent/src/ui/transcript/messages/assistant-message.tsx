@@ -33,7 +33,7 @@
  *
  * Terminal look: `omp.assistant` (`src/ui/styles/messages/assistant.ts`).
  */
-import type { AssistantMessage, ImageContent, ThinkingContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ProviderActivity, ThinkingContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import {
 	computed,
@@ -88,6 +88,7 @@ import { ImageNode } from "./image";
 import { ReadGallery } from "./read-gallery";
 import { rewriteLinkDestinations } from "./links";
 import { CacheMissMarker, ServedModelMarker } from "./markers";
+import { ProviderActivityCard } from "./provider-activity";
 import { RequestLine, RequestNote, requestDiagnostics, requestFacts, requestNote } from "./request-line";
 import type { RequestTrace } from "../../../session/request-trace";
 import { cardExpansion } from "../expansion";
@@ -156,6 +157,9 @@ export interface AssistantMessageModel {
 	readonly request?: Reactive<RequestTrace | undefined>;
 	/** Show the connection line's details (the transcript-wide expand). */
 	readonly requestExpanded?: Reactive<boolean>;
+	/** Show provider-owned tool activity, and apply the transcript-wide expand to its cards. */
+	readonly activityVisible?: Reactive<boolean>;
+	readonly activityExpanded?: Reactive<boolean>;
 	/** A TTSR rule rewound this partial answer. */
 	readonly rewound?: Reactive<boolean>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
@@ -222,6 +226,7 @@ type Part =
 			termChips?: readonly RichTextTermChip[];
 	  }
 	| { kind: "spoken"; text: string }
+	| { kind: "activity"; activity: ProviderActivity }
 	| { kind: "chart"; source: string | Promise<void> }
 	| { kind: "svg"; source: string }
 	| { kind: "embed"; html: string }
@@ -317,7 +322,7 @@ export function thinkingTail(message: AssistantMessage): number | undefined {
 			index = i;
 		}
 	}
-	return tail === "thinking" ? index : undefined;
+	return tail === "thinking" && index >= (message.providerActivity?.at(-1)?.before ?? 0) ? index : undefined;
 }
 
 /** `500 upstream overloaded` → chip `500`; a line the next one repeats with more detail is dropped. */
@@ -460,6 +465,9 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				lastVisible = i;
 			}
 		}
+		// A provider activity at the tail closes the preceding prose or reasoning stream.
+		const activity = displayed.providerActivity;
+		if (tailIndex < (activity?.at(-1)?.before ?? 0)) tailIndex = -1;
 		const liveThought = live && tail !== undefined ? tailIndex : -1;
 		const toggles = toggled();
 		const tokens = answer.usage.reasoningTokens ?? answer.usage.output;
@@ -495,7 +503,13 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				for (const extension of extensions) out.set(`x${extension.contentIndex - offset}`, extension);
 			}
 		};
-		for (let i = 0; i < displayed.content.length; i++) {
+		let nextActivity = 0;
+		for (let i = 0; i <= displayed.content.length; i++) {
+			for (let item = activity?.[nextActivity]; item?.before === i; item = activity?.[++nextActivity]) {
+				finishThinking();
+				out.set(`activity:${item.id}`, { kind: "activity", activity: item });
+			}
+			if (i === displayed.content.length) break;
 			const content = displayed.content[i]!;
 			const streaming = live && i === tailIndex;
 			if (content.type === "text" && !canonicalizeMessage(content.text)) continue;
@@ -663,13 +677,19 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 
 	const answered = (): boolean => reply()?.answer.content.some(hasVisibleText) ?? false;
 	const requestFold = cardExpansion(model.requestExpanded ?? false);
-	const showsContent = (): boolean =>
-		reply()?.answer.content.some(
-			block =>
-				block.type === "toolCall" ||
-				hasVisibleText(block) ||
-				(block.type === "thinking" && canonicalizeMessage(block.thinking) !== ""),
-		) ?? false;
+	const showsContent = (): boolean => {
+		const answer = reply()?.answer;
+		return (
+			!!answer &&
+			(!!answer.providerActivity?.length ||
+				answer.content.some(
+					block =>
+						block.type === "toolCall" ||
+						hasVisibleText(block) ||
+						(block.type === "thinking" && canonicalizeMessage(block.thinking) !== ""),
+				))
+		);
+	};
 	// A reply split around tool calls keeps its request's note on its first block.
 	const note = computed(() => {
 		const message = reply()?.raw;
@@ -760,6 +780,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						rate={() => read(model.thinkingRate) ?? 0}
 						thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
 						fleet={model.fleet}
+						activityVisible={model.activityVisible}
+						activityExpanded={model.activityExpanded}
+						activityObfuscator={model.obfuscator}
+						activityLive={() => !flag(model.finalized, false)}
 					/>
 				)}
 			</For>
@@ -863,10 +887,30 @@ function ReplyPart(props: {
 	rate: () => number;
 	thinkingRenderers: () => readonly AssistantThinkingRenderer[];
 	fleet: FleetView | undefined;
+	activityVisible?: Reactive<boolean>;
+	activityExpanded?: Reactive<boolean>;
+	activityObfuscator?: () => SecretObfuscator | undefined;
+	activityLive: () => boolean;
 }): JSXNode {
 	const initial = untrack(props.part);
 	const kind = initial?.kind;
 	const slot = props.slot;
+	if (kind === "activity") {
+		const activity = computed(() => {
+			const part = props.part();
+			return part?.kind === "activity" ? part.activity : undefined;
+		});
+		return (
+			<ProviderActivityCard
+				slot={slot}
+				activity={activity}
+				live={props.activityLive}
+				expanded={props.activityExpanded}
+				visible={props.activityVisible}
+				obfuscator={props.activityObfuscator}
+			/>
+		);
+	}
 	if (kind === "spoken") {
 		return (
 			<text

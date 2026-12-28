@@ -633,7 +633,10 @@ function isDeliverableContent(content: AssistantMessage["content"][number] | und
 /** A `stop`/`toolUse` turn that produced nothing actionable. Any other stop
  *  reason is not an "empty stop": an `error`/`aborted` turn is a failure rather
  *  than an empty completion, and a `length` stop was cut off mid-output. */
-export function isEmptyAssistantStop(message: Pick<AssistantMessage, "stopReason" | "content">): boolean {
+export function isEmptyAssistantStop(
+	message: Pick<AssistantMessage, "stopReason" | "content" | "providerActivity">,
+): boolean {
+	if (message.providerActivity?.length) return false;
 	switch (message.stopReason) {
 		case "stop":
 			return !message.content.some(isActionableContent);

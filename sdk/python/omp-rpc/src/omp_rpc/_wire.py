@@ -335,6 +335,7 @@ class AssistantMessage(TypedDict):
     usage: Usage
     stopReason: StopReason
     timestamp: float
+    providerActivity: NotRequired[list[ProviderActivity]]
     responseId: NotRequired[str]
     upstreamProvider: NotRequired[str]
     upstreamModel: NotRequired[str]
@@ -438,6 +439,26 @@ class FileMentionMessage(TypedDict):
     role: Literal["fileMention"]
     files: list[FileMentionItem]
     timestamp: float
+
+
+class ProviderTask(TypedDict):
+    content: str
+    status: Literal["pending", "in_progress", "completed", "abandoned"]
+
+
+class ProviderActivity(TypedDict):
+    id: str
+    before: int
+    name: str
+    title: str
+    status: Literal["pending", "in_progress", "completed", "failed", "cancelled"]
+    detail: str
+    tasks: NotRequired[list[ProviderTask]]
+
+
+class AssistantProviderActivityEvent(TypedDict):
+    type: Literal["provider_activity"]
+    partial: AssistantMessage
 
 
 class AssistantStartEvent(TypedDict):
@@ -1899,7 +1920,7 @@ AgentMessage: TypeAlias = UserMessage | DeveloperMessage | AssistantMessage | To
 """A transcript message, discriminated by `role`."""
 
 
-AssistantMessageEvent: TypeAlias = AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent
+AssistantMessageEvent: TypeAlias = AssistantStartEvent | AssistantProviderActivityEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent
 """Streaming update for one assistant message, discriminated by `type`."""
 
 
@@ -2011,6 +2032,18 @@ parse_file_mention_message = cast("Decoder[FileMentionMessage]", open_record("ro
 """Decodes a `FileMentionMessage` open record: checks the discriminator and keeps every key."""
 
 
+parse_provider_task = cast("Decoder[ProviderTask]", open_record(None, None))
+"""Decodes a `ProviderTask` open record: checks the discriminator and keeps every key."""
+
+
+parse_provider_activity = cast("Decoder[ProviderActivity]", open_record(None, None))
+"""Decodes a `ProviderActivity` open record: checks the discriminator and keeps every key."""
+
+
+parse_assistant_provider_activity_event = cast("Decoder[AssistantProviderActivityEvent]", open_record("type", frozenset({"provider_activity"})))
+"""Decodes a `AssistantProviderActivityEvent` open record: checks the discriminator and keeps every key."""
+
+
 parse_assistant_start_event = cast("Decoder[AssistantStartEvent]", open_record("type", frozenset({"start"})))
 """Decodes a `AssistantStartEvent` open record: checks the discriminator and keeps every key."""
 
@@ -2079,7 +2112,7 @@ parse_agent_message = cast("Decoder[AgentMessage]", open_record("role", frozense
 """Decodes a `AgentMessage` open record: checks the discriminator and keeps every key."""
 
 
-parse_assistant_message_event = cast("Decoder[AssistantMessageEvent]", open_record("type", frozenset({"start", "text_start", "text_delta", "text_end", "thinking_start", "thinking_delta", "thinking_end", "image_end", "toolcall_start", "toolcall_delta", "toolcall_end", "done", "error"})))
+parse_assistant_message_event = cast("Decoder[AssistantMessageEvent]", open_record("type", frozenset({"start", "provider_activity", "text_start", "text_delta", "text_end", "thinking_start", "thinking_delta", "thinking_end", "image_end", "toolcall_start", "toolcall_delta", "toolcall_end", "done", "error"})))
 """Decodes a `AssistantMessageEvent` open record: checks the discriminator and keeps every key."""
 
 
@@ -4421,6 +4454,7 @@ __all__ = [
     "AssistantImageEndEvent",
     "AssistantMessage",
     "AssistantMessageEvent",
+    "AssistantProviderActivityEvent",
     "AssistantStartEvent",
     "AssistantTextDeltaEvent",
     "AssistantTextEndEvent",
@@ -4539,6 +4573,8 @@ __all__ = [
     "PromptError",
     "PromptResultEvent",
     "PromptStatus",
+    "ProviderActivity",
+    "ProviderTask",
     "PublishedShellJob",
     "PythonExecutionMessage",
     "QueueMode",
@@ -4637,6 +4673,7 @@ __all__ = [
     "parse_assistant_image_end_event",
     "parse_assistant_message",
     "parse_assistant_message_event",
+    "parse_assistant_provider_activity_event",
     "parse_assistant_start_event",
     "parse_assistant_text_delta_event",
     "parse_assistant_text_end_event",
@@ -4736,6 +4773,8 @@ __all__ = [
     "parse_prompt_ack",
     "parse_prompt_error",
     "parse_prompt_result_event",
+    "parse_provider_activity",
+    "parse_provider_task",
     "parse_published_shell_job",
     "parse_python_execution_message",
     "parse_queue_update_event",
