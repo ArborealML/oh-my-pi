@@ -86,6 +86,8 @@ interface ToolMetadata {
 interface Message {
 	role: string;
 	text: string;
+	/** Recorded assistant message time, in milliseconds since the Unix epoch. */
+	timestamp?: number;
 	tool?: ToolMetadata;
 }
 
@@ -2214,13 +2216,13 @@ export class CompanionAgentChat {
 				? undefined
 				: projectAgentDetails(page.details, mask, false, undefined, source.todoAgentIdentity, true),
 			before: page.before,
-			messages: page.messages?.map(({ role, text, tool }) => {
+			messages: page.messages?.map(({ role, text, timestamp, tool }) => {
 				const operation = role === "toolResult" && !tool?.failed ? tool?.todoOp : undefined;
 				const todoOp =
 					operation === "init" || operation === "append" || operation === "start" || operation === "done"
 						? operation
 						: undefined;
-				return {
+				const row: Message = {
 					role,
 					text: bound(text),
 					tool: tool && {
@@ -2236,6 +2238,8 @@ export class CompanionAgentChat {
 								: undefined,
 					},
 				};
+				if (role === "assistant" && isRecordedAssistantTimestamp(timestamp)) row.timestamp = timestamp;
+				return row;
 			}),
 			stream: page.stream === undefined ? undefined : bound(page.stream, true),
 		};
@@ -2246,6 +2250,10 @@ export class CompanionAgentChat {
 		this.#cursors.add(cursor.join(":"));
 		return cursor;
 	}
+}
+
+function isRecordedAssistantTimestamp(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 class TranscriptProjection {
@@ -2270,8 +2278,11 @@ class TranscriptProjection {
 		let imageBytes = ATTACHMENT_BYTES;
 		let before: Cursor = [first, 0];
 		outer: for (let i = end - 1; i >= first; i--) {
+			const message = source[i]!;
+			const timestamp = message.role === "assistant" ? message.timestamp : undefined;
+			const hasTimestamp = isRecordedAssistantTimestamp(timestamp);
 			let offset = 0;
-			for (const row of this.#project(source[i]!)) {
+			for (const row of this.#project(message)) {
 				if (i === end - 1 && offset < skip) {
 					offset++;
 					continue;
@@ -2291,6 +2302,9 @@ class TranscriptProjection {
 				if (remaining < 0 || messages.length >= MAX_MESSAGES) {
 					before = [i + 1, rowOffset];
 					break outer;
+				}
+				if (hasTimestamp && (item.role === "assistant" || item.role === "image")) {
+					item.timestamp = timestamp;
 				}
 				messages.push(item);
 				if (!this.agent) positions.push([i + 1, rowOffset]);
@@ -2345,7 +2359,19 @@ class TranscriptProjection {
 					yield { role: "custom", text: this.#content(message.content) };
 				}
 				break;
-			case "compactionSummary":
+			case "compactionSummary": {
+				const { tokensBefore, tokensAfter } = message;
+				let text = "Compacted";
+				// Imported entries use zero when the before count is unknown.
+				if (Number.isSafeInteger(tokensBefore) && tokensBefore > 0) {
+					text +=
+						tokensAfter !== undefined && Number.isSafeInteger(tokensAfter) && tokensAfter >= 0
+							? ` · ${tokensBefore} → ~${tokensAfter} tokens`
+							: ` · ${tokensBefore} tokens before`;
+				}
+				yield { role: "compaction", text: this.#text(text) };
+				break;
+			}
 			case "branchSummary":
 				if (this.agent) yield { role: "custom", text: this.#text(message.summary) };
 				break;

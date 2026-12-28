@@ -61,6 +61,7 @@ interface StateFrame {
 		messages: {
 			role: string;
 			text: string;
+			timestamp?: number;
 			reasoningText?: string;
 			tool?: {
 				id: string;
@@ -837,6 +838,54 @@ it("updates child details on unchanged pages and applies worker and parent maski
 	expect(JSON.stringify(next)).not.toContain("not for display");
 });
 
+it("keeps recorded send times on remote agent pages without dating legacy replies", async () => {
+	const earlier = {
+		...assistantMessage([{ type: "text", text: "Earlier reply" }]),
+		timestamp: 1_767_225_600_123,
+	};
+	const legacy = { ...assistantMessage([{ type: "text", text: "Undated reply" }]), completedAt: 1_767_225_600_300 };
+	Reflect.deleteProperty(legacy, "timestamp");
+	const latest = {
+		...assistantMessage([{ type: "text", text: "Latest reply" }]),
+		timestamp: 1_767_225_600_456,
+	};
+	const worker = new CompanionAgentChat();
+	const parent = new CompanionAgentChat();
+	const source = {
+		messages: [
+			earlier,
+			legacy,
+			...Array.from({ length: 199 }, (_, index): AgentMessage => ({
+				role: "user",
+				content: `Prompt ${index}`,
+				timestamp: index + 1,
+			})),
+			latest,
+		],
+		partial: null,
+		mask: (text: string) => text,
+	};
+	const remote = {
+		remote: async (query: { version: string }) => worker.read(query, source, undefined, true),
+		mask: source.mask,
+	};
+	const page = await parent.readRemote({ version: "" }, remote, "bridge-token");
+	expect(page.messages?.at(-1)).toMatchObject({
+		role: "assistant",
+		text: "Latest reply",
+		timestamp: latest.timestamp,
+	});
+	expect(page.before).toBeDefined();
+
+	const older = await parent.readRemote({ version: page.version, before: page.before }, remote, "bridge-token");
+	expect(older.messages).toMatchObject([
+		{ role: "assistant", text: "Earlier reply", timestamp: earlier.timestamp },
+		{ role: "assistant", text: "Undated reply" },
+	]);
+	expect(older.messages?.[1]).not.toHaveProperty("timestamp");
+	expect(older.before).toBeUndefined();
+});
+
 it("pages an agent chat without resending its transcript on stream updates", async () => {
 	const target = "current-target";
 	const toolId = "agent-tool";
@@ -891,7 +940,16 @@ it("pages an agent chat without resending its transcript on stream updates", asy
 		},
 	);
 	messages = [
+		{ role: "compactionSummary", summary: "private earlier compaction summary", tokensBefore: 19373, timestamp: 0 },
+		{ role: "branchSummary", summary: "Branch report MASKED_TEST_VALUE", fromId: "previous", timestamp: 0 },
 		...messages,
+		{
+			role: "compactionSummary",
+			summary: "private latest compaction summary",
+			tokensBefore: 19373,
+			tokensAfter: 4404,
+			timestamp: 205,
+		},
 		assistantMessage([
 			{ type: "text", text: `**Visible Markdown** MASKED_TEST_VALUE ${connection.token}` },
 			{ type: "thinking", summary: false, thinking: "private reasoning", thinkingSignature: "private signature" },
@@ -914,8 +972,9 @@ it("pages an agent chat without resending its transcript on stream updates", asy
 		send("latest", "");
 		const latest = await connection.next("agentchat");
 		expect(latest).toMatchObject({ id: "first", request: "latest", target, stream: "**Still working**" });
-		expect(latest.messages?.slice(-3)).toEqual([
-			{ role: "assistant", text: "**Visible Markdown** [hidden] [redacted]" },
+		expect(latest.messages?.slice(-4)).toEqual([
+			{ role: "compaction", text: "Compacted · 19373 → ~4404 tokens" },
+			{ role: "assistant", text: "**Visible Markdown** [hidden] [redacted]", timestamp: 1 },
 			{ role: "toolCall", text: "read", tool: { id: toolId, name: "read" } },
 			{ role: "toolResult", text: "Result [hidden]", tool: { id: toolId, name: "read", failed: true } },
 		]);
@@ -947,6 +1006,10 @@ it("pages an agent chat without resending its transcript on stream updates", asy
 		expect(older.version).toBe(stream.version);
 		expect(older.stream).toBeUndefined();
 		expect(older.before).toBeUndefined();
+		expect(older.messages?.slice(0, 2)).toEqual([
+			{ role: "compaction", text: "Compacted · 19373 tokens before" },
+			{ role: "custom", text: "Branch report [hidden]" },
+		]);
 		expect([...older.messages!, ...latest.messages!].filter(row => row.role === "user").map(row => row.text)).toEqual(
 			Array.from({ length: 205 }, (_, index) => `Prompt ${index}`),
 		);
@@ -1791,9 +1854,9 @@ it("projects image bytes in their own rows without leaking tool metadata or priv
 			{ role: "toolResult", text: "Here are two images", tool: { id: "read-id", name: "read" } },
 			{ role: "image", text: `data:image/gif;base64,${gif.data}` },
 			{ role: "image", text: `data:image/png;base64,${pixel.data}` },
-			{ role: "assistant", text: "Preview" },
-			{ role: "image", text: `data:image/png;base64,${pixel.data}` },
-			{ role: "assistant", text: "Done" },
+			{ role: "assistant", text: "Preview", timestamp: 1 },
+			{ role: "image", text: `data:image/png;base64,${pixel.data}`, timestamp: 1 },
+			{ role: "assistant", text: "Done", timestamp: 1 },
 		]);
 	} finally {
 		connection.close();
@@ -2254,7 +2317,7 @@ it("shows explicitly classified, masked reasoning in completed and paged transcr
 		const expected = [
 			{ role: "reasoning", text: "", reasoningText: "Checking [masked] in [a file](./private.txt)" },
 			{ role: "reasoningSummary", text: "", reasoningText: "Review [redacted]" },
-			{ role: "assistant", text: "**Ready\nnow**" },
+			{ role: "assistant", text: "**Ready\nnow**", timestamp: 1 },
 		];
 		const { state } = await connection.next("state");
 		expect(state.messages).toEqual(expected);
@@ -2314,13 +2377,13 @@ it("keeps provider reasoning, tool calls, and answers in source order across a p
 		).result();
 		expect(message.stopReason).toBe("toolUse");
 		const expected = [
-			{ role: "assistant", text: "Starting." },
+			{ role: "assistant", text: "Starting.", timestamp: message.timestamp },
 			{ role: "reasoning", text: "", reasoningText: "Check [masked] first." },
 			{ role: "toolCall", text: "read", tool: { id: "call_first", name: "read", target: "a.txt" } },
-			{ role: "assistant", text: "Now the second file." },
+			{ role: "assistant", text: "Now the second file.", timestamp: message.timestamp },
 			{ role: "reasoning", text: "", reasoningText: "Check [redacted] next." },
 			{ role: "toolCall", text: "read", tool: { id: "call_second", name: "read", target: "b.txt" } },
-			{ role: "assistant", text: "Finished." },
+			{ role: "assistant", text: "Finished.", timestamp: message.timestamp },
 		];
 
 		await connection.next("state");
@@ -2434,7 +2497,7 @@ it("pairs parallel calls in transcript order without serializing their payloads 
 		expect(search).toMatch(/^界+…$/u);
 		expect(Buffer.byteLength(search)).toBeLessThanOrEqual(1024);
 		expect(state.messages).toEqual([
-			{ role: "assistant", text: "Checking both" },
+			{ role: "assistant", text: "Checking both", timestamp: 1 },
 			{
 				role: "toolCall",
 				text: "read",
@@ -2714,6 +2777,55 @@ it("keeps one dismissal identity per compaction notice through reconnects and cl
 	}
 });
 
+it("adds committed manual and automatic compactions to live history and keeps them in earlier pages after reconnect", async () => {
+	const manager = SessionManager.inMemory("/test");
+	const history = () => manager.buildSessionContext({ transcript: true }).messages;
+	const firstKeptEntryId = manager.appendMessage({ role: "user", content: "Prompt", timestamp: 0 });
+	const connection = link(async () => {}, { history });
+	const manual = { summary: "Private manual summary", firstKeptEntryId, tokensBefore: 19373 };
+	const automatic = { summary: "Private automatic summary", firstKeptEntryId, tokensBefore: 21000 };
+	const manualRow = { role: "compaction", text: "Compacted · 19373 → ~4404 tokens" };
+	const automaticRow = { role: "compaction", text: "Compacted · 21000 tokens before" };
+	try {
+		const { state: initial } = await connection.next("state");
+		manager.appendCompaction(manual.summary, "Private short summary", firstKeptEntryId, manual.tokensBefore, {
+			tokensAfter: 4404,
+		});
+		connection.bridge.onSessionEvent({ type: "manual_compaction_end", result: manual, aborted: false });
+		const { state: compacted } = await connection.next("state");
+		expect(compacted.messages).toEqual([...initial.messages, manualRow]);
+
+		manager.appendCompaction(automatic.summary, undefined, firstKeptEntryId, automatic.tokensBefore);
+		connection.bridge.onSessionEvent({
+			type: "auto_compaction_end",
+			action: "context-full",
+			result: automatic,
+			aborted: false,
+			willRetry: false,
+		});
+		const { state: compactedAgain } = await connection.next("state");
+		expect(compactedAgain.messages).toEqual([...initial.messages, manualRow, automaticRow]);
+
+		for (let i = 0; i < 200; i++) {
+			manager.appendMessage({ role: "user", content: `Later prompt ${i}`, timestamp: i + 1 });
+		}
+		connection.reconnect();
+		const { state: reconnected } = await connection.next("state");
+		expect(reconnected.messages.some(row => row.role === "compaction")).toBe(false);
+		connection.send({
+			type: "history",
+			id: "first",
+			request: "older-compactions",
+			branch: reconnected.branch,
+			before: reconnected.history.before,
+		});
+		expect((await connection.next("history")).messages).toEqual([...initial.messages, manualRow, automaticRow]);
+	} finally {
+		connection.close();
+		await manager.close();
+	}
+});
+
 it("reports the latest persisted compaction on the active branch without replaying its notice on restart", async () => {
 	using dir = TempDir.createSync("companion-compaction-");
 	const file = dir.join("session.jsonl");
@@ -2750,7 +2862,7 @@ it("reports the latest persisted compaction on the active branch without replayi
 			timestamp: timestamp(3000),
 			summary: "Later wall time, different branch.",
 			firstKeptEntryId: "root",
-			tokensBefore: 120,
+			tokensBefore: 0,
 		},
 		{
 			type: "compaction",
@@ -2779,7 +2891,10 @@ it("reports the latest persisted compaction on the active branch without replayi
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
-	const connection = link(async () => {}, { compactedAt: () => manager.getLatestCompactionTime() });
+	const connection = link(async () => {}, {
+		history: () => manager.buildSessionContext({ transcript: true }).messages,
+		compactedAt: () => manager.getLatestCompactionTime(),
+	});
 	const select = async (id: string) => {
 		manager.branch(id);
 		connection.session.navigation = manager.branchNavigationRevision;
@@ -2791,9 +2906,16 @@ it("reports the latest persisted compaction on the active branch without replayi
 		expect(resumed.compactedAt).toBe(2000);
 		expect(resumed.notice).toBeUndefined();
 		expect(resumed.compactionNotice).toBeUndefined();
+		expect(resumed.messages.filter(row => row.role === "compaction")).toEqual([
+			{ role: "compaction", text: "Compacted · 110 tokens before" },
+		]);
 		expect((await select("summary")).compactedAt).toBe(0);
-		expect((await select("root")).compactedAt).toBeUndefined();
-		expect((await select("other-branch")).compactedAt).toBe(3000);
+		const root = await select("root");
+		expect(root.compactedAt).toBeUndefined();
+		expect(root.messages).toEqual([{ role: "user", text: "Prompt" }]);
+		const otherBranch = await select("other-branch");
+		expect(otherBranch.compactedAt).toBe(3000);
+		expect(otherBranch.messages.at(-1)).toEqual({ role: "compaction", text: "Compacted" });
 	} finally {
 		connection.close();
 		await manager.close();
@@ -2822,7 +2944,7 @@ it("sends coalesced absolute text without private thinking and clears partial te
 		connection.bridge.onSessionEvent({ type: "message_end", message });
 		const { state } = await connection.next("state");
 		expect(state.stream).toBe("");
-		expect(state.messages).toEqual([{ role: "assistant", text: "the answer is here" }]);
+		expect(state.messages).toEqual([{ role: "assistant", text: "the answer is here", timestamp: message.timestamp }]);
 	} finally {
 		connection.close();
 	}
@@ -2905,7 +3027,7 @@ it("coalesces classified reasoning separately from the answer and collapses it a
 		expect(final.messages).toEqual([
 			{ role: "reasoningSummary", text: "", reasoningText: "Earlier summary" },
 			{ role: "reasoningSummary", text: "", reasoningText: "Corrected [redacted]" },
-			{ role: "assistant", text: "The answer" },
+			{ role: "assistant", text: "The answer", timestamp: answer.timestamp },
 		]);
 		expect(JSON.stringify(connection.received)).not.toMatch(/opaque|unclassified|encrypted|synthetic-secret/);
 		expect(JSON.stringify(connection.received)).not.toContain(incomplete);
@@ -3028,15 +3150,18 @@ it("keeps section five and later sections intact while streaming, on completion 
 		connection.session.partial = null;
 		connection.session.messages.push(message);
 		connection.bridge.onSessionEvent({ type: "message_end", message });
-		expect((await connection.next("state")).state.messages).toEqual([{ role: "assistant", text: expected }]);
+		expect((await connection.next("state")).state.messages).toEqual([
+			{ role: "assistant", text: expected, timestamp: message.timestamp },
+		]);
 
 		const huge = "界".repeat(190_000) + "END";
 		const next = assistantMessage([{ type: "text", text: huge }]);
 		connection.session.messages.push(next);
 		connection.bridge.onSessionEvent({ type: "message_end", message: next });
 		const { state } = await connection.next("state");
-		const tail = state.messages.at(-1)!.text;
+		const { text: tail, timestamp } = state.messages.at(-1)!;
 		expect(tail.endsWith("END")).toBe(true);
+		expect(timestamp).toBe(next.timestamp);
 		expect(Buffer.byteLength(tail)).toBeLessThanOrEqual(512 * 1024);
 		connection.send({
 			type: "history",
@@ -3048,6 +3173,7 @@ it("keeps section five and later sections intact while streaming, on completion 
 		const older = await connection.next("history");
 		expect(older.messages[0]?.text).toBe(expected);
 		expect(older.messages[1]?.text + tail).toBe(huge);
+		expect(older.messages[1]?.timestamp).toBe(next.timestamp);
 		expect(older.history.before).toEqual([0, 0]);
 	} finally {
 		connection.close();
@@ -3078,7 +3204,7 @@ it("marks a transcript truncated even when only part of the oldest message fits"
 		};
 		connection.send(page);
 		const older = await connection.next("history");
-		expect(older.messages).toEqual([{ role: "assistant", text: "oldest assistant text" }]);
+		expect(older.messages).toEqual([{ role: "assistant", text: "oldest assistant text", timestamp: 1 }]);
 		expect(older.history.before).toEqual([0, 0]);
 		connection.session.navigation++;
 		connection.send({ ...page, request: "stale" });
