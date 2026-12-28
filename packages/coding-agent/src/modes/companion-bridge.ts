@@ -2279,7 +2279,14 @@ class TranscriptProjection {
 		let before: Cursor = [first, 0];
 		outer: for (let i = end - 1; i >= first; i--) {
 			const message = source[i]!;
-			const timestamp = message.role === "assistant" ? message.timestamp : undefined;
+			// Providers may stamp the start of a request. Prefer OMP's local
+			// message_end time, with the provider time for older journals.
+			const timestamp =
+				message.role === "assistant"
+					? isRecordedAssistantTimestamp(message.completedAt)
+						? message.completedAt
+						: message.timestamp
+					: undefined;
 			const hasTimestamp = isRecordedAssistantTimestamp(timestamp);
 			let offset = 0;
 			for (const row of this.#project(message)) {

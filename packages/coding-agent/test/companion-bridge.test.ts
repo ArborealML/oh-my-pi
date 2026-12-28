@@ -843,11 +843,12 @@ it("keeps recorded send times on remote agent pages without dating legacy replie
 		...assistantMessage([{ type: "text", text: "Earlier reply" }]),
 		timestamp: 1_767_225_600_123,
 	};
-	const legacy = { ...assistantMessage([{ type: "text", text: "Undated reply" }]), completedAt: 1_767_225_600_300 };
+	const legacy = assistantMessage([{ type: "text", text: "Undated reply" }]);
 	Reflect.deleteProperty(legacy, "timestamp");
 	const latest = {
 		...assistantMessage([{ type: "text", text: "Latest reply" }]),
 		timestamp: 1_767_225_600_456,
+		completedAt: 1_767_225_665_456,
 	};
 	const worker = new CompanionAgentChat();
 	const parent = new CompanionAgentChat();
@@ -873,7 +874,7 @@ it("keeps recorded send times on remote agent pages without dating legacy replie
 	expect(page.messages?.at(-1)).toMatchObject({
 		role: "assistant",
 		text: "Latest reply",
-		timestamp: latest.timestamp,
+		timestamp: latest.completedAt,
 	});
 	expect(page.before).toBeDefined();
 
