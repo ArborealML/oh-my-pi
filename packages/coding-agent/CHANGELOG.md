@@ -11,7 +11,7 @@
 - Compatible terminals can switch to an updated CLI when idle or after saving a completed batch of tool results. An open question, draft or queue delays the switch.
 - OMP Companion shows the active todo list, distinguishes steering from queued follow-ups, and displays tool targets and results. You can send and receive images in live sessions.
 - Completed tasks in Companion show elapsed time when the session recorded one start and a finish.
-- Scroll up in OMP Companion to read earlier turns. Open supported fullscreen reports, including `/usage`, and navigate them from the client.
+- Scroll up in OMP Companion to read earlier turns. Open and scroll through `/session`, `/session info` and `/usage` without switching to the terminal.
 - Attach files to prompts in OMP Companion, even when the current model only accepts text.
 - Read provider-supplied reasoning text or summaries in OMP Companion as they arrive. Redacted blocks and replay signatures stay on the host.
 - Answer questions with screenshots and diagrams in OMP Companion, including questions from terminals running in tmux. Password forms stay on the host.

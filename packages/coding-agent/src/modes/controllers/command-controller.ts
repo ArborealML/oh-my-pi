@@ -666,6 +666,8 @@ export class CommandController {
 	async handleSessionCommand(): Promise<void> {
 		const session = this.ctx.commandSession();
 		if (!session) return;
+		const companion = commandOutput.getStore() !== undefined;
+		const context = session.getContextUsage();
 		const stats = session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
@@ -694,6 +696,9 @@ export class CommandController {
 		if (!sameRuntimeIdentity(builds[builds.length - 1], running)) {
 			info += `${currentTheme().fg("dim", "Running:")} ${replaceTabs(sanitizeText(formatRuntimeIdentity(running)))}\n`;
 		}
+		if (companion && context && context.contextWindow > 0) {
+			info += `${currentTheme().fg("dim", "Context window:")} ${context.tokens.toLocaleString()} / ${context.contextWindow.toLocaleString()} tokens (${Math.round(context.percent)}%)\n`;
+		}
 		info += `\n${bold("Modes")}\n`;
 		for (const [label, value] of sessionModeRows(session)) {
 			info += `${currentTheme().fg("dim", `${label}:`)} ${replaceTabs(sanitizeText(value))}\n`;
@@ -704,7 +709,9 @@ export class CommandController {
 			info += `${currentTheme().fg("dim", "No model selected")}\n`;
 		} else {
 			const authMode = resolveProviderAuthMode(session.modelRegistry.authStorage, model.provider);
-			const credentialSource = session.modelRegistry.authStorage.keys.describe(model.provider, stats.sessionId);
+			const credentialSource = companion
+				? undefined
+				: session.modelRegistry.authStorage.keys.describe(model.provider, stats.sessionId);
 			const providerDetails = getProviderDetails({
 				model,
 				sessionId: stats.sessionId,
@@ -713,6 +720,8 @@ export class CommandController {
 				preferWebsockets: session.preferWebsockets,
 				providerSessionState: session.providerSessionState,
 			});
+			// Custom endpoint paths can contain credentials. Keep them and account details on the host.
+			if (companion) providerDetails.fields = providerDetails.fields.filter(field => field.label !== "Endpoint");
 			info += renderProviderSection(providerDetails, currentTheme());
 			if (stats.routedModels !== undefined) {
 				const routed = Object.entries(stats.routedModels)
@@ -797,7 +806,9 @@ export class CommandController {
 								? "warning"
 								: "error";
 				const statusText =
-					server.status === "error" && server.error ? `${server.status}: ${server.error}` : server.status;
+					!companion && server.status === "error" && server.error
+						? `${server.status}: ${server.error}`
+						: server.status;
 				info += `${currentTheme().fg("dim", `${server.name}:`)} ${currentTheme().fg(statusColor, statusText)} ${currentTheme().fg("dim", `(${server.fileTypes.join(", ")})`)}\n`;
 			}
 		}
@@ -816,7 +827,11 @@ export class CommandController {
 			}
 		}
 
-		this.ctx.showSessionInfo(info, session.getContextUsage());
+		if (companion) {
+			this.showCommandReport({ title: "Session info", companion, body: () => reportTextView(info.trimEnd()) });
+		} else {
+			this.ctx.showSessionInfo(info, context);
+		}
 	}
 
 	static readonly #advisorStatusGlyph: Record<string, string> = {

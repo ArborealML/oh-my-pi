@@ -10,6 +10,8 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createDashboardController } from "../../src/autoresearch/dashboard";
 import { createExperimentState } from "../../src/autoresearch/state";
+import { commandOutput } from "../../src/modes/command-output";
+import { overlayRows } from "../../src/modes/companion-overlay";
 import type { AutoresearchDashboardRuntime } from "../../src/ui/apps/autoresearch";
 import { presentFullscreen } from "../../src/ui/apps/fullscreen";
 import { GitHelp, gitHelpSheet } from "../../src/ui/apps/git";
@@ -132,6 +134,32 @@ describe("sheets Tern draws", () => {
 		ui.type(ESCAPE);
 		closed();
 	});
+
+	it.each(["/session", "/session info"])(
+		"opens %s as a scrollable Companion report without host credentials",
+		async command => {
+			await using ui = await nativeShell(mode.shell);
+			await commandOutput.run({ verify() {}, publish() {} }, () =>
+				executeBuiltinSlashCommand(command, { ctx: mode }),
+			);
+			const project = () => ui.shell.projectOverlay(320, 160)!;
+			const text = () => overlayRows(project(), value => value)!.lines.join("\n");
+			const press = (id: string, raw: string) =>
+				expect(project().dispatch({ type: "key", key: { id, raw, kind: "press" } })).toBe(true);
+			const first = text();
+			expect(first).toContain("Session info");
+			expect(first).toContain(mode.session.sessionId);
+			press("end", "\x1b[F");
+			const last = text();
+			expect(last).toContain("Tokens");
+			expect(last).not.toContain(mode.session.sessionId);
+			expect(first + last).toContain("claude-sonnet-4-5");
+			expect(first + last).not.toMatch(/Endpoint:|Source:/);
+			press("escape", "\x1b");
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(mode.shell.projectOverlay(320, 160)).toBeUndefined();
+		},
+	);
 
 	it("shows Fast and computer use together in the native /session info sheet", async () => {
 		await using ui = await nativeShell(mode.shell);
