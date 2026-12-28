@@ -27,7 +27,7 @@ import type { TodoPhase } from "../src/tools/details/todo";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../src/tools/todo";
 import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
-import { messageTexts, type TestSessionOptions, useSessionHarness } from "./helpers/agent-session-8";
+import { assistantMessage, messageTexts, type TestSessionOptions, useSessionHarness } from "./helpers/agent-session-8";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { testModel } from "./helpers/t-model-3";
 
@@ -649,6 +649,25 @@ it("resolves assigned children to current roster targets without rebinding a reu
 	expect(controls.todoAgentIdentity?.(unrelated.id, 120, "task-call")).toBeUndefined();
 });
 
+it("keeps concurrent agents in launch order without chaining older activity into the group", () => {
+	const { controls } = fixture();
+	const older = register("older", null, "parked");
+	const second = register("second", null);
+	const first = register("first", null);
+	older.createdAt = 1;
+	first.createdAt = 2;
+	second.createdAt = 3;
+	older.lastActivity = 14_999;
+	first.lastActivity = 15_000;
+	second.lastActivity = 30_000;
+	const initial = controls.snapshot().agents;
+	expect(initial.map(agent => agent.label)).toEqual(["first", "second", "older"]);
+	first.lastActivity = 31_000;
+	expect(controls.snapshot().agents).toEqual(initial);
+	older.lastActivity = 50_000;
+	expect(controls.snapshot().agents).toEqual([initial[2], initial[0], initial[1]]);
+});
+
 it("links a delayed child only to the task call in its launch record", () => {
 	const { controls } = fixture();
 	const { session, sessionManager } = harness.create();
@@ -670,6 +689,34 @@ it("links a delayed child only to the task call in its launch record", () => {
 	});
 	expect(controls.todoAgentIdentity?.(child.id, 120, "different-task")).toBeUndefined();
 	expect(controls.todoAgentIdentity?.(child.id, 120, "registered-task")).toBe(target.id);
+});
+
+it("shows Waiting only while all pending calls in the child's batch are waits", async () => {
+	const { controls } = fixture();
+	const { session } = harness.create({
+		messages: [
+			userMessage("Check progress"),
+			assistantMessage([
+				{ type: "toolCall", id: "a", name: "wait", arguments: {} },
+				{ type: "toolCall", id: "b", name: "read", arguments: {} },
+			]),
+		],
+	});
+	register("reader", session);
+	const target = controls.snapshot().agents[0]!.id;
+	const activity = async () => {
+		const source = await controls.agentChat!(target, () => {});
+		if (!("messages" in source)) throw new Error("Expected a live child transcript");
+		return source.details?.activity;
+	};
+	const pending = session.agent.state.pendingToolCalls;
+	pending.add("a");
+	pending.add("b");
+	expect(await activity()).toBe("Executing tool");
+	pending.delete("b");
+	expect(await activity()).toBe("Waiting");
+	pending.clear();
+	expect(await activity()).toBeUndefined();
 });
 
 it("reads a local child's todo-only changes without recounting its context on every poll", async () => {

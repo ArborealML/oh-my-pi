@@ -277,6 +277,7 @@ import { CompanionBridge, companionOptions } from "./companion-bridge";
 import { companionChanges } from "./companion-changes";
 import { completeCompanionSlashArgument } from "./companion-completion";
 import {
+	companionToolActivity,
 	createCompanionControls,
 	type GoalControlAction,
 	type GoalControlAdmission,
@@ -6639,8 +6640,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					if (this.#working.kind === "retry") return "Retrying";
 					if (this.session.isBashRunning) return "Running command";
 					if (this.session.isEvalRunning) return "Evaluating";
-					if (this.session.agent.state.pendingToolCalls.size) return "Executing tool";
-					return this.#working.phase;
+					return companionToolActivity(this.session) ?? this.#working.phase;
 				},
 				view: () => {
 					const { session, sessionManager } = this;

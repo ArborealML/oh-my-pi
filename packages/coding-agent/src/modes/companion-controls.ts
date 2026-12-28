@@ -250,6 +250,7 @@ const QUEUE_EDIT_BUDGET = 512 * 1024;
 
 // Reserve space for the 6 MiB image budget and worst-case JSON escaping in the 16 MiB state frame.
 const MAX_AGENTS = 512;
+const ACTIVITY_WINDOW_MS = 15_000;
 const INSPECTION_BYTES = 48 * 1024;
 const INSPECTION_ROW_BYTES = 6 * 1024;
 const REMOTE_READ_BYTES = 512 * 1024;
@@ -396,8 +397,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			const canWrite =
 				!current.guest && !mode.isShuttingDown && !current.session.isSessionTransitioning && !terminalOnly();
 			current.targets.clear();
-			for (const ref of current.registry.list()) {
-				if (!inScope(current, ref)) continue;
+			for (const ref of rosterByActivity(current)) {
 				let target = current.identities.get(ref);
 				if (!target || !sameTarget(current, target)) {
 					target = {
@@ -1176,15 +1176,30 @@ export class LiveAgentChatMessages {
 	}
 }
 
+/** Tool results can follow the assistant turn while other calls in its batch are still running. */
+export function companionToolActivity(live: AgentSession): string | undefined {
+	const { pendingToolCalls, messages } = live.agent.state;
+	if (!pendingToolCalls.size) return undefined;
+	const turn = messages.findLast(message => message.role === "assistant");
+	let waits = 0;
+	if (turn) {
+		for (const block of turn.content) {
+			if (block.type === "toolCall" && pendingToolCalls.has(block.id) && block.name === "wait") waits++;
+		}
+	}
+	return waits === pendingToolCalls.size ? "Waiting" : "Executing tool";
+}
+
 function liveAgentActivity(live: AgentSession): string | undefined {
 	if (live.isAborting) return "Stopping";
 	if (live.isCompacting) return "Compacting context";
 	if (live.isRetrying) return "Retrying";
 	if (live.isBashRunning) return "Running command";
 	if (live.isEvalRunning) return "Evaluating";
-	const { pendingToolCalls, streamMessage } = live.agent.state;
-	if (pendingToolCalls.size) return "Executing tool";
+	const tool = companionToolActivity(live);
+	if (tool) return tool;
 	if (!live.isStreaming && !live.isRunActive) return undefined;
+	const { streamMessage } = live.agent.state;
 	switch (streamMessage?.role === "assistant" ? streamMessage.content.at(-1)?.type : undefined) {
 		case "thinking":
 			return "Reasoning";
@@ -1316,6 +1331,24 @@ function sameScope(a: ScopeKey, b: ScopeKey): boolean {
 		a.epoch === b.epoch &&
 		a.guest === b.guest
 	);
+}
+
+function rosterByActivity(scope: Scope): AgentRef[] {
+	const refs = scope.registry.list().filter(ref => inScope(scope, ref));
+	refs.sort((a, b) => b.lastActivity - a.lastActivity);
+	// Anchor each group to its newest member. Pairwise "within 15s" comparisons
+	// aren't transitive, and chaining adjacent times can pull in much older work.
+	for (let start = 0; start < refs.length && start < MAX_AGENTS;) {
+		const cutoff = refs[start]!.lastActivity - ACTIVITY_WINDOW_MS;
+		let end = start + 1;
+		while (end < refs.length && refs[end]!.lastActivity >= cutoff) end++;
+		if (end > start + 1) {
+			const group = refs.slice(start, end).sort((a, b) => a.createdAt - b.createdAt || a.generation - b.generation);
+			for (let i = 0; i < group.length; i++) refs[start + i] = group[i]!;
+		}
+		start = end;
+	}
+	return refs;
 }
 
 function inScope(scope: Scope, ref: AgentRef): boolean {

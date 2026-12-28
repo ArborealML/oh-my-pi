@@ -14,6 +14,7 @@
 - Read provider-supplied reasoning text or summaries in OMP Companion as they arrive. Redacted blocks and replay signatures stay on the host.
 - Answer questions with screenshots and diagrams in OMP Companion, including questions from terminals running in tmux. Password forms stay on the host.
 - See each subagent’s own model, effort, context usage, current work and checklist in its Companion chat when available.
+- Companion lists recently active subagents first, in launch order within 15 seconds of each other. The work bar shows **Waiting** while the `wait` tool runs.
 - Search OMP settings from a paired Companion device without starting a chat. Edit server defaults or workspace overrides, check the active source and reset saved values.
 - Manage bundled extensions and supported plugin settings from a paired Companion device. Review startup failures, enable or disable modules, and roll back a managed update without replacing your configuration.
 - Review recorded file changes in Companion’s Explorer. See what a tool changed separately from other edits in the working tree.
