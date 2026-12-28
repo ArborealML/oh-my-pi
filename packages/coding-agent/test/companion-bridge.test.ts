@@ -2503,6 +2503,50 @@ it("shows empty terminal failures in subagent chat without surfacing recovered a
 	]);
 });
 
+it("keeps the masked IRC envelope intact even when its body spans history pages", async () => {
+	const connection = link(async () => {}, { mask: text => text.replaceAll("synthetic-secret", "[masked]") });
+	try {
+		const header = "<irc>\nIncoming IRC message from agent `Review`:\n\n";
+		const close = "\n</irc>";
+		const send = (body: string) =>
+			connection.session.messages.push({
+				role: "custom",
+				customType: "irc:incoming",
+				content: header + body + close,
+				display: true,
+				timestamp: 1,
+			});
+		const first = `${"é".repeat(4100)} synthetic-secret final line`;
+		send(first);
+		const expected = { role: "custom", text: header + first.replace("synthetic-secret", "[masked]") + close };
+		expect((await connection.next("state")).state.messages).toEqual([expected]);
+
+		const huge = `Start ${connection.token} ${"界".repeat(190_000)} end`;
+		send(huge);
+		connection.bridge.changed();
+		const { state } = await connection.next("state");
+		connection.send({
+			type: "history",
+			id: "first",
+			request: "irc",
+			branch: state.branch,
+			before: state.history.before,
+		});
+		const older = await connection.next("history");
+		expect(older.messages[0]).toEqual(expected);
+		const pages = [older.messages[1]!, state.messages.at(-1)!];
+		for (const page of pages) {
+			expect(page.text.startsWith(header) && page.text.endsWith(close)).toBe(true);
+			expect(Buffer.byteLength(page.text)).toBeLessThanOrEqual(512 * 1024);
+		}
+		expect(pages.map(page => page.text.slice(header.length, -close.length)).join("")).toBe(
+			huge.replace(connection.token, "[redacted]"),
+		);
+	} finally {
+		connection.close();
+	}
+});
+
 it("shows explicitly classified, masked reasoning in completed and paged transcripts", async () => {
 	const connection = link(async () => {}, { mask: text => text.replaceAll("synthetic-secret", "[masked]") });
 	try {
@@ -3515,10 +3559,48 @@ it("bounds live reasoning by bytes and block count without dropping an interleav
 		const long = content.map(block => ({ ...block, thinking: huge }));
 		connection.update({ type: "thinking_delta", contentIndex: 0, delta: huge, partial: assistantMessage(long) });
 		const second = (await connection.next("stream")).reasoning!;
-		expect(second.reduce((bytes, block) => bytes + Buffer.byteLength(block.text), 0)).toBeLessThanOrEqual(32 * 1024);
-		expect(second.every(block => Buffer.byteLength(block.text) <= 8 * 1024 && !block.text.includes("�"))).toBe(true);
+		expect(second.reduce((bytes, block) => bytes + Buffer.byteLength(block.text), 0)).toBeLessThanOrEqual(512 * 1024);
+		expect(second.every(block => block.text === huge.replace(connection.token, "[redacted]"))).toBe(true);
 		expect(second.filter(block => block.active)).toEqual([second[0]!]);
 		expect(JSON.stringify(second)).not.toContain(connection.token);
+	} finally {
+		connection.close();
+	}
+});
+
+it("streams the latest reasoning and pages the complete masked block without making it Markdown", async () => {
+	const connection = link(async () => {});
+	try {
+		await connection.next("state");
+		const start = `Start ${connection.token} ${"é".repeat(140_000)}`;
+		const end = `${"界".repeat(95_000)} last line`;
+		const message = (thinking: string) =>
+			assistantMessage([{ type: "thinking", thinking, summary: false, thinkingSignature: "not for display" }]);
+		connection.update({ type: "thinking_delta", contentIndex: 0, delta: start, partial: message(start) });
+		const masked = start.replace(connection.token, "[redacted]");
+		expect((await connection.next("stream")).reasoning?.[0]?.text).toBe(masked);
+		const final = message(start + end);
+		connection.update({ type: "thinking_delta", contentIndex: 0, delta: end, partial: final });
+		const live = (await connection.next("stream")).reasoning![0]!;
+		expect(live.text.endsWith(end)).toBe(true);
+		expect(Buffer.byteLength(live.text)).toBeLessThanOrEqual(512 * 1024);
+
+		connection.session.partial = null;
+		connection.session.messages.push(final);
+		connection.bridge.onSessionEvent({ type: "message_end", message: final });
+		const { state } = await connection.next("state");
+		connection.send({
+			type: "history",
+			id: "first",
+			request: "long",
+			branch: state.branch,
+			before: state.history.before,
+		});
+		const older = await connection.next("history");
+		const rows = [...older.messages, ...state.messages.slice(1)];
+		expect(rows.every(row => row.role === "reasoning" && row.text === "")).toBe(true);
+		expect(rows.map(row => row.reasoningText).join("")).toBe(masked + end);
+		expect(older.history.before).toEqual([0, 0]);
 	} finally {
 		connection.close();
 	}

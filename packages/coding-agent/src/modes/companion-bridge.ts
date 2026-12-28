@@ -1894,22 +1894,23 @@ export class CompanionBridge {
 		const activePart = content[activeIndex];
 		let active: ReasoningBlock | undefined;
 		if (displayableThinking(activePart)) {
-			const text = boundedText(activePart.thinking, MESSAGE_BYTES, mask);
+			const text = boundedStream(this.#transcript.chatText(activePart.thinking, mask));
 			if (text) active = { id: this.#reasoningId(activeIndex), text, summary: activePart.summary, active: true };
 		}
 		if (activeOnly) return active ? [active] : undefined;
 		// Keep room for the active block even if the provider streams items out of order.
 		const max = MAX_REASONING_BLOCKS - (active ? 1 : 0);
-		let remaining = STREAM_BYTES - (active ? Buffer.byteLength(active.text) : 0);
+		let remaining = CHAT_PAGE_BYTES - (active ? Buffer.byteLength(active.text) : 0);
 		let blocks: ReasoningBlock[] | undefined;
 		let newer = 0;
 		for (let index = content.length - 1; index >= 0 && remaining > 0 && (blocks?.length ?? 0) < max; index--) {
 			if (index === activeIndex) continue;
 			const part = content[index];
 			if (!displayableThinking(part)) continue;
-			const text = boundedText(part.thinking, Math.min(MESSAGE_BYTES, remaining), mask);
+			const text = boundedStream(this.#transcript.chatText(part.thinking, mask));
 			if (!text) continue;
 			remaining -= Buffer.byteLength(text);
+			if (remaining < 0) break;
 			(blocks ??= []).push({ id: this.#reasoningId(index), text, summary: part.summary, active: false });
 			if (active && index > activeIndex) newer++;
 		}
@@ -2624,7 +2625,10 @@ class TranscriptProjection {
 							yield* this.#legacyLog(message.content);
 					} else {
 						yield* this.#images(message.content);
-						yield { role: "custom", text: this.#content(message.content) };
+						// Display messages can contain a whole Markdown envelope. Cutting
+						// them like tool output loses the closing tag and the card.
+						const incoming = message.role === "custom" && message.customType === "irc:incoming";
+						yield* this.#chatRows("custom", this.chatText(message.content), incoming);
 					}
 				}
 				break;
@@ -2713,8 +2717,7 @@ class TranscriptProjection {
 					if (part.type === "toolCall" && !preview) row = this.#toolCall(part);
 					else if (part.type === "image" && !this.agent && !preview) row = { image: part };
 					else if (displayableThinking(part)) {
-						const reasoningText = boundedText(part.thinking, MESSAGE_BYTES, mask, this.beforeParentMask);
-						// Do not use text: older clients scan that field for Markdown and files.
+						const reasoningText = this.chatText(part.thinking, mask);
 						if (reasoningText)
 							row = { role: part.summary ? "reasoningSummary" : "reasoning", text: "", reasoningText };
 					}
@@ -2725,7 +2728,11 @@ class TranscriptProjection {
 				yield* this.#chatRows("assistant", flushText());
 				textEnd = 0;
 			}
-			if (row) yield row;
+			if (row && "reasoningText" in row && row.reasoningText && row.role !== "providerApproval") {
+				// Keep every page out of the Markdown field scanned by older clients.
+				for (const reasoningText of this.#pages(row.reasoningText))
+					yield { role: row.role, text: "", reasoningText };
+			} else if (row) yield row;
 			tail = false;
 		}
 		if (textEnd) yield* this.#chatRows("assistant", flushText());
@@ -2864,21 +2871,43 @@ class TranscriptProjection {
 		return raw ? mask(raw) : "";
 	}
 
-	*#chatRows(role: "assistant" | "user", text: string): IterableIterator<Message> {
-		// Give normal replies one intact Markdown row. A reply larger than an entire
-		// snapshot uses the same reverse row cursor as parallel tool calls.
+	*#chatRows(role: "assistant" | "user" | "custom", text: string, incoming = false): IterableIterator<Message> {
+		for (const page of this.#pages(text, incoming)) yield { role, text: page };
+	}
+
+	// Page only after masking. A worker must not split a secret before its parent can mask it.
+	*#pages(text: string, incoming = false): IterableIterator<string> {
 		let bytes = Buffer.byteLength(text);
-		if (this.beforeParentMask && bytes > CHAT_PAGE_BYTES) {
-			yield { role, text: ELLIPSIS };
+		if (bytes <= CHAT_PAGE_BYTES) {
+			yield text;
 			return;
 		}
-		while (bytes > CHAT_PAGE_BYTES) {
-			const tail = truncateTailBytes(text, CHAT_PAGE_BYTES);
-			yield { role, text: tail.text };
+		if (this.beforeParentMask) {
+			yield ELLIPSIS;
+			return;
+		}
+		// Repeat the masked sender line so each page is independently foldable.
+		let prefix = "";
+		let suffix = "";
+		let limit = CHAT_PAGE_BYTES;
+		if (incoming && text.startsWith("<irc>\n") && text.endsWith("\n</irc>")) {
+			const end = text.indexOf("\n\n");
+			if (end > 0 && end < MESSAGE_BYTES) {
+				prefix = text.slice(0, end + 2);
+				suffix = "\n</irc>";
+				const overhead = Buffer.byteLength(prefix) + suffix.length;
+				text = text.slice(prefix.length, -suffix.length);
+				limit -= overhead;
+				bytes -= overhead;
+			}
+		}
+		while (bytes > limit) {
+			const tail = truncateTailBytes(text, limit);
+			yield prefix + tail.text + suffix;
 			text = text.slice(0, text.length - tail.text.length);
 			bytes -= tail.bytes;
 		}
-		yield { role, text };
+		yield prefix + text + suffix;
 	}
 
 	#content(content: string | readonly { type: string; text?: string }[], bytes = MESSAGE_BYTES): string {
@@ -2914,7 +2943,7 @@ function displayableThinking(
 		!part.narration &&
 		(part.summary === true || part.summary === false) &&
 		typeof part.thinking === "string" &&
-		part.thinking.length <= MASK_INPUT_CHARS &&
+		part.thinking.length <= FRAME_BYTES &&
 		!isReasoningPlaceholder(part.thinking)
 	);
 }
