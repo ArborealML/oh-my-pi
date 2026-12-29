@@ -2598,7 +2598,9 @@ export class CompanionAgentChat {
 								: undefined,
 					},
 				};
-				if (role === "assistant" && isRecordedAssistantTimestamp(timestamp)) row.timestamp = timestamp;
+				if ((role === "assistant" || role === "user" || role === "toolResult") && isRecordedTimestamp(timestamp)) {
+					row.timestamp = timestamp;
+				}
 				return row;
 			}),
 			stream: page.stream === undefined ? undefined : bound(page.stream, true),
@@ -2695,7 +2697,7 @@ function* remoteProviderRows(
 	}
 }
 
-function isRecordedAssistantTimestamp(value: unknown): value is number {
+function isRecordedTimestamp(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
@@ -2735,11 +2737,13 @@ class TranscriptProjection {
 			// message_end time, with the provider time for older journals.
 			const timestamp =
 				message.role === "assistant"
-					? isRecordedAssistantTimestamp(message.completedAt)
+					? isRecordedTimestamp(message.completedAt)
 						? message.completedAt
 						: message.timestamp
-					: undefined;
-			const hasTimestamp = isRecordedAssistantTimestamp(timestamp);
+					: message.role === "user" || message.role === "toolResult"
+						? message.timestamp
+						: undefined;
+			const hasTimestamp = isRecordedTimestamp(timestamp);
 			let offset = 0;
 			for (const row of this.#project(source, i, i < unsettled)) {
 				if (i === end - 1 && offset < skip) {
@@ -2762,7 +2766,12 @@ class TranscriptProjection {
 					before = [i + 1, rowOffset];
 					break outer;
 				}
-				if (hasTimestamp && (item.role === "assistant" || item.role === "image")) {
+				// Only assistant images have reply footers. Tool and prompt images
+				// must not inherit the timestamp used to measure a work block.
+				if (
+					hasTimestamp &&
+					(item.role === message.role || (message.role === "assistant" && item.role === "image"))
+				) {
 					item.timestamp = timestamp;
 				}
 				messages.push(item);

@@ -1549,7 +1549,12 @@ it("pages an agent chat without resending its transcript on stream updates", asy
 			{ role: "compaction", text: "Compacted · 19373 → ~4404 tokens" },
 			{ role: "assistant", text: "**Visible Markdown** [hidden] [redacted]", timestamp: 1 },
 			{ role: "toolCall", text: "read", tool: { id: toolId, name: "read" } },
-			{ role: "toolResult", text: "Result [hidden]", tool: { id: toolId, name: "read", failed: true } },
+			{
+				role: "toolResult",
+				text: "Result [hidden]",
+				timestamp: 207,
+				tool: { id: toolId, name: "read", failed: true },
+			},
 		]);
 		expect(JSON.stringify(latest)).not.toMatch(/private (?:live )?(?:reasoning|summary|signature|arguments)/);
 		expect(latest.before).toBeDefined();
@@ -2475,9 +2480,9 @@ it("projects image bytes in their own rows without leaking tool metadata or priv
 			assistantMessage([{ type: "text", text: "Preview" }, pixel, { type: "text", text: "Done" }]),
 		);
 		expect((await connection.next("state")).state.messages).toEqual([
-			{ role: "user", text: "Look" },
+			{ role: "user", text: "Look", timestamp: 1 },
 			{ role: "image", text: `data:image/png;base64,${pixel.data}` },
-			{ role: "toolResult", text: "Here are two images", tool: { id: "read-id", name: "read" } },
+			{ role: "toolResult", text: "Here are two images", timestamp: 5, tool: { id: "read-id", name: "read" } },
 			{ role: "image", text: `data:image/gif;base64,${gif.data}` },
 			{ role: "image", text: `data:image/png;base64,${pixel.data}` },
 			{ role: "assistant", text: "Preview", timestamp: 1 },
@@ -2499,8 +2504,8 @@ it("uses a separate six MiB snapshot budget for newest complete images without d
 		);
 		const { state } = await connection.next("state");
 		expect(state.messages).toEqual([
-			{ role: "user", text: "Old caption" },
-			{ role: "user", text: "New caption" },
+			{ role: "user", text: "Old caption", timestamp: 1 },
+			{ role: "user", text: "New caption", timestamp: 2 },
 			{ role: "image", text: `data:image/png;base64,${newer.data}` },
 		]);
 	} finally {
@@ -3092,10 +3097,10 @@ it("shows empty terminal failures in subagent chat without surfacing recovered a
 		},
 	);
 	expect(final.messages).toEqual([
-		{ role: "user", text: "Question" },
-		{ role: "user", text: "Focus on the detail" },
+		{ role: "user", text: "Question", timestamp: 1 },
+		{ role: "user", text: "Focus on the detail", timestamp: 2 },
 		{ role: "assistant", text: "Recovered answer", timestamp: 1 },
-		{ role: "user", text: "Another question" },
+		{ role: "user", text: "Another question", timestamp: 2 },
 		{ role: "assistantError", text: "The assistant could not finish the reply." },
 	]);
 });
@@ -3442,9 +3447,14 @@ it("pairs parallel calls in transcript order without serializing their payloads 
 				tool: { id: "bash-id", name: "bash", target: "pwd", intent: "Show working directory" },
 			},
 			{ role: "toolCall", text: "search", tool: { id: "", name: "search", target: search } },
-			{ role: "toolResult", text: "Failed: [redacted]", tool: { id: "bash-id", name: "bash", failed: true } },
-			{ role: "toolResult", text: "/repo/a", tool: { id: "read-id", name: "read" } },
-			{ role: "toolResult", text: "", tool: { id: "", name: "search" } },
+			{
+				role: "toolResult",
+				text: "Failed: [redacted]",
+				timestamp: 2,
+				tool: { id: "bash-id", name: "bash", failed: true },
+			},
+			{ role: "toolResult", text: "/repo/a", timestamp: 2, tool: { id: "read-id", name: "read" } },
+			{ role: "toolResult", text: "", timestamp: 2, tool: { id: "", name: "search" } },
 		]);
 	} finally {
 		connection.close();
@@ -3486,7 +3496,9 @@ it("mirrors human steering but not synthetic or agent steering", async () => {
 			{ role: "user", content: "agent steering text", timestamp: 2, steering: true, attribution: "agent" },
 			{ role: "user", content: "synthetic steering text", timestamp: 3, synthetic: true },
 		);
-		expect((await connection.next("state")).state.messages).toEqual([{ role: "user", text: "human steering text" }]);
+		expect((await connection.next("state")).state.messages).toEqual([
+			{ role: "user", text: "human steering text", timestamp: 1 },
+		]);
 	} finally {
 		connection.close();
 	}
@@ -3518,7 +3530,9 @@ it("clears outgoing reasoning without replacing the archived transcript or reviv
 		expect(connection.received.filter(frame => frame.type === "state" && frame.state.session.id === "first")).toEqual(
 			[
 				expect.objectContaining({
-					state: expect.objectContaining({ messages: [{ role: "user", text: "outgoing transcript" }] }),
+					state: expect.objectContaining({
+						messages: [{ role: "user", text: "outgoing transcript", timestamp: 1 }],
+					}),
 				}),
 			],
 		);
