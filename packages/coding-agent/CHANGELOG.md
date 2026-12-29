@@ -47,6 +47,7 @@
 
 ### Fixed
 
+- Fixed split cloning in Arbalest incorrectly reporting a changed session when a read split a Unicode escape in saved history.
 - Long IRC messages stay in their cards in OMP Companion. Scroll up after a turn finishes to read provider-supplied reasoning that spans multiple pages.
 - OMP Companion shows when an assistant or subagent cannot finish a reply, even if the failure leaves no reply text.
 - OMP Companion no longer cuts off long prompts and replies at 8 KiB when a turn finishes. Scroll up to read earlier parts of a reply that spans multiple pages.

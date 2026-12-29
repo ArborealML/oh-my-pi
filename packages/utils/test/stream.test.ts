@@ -92,6 +92,20 @@ it.each([
 	expect(await collect(readJsonl(streamOf(chunks)))).toEqual(expected);
 });
 
+it("waits for the whole record when a chunk ends inside a Unicode escape or number", async () => {
+	for (const start of [['{"id":1}\n'], ['{"id":', "1}\n"]]) {
+		const prefix = start.pop()!;
+		const chunks = [...start, `${prefix}{"summary":"\\u`, '03bb"}\n12', "34\n"];
+		expect(await collect(readJsonl(streamOf(chunks)))).toEqual([{ id: 1 }, { summary: "λ" }, 1234]);
+	}
+});
+
+it("still rejects invalid escapes and unfinished records at a line boundary", async () => {
+	for (const tail of ["xxxx", "0\n"]) {
+		await expect(collect(readJsonl(streamOf(['{}\n{"summary":"\\u', `${tail}"}\n`])))).rejects.toThrow();
+	}
+});
+
 describe("ConcatSink", () => {
 	const text = (sink: ConcatSink) => decoder.decode(sink.flush());
 	const LARGE = 4 * 1024 * 1024;

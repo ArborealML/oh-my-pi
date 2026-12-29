@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `readJsonl` now waits for a complete line when a read ends in the middle of a Unicode escape or number.
+
 ## [19.8.1] - 2026-12-18
 
 ### Fixed

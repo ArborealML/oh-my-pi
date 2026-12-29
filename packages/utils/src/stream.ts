@@ -224,46 +224,21 @@ export class ConcatSink {
 		return text;
 	}
 	*pullJSONL<T>(chunk: Uint8Array, beg: number, end: number) {
-		const newline = chunk.indexOf(LF, beg);
-		if (newline === -1 || newline >= end) {
-			if (this.isEmpty) this.reset(chunk.subarray(beg, end));
-			else this.append(chunk.subarray(beg, end));
+		// parseChunk can report a syntax error on an unfinished Unicode escape,
+		// or commit a partial number. Only EOF or LF closes a JSONL record.
+		const boundary = end > beg ? chunk.lastIndexOf(LF, end - 1) + 1 : 0;
+		if (boundary <= beg) {
+			this.append(chunk.subarray(beg, end));
 			return;
 		}
 
-		if (this.isEmpty) {
-			const { values, error, read, done } = Bun.JSONL.parseChunk(chunk, beg, end);
-			if (values.length > 0) {
-				yield* values as T[];
-			}
-			if (error) throw error;
-			if (done) return;
-			this.reset(chunk.subarray(read, end));
-			return;
-		}
-
-		const offset = this.#length;
-		const n = end - beg;
-		const total = offset + n;
-		const space = this.#ensureCapacity(total);
-		space.set(chunk.subarray(beg, end), offset);
-		this.#length = total;
-
-		const { values, error, read, done } = Bun.JSONL.parseChunk(space, 0, total);
-		if (values.length > 0) {
-			yield* values as T[];
-		}
+		const complete = chunk.subarray(beg, boundary);
+		if (!this.isEmpty) this.append(complete);
+		const { values, error, done } = Bun.JSONL.parseChunk(this.flush() ?? complete);
+		if (values.length > 0) yield* values as T[];
 		if (error) throw error;
-		if (done) {
-			this.#length = 0;
-		} else {
-			const rem = total - read;
-			if (rem < total) {
-				space.copyWithin(0, read, total);
-			}
-			this.#length = rem;
-		}
-		this.#releaseCapacity();
+		if (!done) throw new SyntaxError("Incomplete JSONL record");
+		this.reset(chunk.subarray(boundary, end));
 	}
 }
 
