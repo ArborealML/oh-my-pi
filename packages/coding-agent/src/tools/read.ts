@@ -44,6 +44,7 @@ import { isMarkdownPath } from "../utils/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import readSourcesDoc from "../prompts/tools/read-sources.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
+import { tuningAdvisor } from "../session/companion-tuning";
 import { McpResourceNotFoundError } from "../internal-urls/mcp-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
 import {
@@ -2030,6 +2031,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}): Promise<{ content: Array<TextContent | ImageContent>; details: ReadToolDetails; sourcePath: string }> {
 		const { readPath, absolutePath, mimeType, imageMetadata, fileSize, imageKind, question, questionPath, signal } =
 			options;
+		const protectedTuning = tuningAdvisor() !== undefined;
+		if (question && protectedTuning) {
+			throw new ToolError("Image questions cannot use a separate model in a protected tuning session.");
+		}
 		if (!question && !(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
 			const outputMime = imageMetadata?.mimeType ?? mimeType;
 			const imageQuestionPath = questionPath ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
@@ -2048,7 +2053,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						: "- Alpha: unknown",
 			];
 			// Under `images.questionRouting: active` a text-only active model cannot answer `?q=` either.
-			if (cfgImagesQuestionRouting.get(this.session.settings) !== "active") {
+			if (!protectedTuning && cfgImagesQuestionRouting.get(this.session.settings) !== "active") {
 				metadataLines.push(
 					"",
 					`To analyze the image, read \`${imageQuestionPath}?q=<question>\` — the question is answered by a vision model and returned as text.`,

@@ -244,6 +244,8 @@ import {
 	type Prewalk,
 } from "./session/agent-session";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
+import { tuningAdvisor } from "./session/companion-tuning";
+import { assertTuningModel } from "./session/companion-tuning-guards";
 import { isLegacyImageDescription } from "./session/queued-messages";
 import type { AdvisorToolFactory } from "./session/session-advisors";
 import {
@@ -2148,6 +2150,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 }
 
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
+	const lockedAdvisor = tuningAdvisor();
 	if (
 		(options.systemPromptTemplate !== undefined || options.promptFiles?.systemPromptTemplateFile !== undefined) &&
 		(options.customSystemPrompt !== undefined || options.promptFiles?.systemPromptFile !== undefined)
@@ -4875,7 +4878,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),
 				getTodoPhases: () => session.getTodoPhases(),
-				commitTodoPhases: phases => session.commitTodoPhases(phases),
+				commitTodoPhases: lockedAdvisor ? undefined : phases => session.commitTodoPhases(phases),
 				// `pi_grep` carries its own context width and match cap, which the
 				// shared grep instance fixed at construction cannot express. Gated on
 				// the grant: the factory builds a fresh tool and `executeTool` prefers
@@ -4887,8 +4890,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// live access mode: Agent.state.tools commits only after prompt rebuilding,
 				// while this predicate revokes before the await and rolls back on failure.
 				allowDirectFileMutation: () =>
-					(editWasGranted && toolSession.isToolActive?.("edit") === true) ||
-					(toolSession.isToolActive?.("write") === true && toolRegistry.has("write")),
+					!lockedAdvisor &&
+					((editWasGranted && toolSession.isToolActive?.("edit") === true) ||
+						(toolSession.isToolActive?.("write") === true && toolRegistry.has("write"))),
 			});
 		};
 
@@ -5698,6 +5702,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// sessions in one process each keep their own policy.
 		const secretWireNumbers = new SecretWireNumbers();
 		const settingsAwareStreamFn: StreamFn = (streamModel, context, streamOptions) => {
+			if (lockedAdvisor) assertTuningModel(lockedAdvisor, streamModel);
 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
 			}

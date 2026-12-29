@@ -129,6 +129,11 @@ import {
 	type SessionInfo,
 } from "./session/session-listing";
 import { ownershipRoot } from "./session/companion-ownership";
+import { tuningAdvisor } from "./session/companion-tuning";
+import { assertTuningModel, findTuningModel, TUNING_TOOL_NAMES } from "./session/companion-tuning-guards";
+import { cfgEditAutoRepairEnabled, cfgEditRecoverInlineEdits } from "./edit/settings";
+import { cfgBashDirenv } from "./exec/settings";
+import { cfgSttEnabled } from "./stt/settings";
 import type { SessionEntry } from "./session/session-entries";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
@@ -162,6 +167,7 @@ import {
 	cfgAutocompleteMaxVisible,
 	cfgAutoResume,
 	cfgColorBlindMode,
+	cfgComposerPredictions,
 	cfgComposerShape,
 	cfgImagesNoAutoResize,
 	cfgMotionResolved,
@@ -186,7 +192,9 @@ import {
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgHideThinkingBlock,
+	cfgImagesDescribeForTextModels,
 	cfgOmitThinking,
+	cfgPrewalkAuto,
 	cfgPrewalkEnabled,
 	cfgPrewalkInto,
 	cfgSessionMaxCost,
@@ -197,7 +205,12 @@ import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModel
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
-import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
+import {
+	cfgCompactionEnabled,
+	cfgCompactionIdleEnabled,
+	cfgCompactionMidTurnEnabled,
+	cfgWorkspaceAdditionalDirectories,
+} from "./session/context-settings";
 import { ensureTheme, getTerminalAppearance, initTheme, stopThemeWatcher } from "./ui/theme/service";
 
 type RunAcpMode = (createSession: AcpSessionFactory) => Promise<never>;
@@ -781,6 +794,7 @@ async function runInteractiveMode(
 	managed?: RunRootCommandDependencies["companionLaunch"],
 ): Promise<void> {
 	const approvedStart = managed?.resumed === false ? managed.approvedStart : undefined;
+	const protectedTuning = tuningAdvisor() !== undefined;
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
 	// Interactive-only graph boundary; login dialogs and overlays load on first real use.
@@ -810,7 +824,7 @@ async function runInteractiveMode(
 		// forced, or the startup splash needs its renderer.
 		const storedSetupVersion = cfgSetupVersion.get(settings);
 		const setupWizard: typeof SetupWizardModule | undefined =
-			forceSetupWizard || storedSetupVersion < CURRENT_SETUP_VERSION || showStartupSplash
+			!protectedTuning && (forceSetupWizard || storedSetupVersion < CURRENT_SETUP_VERSION || showStartupSplash)
 				? await import("./modes/setup")
 				: undefined;
 		const setupOptions = {
@@ -832,12 +846,11 @@ async function runInteractiveMode(
 		) {
 			await setupWizard.markSetupWizardComplete(settings);
 		}
-		const playStartupSplash = showStartupSplash && setupScenes.length === 0;
-		const offersStartupWorktree = !managed && !resuming && joinLink === undefined;
-		const foreignConfigTools = await pendingForeignConfigMigration([
-			settings.getGlobalSettings(),
-			settings.getProjectSettings(),
-		]);
+		const playStartupSplash = !!setupWizard && showStartupSplash && setupScenes.length === 0;
+		const offersStartupWorktree = !protectedTuning && !managed && !resuming && joinLink === undefined;
+		const foreignConfigTools = protectedTuning
+			? []
+			: await pendingForeignConfigMigration([settings.getGlobalSettings(), settings.getProjectSettings()]);
 
 		// The terminal going away ends the session. When this process has lost
 		// its parent (the shell or terminal host exited and it was reparented)
@@ -860,7 +873,7 @@ async function runInteractiveMode(
 			mode.init({
 				suppressWelcomeIntro: resuming || setupScenes.length > 0 || playStartupSplash,
 				clearInitialTerminalHistory: true,
-				autoStartCollab: joinLink === undefined,
+				autoStartCollab: !protectedTuning && joinLink === undefined,
 				companion,
 				companionReady: managed && (() => managed.ready(session.sessionManager)),
 				companionManaged: managed && (() => managed.matches(session.sessionManager)),
@@ -918,7 +931,7 @@ async function runInteractiveMode(
 		}
 
 		// `omp join <link>` dispatches like a typed `/join`, keeping collab guards and errors in one place.
-		if (joinLink !== undefined) {
+		if (!protectedTuning && joinLink !== undefined) {
 			const { executeBuiltinSlashCommand } = await import("./slash-commands/builtin-registry");
 			await executeBuiltinSlashCommand(`/join ${joinLink}`, { ctx: mode });
 			// Join failure returns to the local session; success still needs the controller observing its restoration.
@@ -1908,6 +1921,7 @@ export async function runRootCommand(
 		}
 
 		const notifs: (InteractiveModeNotify | null)[] = [];
+		const lockedAdvisor = tuningAdvisor();
 
 		if (parsedArgs.version) {
 			writeStartupNotice(parsedArgs, `${VERSION}\n`);
@@ -1933,7 +1947,7 @@ export async function runRootCommand(
 		}
 		// A pending invalid `--mode` leaves `mode` unset: the post-extension recheck reports it first.
 		if (parsedArgs.invalidFlagValues.length === 0) rejectNoUiWithoutRpc(parsedArgs);
-		if (!parsedArgs.help && !isBunTestRuntime()) {
+		if (!lockedAdvisor && !parsedArgs.help && !isBunTestRuntime()) {
 			syncRelayInstallsOnStartup();
 			// Sessions answer `omp debug <action> <pid>`; one-shot subcommands never advertise it.
 			registerDebugSignal();
@@ -1943,13 +1957,15 @@ export async function runRootCommand(
 		const rpcInput = isRpcMode(mode) ? claimRpcInput() : undefined;
 
 		const home = os.homedir();
-		const pluginPreloadPromise = parsedArgs.pluginDirs?.length
-			? logger.time("injectPluginDirRoots", injectPluginDirRoots, home, parsedArgs.pluginDirs, getProjectDir())
-			: logger.time("preloadPluginRoots", preloadPluginRoots, home, getProjectDir());
+		const pluginPreloadPromise = lockedAdvisor
+			? Promise.resolve()
+			: parsedArgs.pluginDirs?.length
+				? logger.time("injectPluginDirRoots", injectPluginDirRoots, home, parsedArgs.pluginDirs, getProjectDir())
+				: logger.time("preloadPluginRoots", preloadPluginRoots, home, getProjectDir());
 		pluginPreloadPromise.catch(() => {});
 
 		// Trusted files load as exact module paths, never as package roots with implicitly discovered siblings.
-		if (!parsedArgs.trustedExtensions?.length) {
+		if (!lockedAdvisor && !parsedArgs.trustedExtensions?.length) {
 			// CLI extension packages expose their sub-trees to discovery; explicit roots stay
 			// authorized under `--no-extensions`.
 			injectOmpExtensionCliRoots(
@@ -1974,6 +1990,8 @@ export async function runRootCommand(
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
 		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
+		if (lockedAdvisor && !isInteractive)
+			throw new Error("A protected tuning session requires an interactive terminal.");
 		const companion = isInteractive ? (deps.companionLaunch?.bridge ?? interactiveCompanion(notifs)) : undefined;
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
@@ -2075,6 +2093,26 @@ export async function runRootCommand(
 		if (parsedArgs.maxFps !== undefined) cfgTuiMaxFps.override(settingsInstance, parsedArgs.maxFps);
 		if (parsedArgs.onlyMcp !== undefined) cfgMcpAllowedServers.override(settingsInstance, parsedArgs.onlyMcp);
 		if (parsedArgs.motion !== undefined) cfgTuiMotion.override(settingsInstance, parsedArgs.motion);
+		if (lockedAdvisor) {
+			// Only the approved root is in scope, including after a live config reload.
+			cfgWorkspaceAdditionalDirectories.override(settingsInstance, []);
+			cfgNoJudge.override(settingsInstance, true);
+			cfgNoSpotlight.override(settingsInstance, true);
+			cfgAdvisorEnabled.override(settingsInstance, false);
+			cfgGoalEnabled.override(settingsInstance, false);
+			cfgPlanEnabled.override(settingsInstance, false);
+			cfgPrewalkAuto.override(settingsInstance, "off");
+			cfgCompactionEnabled.override(settingsInstance, false);
+			cfgCompactionIdleEnabled.override(settingsInstance, false);
+			cfgCompactionMidTurnEnabled.override(settingsInstance, false);
+			cfgImagesDescribeForTextModels.override(settingsInstance, false);
+			cfgEditAutoRepairEnabled.override(settingsInstance, false);
+			cfgEditRecoverInlineEdits.override(settingsInstance, false);
+			cfgToolsApprovalMode.override(settingsInstance, "always-ask");
+			cfgBashDirenv.override(settingsInstance, "off");
+			cfgComposerPredictions.override(settingsInstance, false);
+			cfgSttEnabled.override(settingsInstance, false);
+		}
 
 		const symbolPreset = cfgSymbolPreset.get(settingsInstance);
 		const colorBlindMode = cfgColorBlindMode.get(settingsInstance);
@@ -2102,7 +2140,7 @@ export async function runRootCommand(
 		let hydrateLaunchModelCaches = modelRegistry.createStartupModelCacheHydrator();
 		// ACP's settings-derived scope belongs to each session/new workspace.
 		const resolveStartupScopedModels = () =>
-			mode === "acp" && parsedArgs.models === undefined
+			lockedAdvisor || (mode === "acp" && parsedArgs.models === undefined)
 				? Promise.resolve([])
 				: resolveScopedModels(parsedArgs, modelRegistry, settingsInstance, hydrateLaunchModelCaches);
 		let scopedModels = await logger.time("resolveModelScope", resolveStartupScopedModels);
@@ -2307,7 +2345,43 @@ export async function runRootCommand(
 				"SQLite lock protection is unavailable with this Bun build: reading omp's own databases from inside omp (e.g. `grep -r ~/.omp`, `cp ~/.omp/agent/agent.db`) can corrupt them. Avoid it, and report this with your Bun version (#15586).",
 			);
 		}
-		const buildStartupSessionOptions = async (manager: SessionManager | undefined) => {
+		const buildStartupSessionOptions = async (
+			manager: SessionManager | undefined,
+		): Promise<CreateAgentSessionOptions> => {
+			if (lockedAdvisor) {
+				if (!manager) throw new Error("The protected tuning session has no authorized journal.");
+				await hydrateLaunchModelCaches(new Set([lockedAdvisor.provider]));
+				const model = findTuningModel(lockedAdvisor, modelRegistry);
+				return {
+					cwd: manager.getCwd(),
+					sessionManager: manager,
+					settings: settingsInstance,
+					authStorage,
+					modelRegistry,
+					model,
+					scopedModels: [{ model }],
+					assertDispatchModel: candidate => assertTuningModel(lockedAdvisor, candidate),
+					allowSessionModelFallback: false,
+					disableModelFallback: true,
+					disableServerSideFallback: true,
+					disableExtensionDiscovery: true,
+					restrictToolNames: true,
+					toolNames: TUNING_TOOL_NAMES.slice(),
+					enableMCP: false,
+					enableLsp: false,
+					noContextFiles: true,
+					skills: [],
+					rules: [],
+					slashCommands: [],
+					promptTemplates: [],
+					cacheWarming: "off",
+					deferHintCompression: true,
+					deferInteractiveStartupWork: true,
+					hasUI: true,
+					tuiTranscript: true,
+					backgroundLifecycle: "interactive",
+				};
+			}
 			const preset = startupSessionModelPreset(settingsInstance, manager?.getModelPreset(), parsedArgs.preset);
 			if (!sameSessionModelPreset(preset, settingsInstance.sessionModelPreset)) {
 				settingsInstance.setSessionModelPreset(preset);
@@ -2410,7 +2484,7 @@ export async function runRootCommand(
 
 		// Extension flags resolve before the session exists, so a bad `@file` leaves no junk session and
 		// `@file` classification is extension-aware; the result is reused via `preloadedExtensions`.
-		if (isInteractive && !parsedArgs.trustedExtensions?.length) {
+		if (!lockedAdvisor && isInteractive && !parsedArgs.trustedExtensions?.length) {
 			// Top-level only: subagents, `/tan` forks, and worker threads never inherit the bridge.
 			startupTopLevelExtensions = sessionOptions.topLevelExtensions = [
 				...(sessionOptions.topLevelExtensions ?? []),
@@ -2427,11 +2501,12 @@ export async function runRootCommand(
 			parsedArgs.unrecognizedFlags.length === 0 &&
 			!parsedArgs.tools?.length &&
 			!(resuming || parsedArgs.restore);
-		const extensionsResult = parsedArgs.trustedExtensions?.length
-			? { ...(await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus)), deferredPaths: [] }
-			: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus, {
-					deferStartupSafe: deferStartupSafeExtensions,
-				});
+		const extensionsResult =
+			!lockedAdvisor && parsedArgs.trustedExtensions?.length
+				? { ...(await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus)), deferredPaths: [] }
+				: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus, {
+						deferStartupSafe: deferStartupSafeExtensions,
+					});
 		const extensionFlagSink: ExtensionFlagSink = {
 			getFlags: () => aggregateExtensionFlags(extensionsResult.extensions),
 			setFlagValue: (name, value) => {
@@ -2589,7 +2664,8 @@ export async function runRootCommand(
 			startDeferredInteractiveWork,
 		} = createdSession;
 		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
-		if (isInteractive || isRpcMode(mode)) {
+		if (lockedAdvisor) assertTuningModel(lockedAdvisor, session.model);
+		else if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 		}
 		if (!isInteractive) session.validateRetryFallbackChains();
@@ -2646,7 +2722,7 @@ export async function runRootCommand(
 			authStorage.keys.setRuntime(session.model.provider, parsedArgs.apiKey);
 		}
 
-		const configuredScope = parsedArgs.models ?? cfgEnabledModels.get(settingsInstance);
+		const configuredScope = lockedAdvisor ? [] : (parsedArgs.models ?? cfgEnabledModels.get(settingsInstance));
 		// Extension providers registered inside createSession: pick their models up before the first frame (#6694).
 		if (configuredScope.length > 0) {
 			const rebuilt = await logger.time(
@@ -2811,7 +2887,7 @@ export async function runRootCommand(
 					initialImages,
 					initialCommandStart,
 					parsedArgs.join,
-					startDeferredStartupWork,
+					lockedAdvisor ? undefined : startDeferredStartupWork,
 					startupLease,
 					initialArgs.goal,
 					parsedArgs.restore || (deps.companionLaunch?.resumed && deps.companionLaunch.restore)

@@ -29,6 +29,18 @@ import { ownerBusy, ownershipRoot } from "./companion-ownership";
 import type { ProviderScope } from "./companion-provider-actions";
 import { ProviderError, serveCompanionProviders } from "./companion-providers";
 import {
+	activateTuningAdvisor,
+	hasTuningSession,
+	parseTuningIdentity,
+	parseTuningSession,
+	readTuningSession,
+	requireTuningWorkspace,
+	saveTuningSession,
+	type TuningIdentity,
+	type TuningSession,
+	tuningWorkspaceRoot,
+} from "./companion-tuning";
+import {
 	type FileEntry,
 	SESSION_TITLE_SLOT_BYTES,
 	type SessionEntry,
@@ -56,19 +68,22 @@ const SAVED_SESSION_CHANGED = "The saved session changed; refresh before retryin
 const OWNER_DIR = ".companion-owners";
 const PROVIDER_PRIVATE_ENV = ["OMP_BRIDGE_TOKEN", "OMP_HUB_TOKEN", "PI_BRIDGE_TOKEN", "PI_HUB_TOKEN"];
 
-type CopyOperation = "fork" | "clone";
-type Request =
+type CopyOperation = "fork" | "clone" | "fork-tuning" | "clone-tuning";
+type SavedLaunch = "resume" | "resume-tuning" | CopyOperation;
+type SavedRequest<Op = SavedLaunch | "archive" | "delete"> = { op: Op; id: string; revision: string };
+type LaunchSelection = { op: "new" } | { op: "start" } | { op: "start-tuning" } | SavedRequest<SavedLaunch>;
+type Request = LaunchSelection | SavedRequest<"archive" | "delete">;
+type LaunchRequest =
 	| { op: "new" }
-	| { op: "start" }
-	| { op: "resume" | CopyOperation | "archive" | "delete"; id: string; revision: string };
-type LaunchSelection =
-	| Extract<Request, { op: "new" | "start" }>
-	| (Extract<Request, { id: string }> & { op: "resume" | CopyOperation });
-type LaunchRequest = Exclude<LaunchSelection, { op: "start" }> | { op: "start"; prompt: string };
-type RestartRequest = { op: "restart"; id: string; file: string; timestamp: string; restore?: boolean };
-type RestartNotice = RestartRequest & { upgrade?: string };
+	| { op: "start"; prompt: string }
+	| { op: "start-tuning"; prompt: string; tuning: TuningIdentity }
+	| SavedRequest<SavedLaunch>;
+type RestartIdentity = { id: string; file: string; timestamp: string; restore?: boolean };
+type RestartRequest = RestartIdentity & ({ op: "restart" } | { op: "restart-tuning"; tuning: TuningSession });
+type RestartNotice = RestartIdentity & { op: RestartRequest["op"]; upgrade?: string };
 type TerminalRequest = LaunchRequest | RestartRequest;
 type Result = { result: string } | { error: string };
+type ReadyResult = { result: string; tuning?: TuningSession } | { error: string };
 type LaunchResult = Result | { uncertain: true };
 type NoticeName = "report" | "admission" | "restart";
 type Decision = "accepted" | "cancelled";
@@ -355,7 +370,31 @@ async function sessionContext(config: BoundConfig): Promise<Context> {
 }
 
 function isCopy(op: string | undefined): op is CopyOperation {
-	return op === "fork" || op === "clone";
+	return op === "fork" || op === "clone" || op === "fork-tuning" || op === "clone-tuning";
+}
+
+function isTuning(op: string | undefined): boolean {
+	return (
+		op === "start-tuning" ||
+		op === "resume-tuning" ||
+		op === "fork-tuning" ||
+		op === "clone-tuning" ||
+		op === "restart-tuning"
+	);
+}
+
+function requireOperationWorkspace(
+	config: Config,
+	op: Request["op"] | RestartRequest["op"] | undefined,
+): string | undefined {
+	const root = tuningWorkspaceRoot();
+	const inNamespace = config.cwd === root || config.cwd.startsWith(root + path.sep);
+	const tuning = isTuning(op);
+	const administrative = op === undefined || op === "archive" || op === "delete";
+	if ((!administrative && tuning !== inNamespace) || (tuning && config.forkSource)) {
+		throw new LifecycleRefused("Use a protected tuning session in an approved tuning workspace.");
+	}
+	if (inNamespace) return requireTuningWorkspace(root, config.cwd);
 }
 
 interface JournalSnapshot {
@@ -378,26 +417,25 @@ function parseRequest(op: string | undefined, id: string | undefined, revision: 
 	if (id === "" && revision === "") {
 		if (op === "new") return { op };
 		if (op === "start") return { op };
-	}
-	if (
-		(op === "resume" || isCopy(op) || op === "archive" || op === "delete") &&
+		if (op === "start-tuning") return { op };
+	} else if (
 		id &&
 		ID.test(id) &&
 		revision &&
 		revision.length <= 160 &&
-		(REVISION.test(revision) || (op === "clone" && parseSnapshotRevision(revision)))
+		(REVISION.test(revision) || ((op === "clone" || op === "clone-tuning") && parseSnapshotRevision(revision)))
 	) {
-		return { op, id, revision };
+		if (op === "resume" || op === "resume-tuning" || isCopy(op)) return { op, id, revision };
+		if (op === "archive" || op === "delete") return { op, id, revision };
 	}
 	throw new Error("Invalid managed session request");
 }
 
 function isLaunch(req: Request): req is LaunchSelection {
-	return req.op === "new" || req.op === "start" || req.op === "resume" || isCopy(req.op);
+	return req.op !== "archive" && req.op !== "delete";
 }
 
-/** Read the approved start operation's private request body through EOF. */
-export async function readCompanionStartPrompt(input: ReadableStream<Uint8Array>): Promise<string> {
+async function readStartBody(input: ReadableStream<Uint8Array>): Promise<unknown> {
 	const sink = new ConcatSink();
 	let bytes = 0;
 	for await (const chunk of input) {
@@ -405,14 +443,15 @@ export async function readCompanionStartPrompt(input: ReadableStream<Uint8Array>
 		if (bytes > MAX_START_REQUEST_BYTES) throw new LifecycleRefused("The approved start request is too large");
 		sink.append(chunk);
 	}
-	let value: unknown;
 	try {
-		value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(sink.flush()));
+		return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(sink.flush()));
 	} catch {
 		// JSON parse errors may quote the private prompt.
 		throw new LifecycleRefused("The approved start request is not valid JSON");
 	}
-	const prompt = isRecord(value) && Object.keys(value).length === 1 ? value.prompt : undefined;
+}
+
+function requireStartPrompt(prompt: unknown): string {
 	if (typeof prompt !== "string") throw new LifecycleRefused("The approved start request needs a text prompt");
 	if (Buffer.byteLength(prompt) > MAX_START_PROMPT_BYTES)
 		throw new LifecycleRefused("The approved start prompt exceeds 65536 UTF-8 bytes");
@@ -421,6 +460,25 @@ export async function readCompanionStartPrompt(input: ReadableStream<Uint8Array>
 		throw new LifecycleRefused("The approved prompt must contain text and must not start with a command");
 	}
 	return prompt;
+}
+
+/** Read the approved start operation's private request body through EOF. */
+export async function readCompanionStartPrompt(input: ReadableStream<Uint8Array>): Promise<string> {
+	const value = await readStartBody(input);
+	return requireStartPrompt(isRecord(value) && Object.keys(value).length === 1 ? value.prompt : undefined);
+}
+
+/** Read the protected launch's kickoff and advisor from private stdin, never argv. */
+export async function readCompanionTuningStart(input: ReadableStream<Uint8Array>): Promise<{
+	prompt: string;
+	tuning: TuningIdentity;
+}> {
+	const value = await readStartBody(input);
+	const tuning = parseTuningIdentity(value);
+	if (!isRecord(value) || Object.keys(value).length !== 4 || !tuning) {
+		throw new LifecycleRefused("The approved tuning request needs a valid mode and an advisor outside AIR.");
+	}
+	return { prompt: requireStartPrompt(value.prompt), tuning };
 }
 
 function canonicalExecutable(file: string | undefined): string | undefined {
@@ -499,7 +557,7 @@ async function copyJournalSnapshot(file: string, destination: string, snapshot: 
 			throw new LifecycleRefused(SAVED_SESSION_CHANGED);
 		}
 		hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
-		for (let offset = 0; offset < bytesRead; ) {
+		for (let offset = 0; offset < bytesRead;) {
 			const { bytesWritten } = await output.write(buffer, offset, bytesRead - offset, null);
 			if (bytesWritten === 0) throw new Error("Could not write the clone snapshot");
 			offset += bytesWritten;
@@ -519,7 +577,7 @@ function matchesApprovedHeader(ctx: SelectionContext, id: string, header: Sessio
 	);
 }
 
-function requireRestartHeader(ctx: SelectionContext, req: RestartRequest, header: SessionHeader | undefined): void {
+function requireRestartHeader(ctx: SelectionContext, req: RestartIdentity, header: SessionHeader | undefined): void {
 	if (
 		!ID.test(req.id) ||
 		!req.file.endsWith(".jsonl") ||
@@ -718,6 +776,29 @@ async function removeSaved(
 interface Prepared {
 	manager: SessionManager;
 	initialRevision?: string;
+	tuning?: TuningSession;
+}
+
+function newPrepared(
+	ctx: Context,
+	manager: SessionManager,
+	protection?: { workspace: string; identity: TuningIdentity },
+): Prepared {
+	const file = manager.getSessionFile()!;
+	const initialRevision = fileRevision(fs.lstatSync(file, { bigint: true }));
+	const tuning =
+		protection &&
+		saveTuningSession(
+			ctx.owners,
+			{
+				id: manager.getSessionId(),
+				file,
+				timestamp: manager.getHeader()!.timestamp,
+				workspace: protection.workspace,
+			},
+			protection.identity,
+		);
+	return { manager, initialRevision, tuning };
 }
 
 /** Prepare a launch in the approved profile before starting the interactive terminal. */
@@ -726,29 +807,38 @@ export async function prepareCompanionLaunch(
 	req: TerminalRequest,
 	storage: FileSessionStorage,
 ): Promise<Prepared> {
+	const workspace = requireOperationWorkspace(ctx, req.op);
 	// The manager imports profile-scoped settings. Bind before loading it.
 	const { mintSessionId, SessionManager } = await import("./session-manager");
-	if (req.op === "new" || req.op === "start") {
+	if (req.op === "new" || req.op === "start" || req.op === "start-tuning") {
+		const identity = req.op === "start-tuning" ? parseTuningIdentity(req.tuning) : undefined;
+		if (workspace && !identity) throw new LifecycleRefused("The approved tuning advisor is unavailable.");
 		fs.mkdirSync(ctx.bucket, { recursive: true });
 		canonicalDirectory(ctx.bucket);
 		const manager = SessionManager.create(ctx.cwd, ctx.bucket, storage);
-		if (manager.isOwnedElsewhere()) throw new Error("Could not reserve a new session identity");
-		await manager.ensureOnDisk();
-		return { manager, initialRevision: fileRevision(fs.lstatSync(manager.getSessionFile()!, { bigint: true })) };
+		try {
+			if (manager.isOwnedElsewhere()) throw new Error("Could not reserve a new session identity");
+			await manager.ensureOnDisk();
+			return newPrepared(ctx, manager, workspace && identity ? { workspace, identity } : undefined);
+		} catch (error) {
+			await manager.close();
+			throw error;
+		}
 	}
 
+	const restarting = req.op === "restart" || req.op === "restart-tuning";
 	const source = isCopy(req.op) ? (ctx.source ?? ctx) : ctx;
-	const readOnlySource = req.op === "clone" || source !== ctx;
-	// Live terminals can also be in the approved read-only source store.
-	const snapshot = req.op === "clone" ? parseSnapshotRevision(req.revision) : undefined;
-	const file = req.op === "restart" ? req.file : (await resolveTarget(source, req, snapshot)).file;
+	const cloning = req.op === "clone" || req.op === "clone-tuning";
+	const readOnlySource = cloning || source !== ctx;
+	const snapshot = cloning ? parseSnapshotRevision(req.revision) : undefined;
+	const file = restarting ? req.file : (await resolveTarget(source, req, snapshot)).file;
 	// Shutdown may append or atomically rewrite the journal. Pin its new revision
 	// only in the replacement terminal, after the supervisor reaped the old one.
-	const revision = req.op === "restart" ? fileRevision(savedFile(ctx, file)) : req.revision;
+	const revision = restarting ? fileRevision(savedFile(ctx, file)) : req.revision;
 	const claim = () =>
 		storage.claimSession(req.id, file, { draftCwd: ctx.cwd, draftDirectories: [], requireExisting: true });
 	let release = readOnlySource ? undefined : claim();
-	if (!release && req.op === "restart") {
+	if (!release && restarting) {
 		// After a forced exit the lease daemon can still be handling the old
 		// connection's close. Allow it to catch up, but do not wait out a writer.
 		const deadline = performance.now() + STOP_GRACE;
@@ -762,17 +852,39 @@ export async function prepareCompanionLaunch(
 		throw new LifecycleRefused("The managed session is in use; open its terminal instead");
 	try {
 		validateContext(ctx);
-		if (req.op === "restart") {
+		let header: SessionHeader;
+		if (restarting) {
 			// The header reader imports environment handling; load it only after profile binding.
 			const { readSessionHeaderPrefix } = await import("./session-header-id");
 			requireRevision(ctx, { revision }, file);
-			requireRestartHeader(ctx, req, (await readSessionHeaderPrefix(file))?.header);
-		} else if ((await resolveTarget(source, req, snapshot)).file !== file) {
-			throw new LifecycleRefused(SAVED_SESSION_CHANGED);
+			const saved = (await readSessionHeaderPrefix(file))?.header;
+			requireRestartHeader(ctx, req, saved);
+			header = saved!;
+		} else {
+			const target = await resolveTarget(source, req, snapshot);
+			if (target.file !== file) throw new LifecycleRefused(SAVED_SESSION_CHANGED);
+			header = target.header;
 		}
+		if (!workspace && hasTuningSession(ctx.owners, req.id)) {
+			throw new LifecycleRefused("Open this saved session in its protected tuning workspace.");
+		}
+		const expected = req.op === "restart-tuning" ? parseTuningSession(req.tuning) : undefined;
+		if (
+			req.op === "restart-tuning" &&
+			(!expected ||
+				expected.id !== req.id ||
+				expected.file !== file ||
+				expected.timestamp !== header.timestamp ||
+				expected.workspace !== workspace)
+		) {
+			throw new LifecycleRefused("The saved tuning session identity changed before restart.");
+		}
+		const tuning = workspace
+			? readTuningSession(ctx.owners, { id: req.id, file, timestamp: header.timestamp, workspace }, expected)
+			: undefined;
 		// Transfer imports session settings, which must see the bound profile.
 		const { appendTransferNotice, lastSessionTransfer } = await import("./session-transfer");
-		if (req.op === "resume" || req.op === "restart") {
+		if (req.op === "resume" || req.op === "resume-tuning" || restarting) {
 			const manager = await SessionManager.open(file, ctx.bucket, storage, {
 				initialCwd: ctx.cwd,
 				throwIfMissing: true,
@@ -789,11 +901,12 @@ export async function prepareCompanionLaunch(
 					throw new Error("Could not acquire the exact managed session");
 				}
 				requireRevision(ctx, { revision }, file);
-				if (req.op === "restart") requireRestartHeader(ctx, req, manager.getHeader() ?? undefined);
+				if (restarting) requireRestartHeader(ctx, req, manager.getHeader() ?? undefined);
 				if (lastSessionTransfer(manager.getEntries())?.kind === "departed") {
 					throw new LifecycleRefused("This session moved away. Choose Fork to continue in a new session.");
 				}
-				return { manager };
+				if (tuning) readTuningSession(ctx.owners, tuning, tuning);
+				return { manager, tuning };
 			} catch (error) {
 				await manager.close();
 				throw error;
@@ -844,6 +957,7 @@ export async function prepareCompanionLaunch(
 					verifySource: history => {
 						validateContext(ctx);
 						requireSource();
+						if (tuning) readTuningSession(ctx.owners, tuning, tuning);
 						copyArtifacts(file, forkFile, history);
 						requireSource();
 					},
@@ -853,7 +967,7 @@ export async function prepareCompanionLaunch(
 					if (marker?.kind === "departed") {
 						await appendTransferNotice(manager, { kind: "forked", source: file, to: marker.to });
 					}
-					return { manager, initialRevision: fileRevision(fs.lstatSync(forkFile, { bigint: true })) };
+					return newPrepared(ctx, manager, tuning && { workspace: tuning.workspace, identity: tuning });
 				} catch (error) {
 					await manager.close();
 					throw error;
@@ -871,13 +985,13 @@ export async function prepareCompanionLaunch(
 	}
 }
 
-function publishNotice(dir: string, name: NoticeName, value: Result | RestartNotice): void {
+function publishNotice(dir: string, name: NoticeName, value: ReadyResult | RestartNotice): void {
 	const staged = path.join(dir, `${name}-${process.pid}.tmp`);
 	fs.writeFileSync(staged, JSON.stringify(value), { mode: 0o600, flag: "wx" });
 	fs.renameSync(staged, path.join(dir, name));
 }
 
-function reportToLauncher(dir: string, result: Result, name: "report" | "admission" = "report"): void {
+function reportToLauncher(dir: string, result: ReadyResult, name: "report" | "admission" = "report"): void {
 	try {
 		publishNotice(dir, name, result);
 	} catch (error) {
@@ -925,10 +1039,12 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 	let dispatched = false;
 	let admitted = false;
 	const { request } = handoff;
+	const starting = request.op === "start" || request.op === "start-tuning";
 	let storage: FileSessionStorage | undefined;
 	try {
 		const config = validateContext(handoff.config, true);
 		if (config.forkSource && !isCopy(request.op)) throw new Error("A source store requires Fork or Clone");
+		requireOperationWorkspace(config, request.op);
 		requireLaunchDirectory(config, dir);
 		if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("OMP did not start in the approved terminal");
 		fs.unlinkSync(handoffPath);
@@ -943,7 +1059,7 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 		]);
 		storage = new FileSessionStorage(ctx.root);
 		prepared = await prepareCompanionLaunch({ ...ctx, launchDir: dir }, request, storage);
-		const { manager } = prepared;
+		const { manager, tuning } = prepared;
 		const sessionId = manager.getSessionId();
 		const sessionFile = manager.getSessionFile();
 		const timestamp = manager.getHeader()?.timestamp;
@@ -953,9 +1069,18 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 			actual.getSessionId() === sessionId &&
 			actual.getSessionFile() === sessionFile &&
 			actual.getCwd() === ctx.cwd &&
+			(!tuning || actual.getHeader()?.timestamp === timestamp) &&
 			actual.getAdditionalDirectories().length === 0 &&
 			!actual.isOwnedElsewhere();
+		const verifyTuning = () => {
+			if (tuning) {
+				requireOperationWorkspace(ctx, request.op);
+				readTuningSession(ctx.owners, tuning, tuning);
+			}
+		};
 		validateContext(ctx);
+		verifyTuning();
+		if (tuning) activateTuningAdvisor(tuning);
 		await bootstrap();
 		// Keep the interactive graph out of check, archive and delete.
 		const [{ runRootCommand }, { parseArgs }] = await Promise.all([import("../main"), import("../cli/args")]);
@@ -967,24 +1092,26 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 				delete process.env[key];
 			}
 		}
-		const approvedStart =
-			request.op === "start"
-				? {
-						prompt: request.prompt,
-						waitForAcceptance: () => waitForCompanionStartAcceptance(dir),
-						dispatched: () => {
-							dispatched = true;
-						},
-						admit: () => {
-							admitted = true;
-							reportToLauncher(dir, { result: sessionId }, "admission");
-						},
-					}
-				: undefined;
+		const approvedStart = starting
+			? {
+					prompt: request.prompt,
+					waitForAcceptance: () => waitForCompanionStartAcceptance(dir),
+					dispatched: () => {
+						dispatched = true;
+					},
+					admit: () => {
+						admitted = true;
+						reportToLauncher(dir, { result: sessionId }, "admission");
+					},
+				}
+			: undefined;
 		const startup =
-			request.op === "new" || request.op === "start"
+			request.op === "new" || starting
 				? { resumed: false as const, approvedStart }
-				: { resumed: true as const, restore: request.op === "restart" && request.restore === true };
+				: {
+						resumed: true as const,
+						restore: (request.op === "restart" || request.op === "restart-tuning") && request.restore === true,
+					};
 		await runRootCommand(parseArgs([]), [], {
 			companionLaunch: {
 				manager,
@@ -993,8 +1120,9 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 				matches,
 				ready: actual => {
 					validateContext(ctx);
+					verifyTuning();
 					if (!matches(actual)) throw new Error("OMP did not start the exact approved session");
-					reportToLauncher(dir, { result: sessionId });
+					reportToLauncher(dir, { result: sessionId, tuning });
 					ready = true;
 				},
 				restart: (actual, upgrade, restore) => {
@@ -1012,9 +1140,10 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 						throw new LifecycleRefused("OMP no longer owns the exact managed session");
 					}
 					if (restartArmed) return;
+					verifyTuning();
 					if (upgrade === undefined) companionRestartExecutable(config.omp, config.launcher);
 					const restart: RestartNotice = {
-						op: "restart",
+						op: tuning ? "restart-tuning" : "restart",
 						id: sessionId,
 						file: sessionFile,
 						timestamp,
@@ -1034,7 +1163,7 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 	} catch (error) {
 		// After dispatch, a missing receipt does not establish that the prompt did
 		// not run. Never roll back the journal or publish a definitive refusal.
-		if (ready && (request.op !== "start" || dispatched)) throw error;
+		if (ready && (!starting || dispatched)) throw error;
 		try {
 			const manager = prepared?.manager;
 			await manager?.close();
@@ -1059,7 +1188,7 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 		const reason =
 			error instanceof LifecycleRefused
 				? error.message
-				: ready && request.op === "start"
+				: ready && starting
 					? "OMP did not start the approved prompt."
 					: STARTUP_FAILED;
 		reportToLauncher(dir, { error: reason }, ready ? "admission" : "report");
@@ -1184,6 +1313,20 @@ async function retainAdmissionUntilRead(dir: string): Promise<void> {
 	while (!fs.existsSync(read) && performance.now() < deadline) await Bun.sleep(POLL_MS);
 }
 
+/** Build a fresh handoff, never carrying the one-shot start request or a downgrade. */
+export function companionRestartRequest(notice: RestartNotice, tuning?: TuningSession): RestartRequest {
+	const { op, id, file, timestamp, restore } = notice;
+	if (
+		op !== (tuning ? "restart-tuning" : "restart") ||
+		(tuning && (id !== tuning.id || file !== tuning.file || timestamp !== tuning.timestamp))
+	) {
+		throw new LifecycleRefused("The restart does not name the approved managed session.");
+	}
+	const identity = { id, file, timestamp, restore };
+	// An older binary must not interpret this as an ordinary restart.
+	return tuning ? { ...identity, op: "restart-tuning", tuning } : { ...identity, op: "restart" };
+}
+
 async function supervise(dir: string): Promise<void> {
 	requireLaunchDirectory(validateContext(configFromEnv(), true), dir);
 	const deadline = performance.now() + LAUNCH_TIMEOUT;
@@ -1243,11 +1386,17 @@ async function supervise(dir: string): Promise<void> {
 			decision = readDecision(dir);
 		}
 		if (decision !== "accepted") return;
-		retainAdmission = op === "start";
+		retainAdmission = op === "start" || op === "start-tuning";
+		const protectedLaunch = isTuning(op);
+		const ready = readNotice<ReadyResult>(report);
+		if (!ready || !("result" in ready)) return;
+		const tuning = protectedLaunch ? parseTuningSession(ready.tuning) : undefined;
+		if (protectedLaunch && (!tuning || tuning.id !== ready.result)) return;
 		while (child) {
 			await waitForNotice(dir, "restart", child);
 			const restart = readNotice<RestartNotice>(restartPath);
 			if (!restart) return; // Ordinary terminal exit.
+			const request = companionRestartRequest(restart, tuning);
 			// Give shutdown time to flush. If a dialog wedges teardown, stop
 			// exactly this child, and never start the replacement before it exits.
 			if (!(await exitWithin(child, RESTART_GRACE))) await stopChild(child);
@@ -1255,7 +1404,7 @@ async function supervise(dir: string): Promise<void> {
 			child = undefined;
 			closeTerminal();
 			requireLaunchDirectory(validateContext(restartConfig), dir);
-			const { upgrade, ...request } = restart;
+			const { upgrade } = restart;
 			const omp = companionRestartExecutable(restartConfig.omp, config.launcher, upgrade);
 			fs.unlinkSync(restartPath);
 			fs.unlinkSync(report);
@@ -1272,8 +1421,9 @@ async function supervise(dir: string): Promise<void> {
 				child = replaceTerminal(fallback, request);
 			}
 			await waitForNotice(dir, "report", child, LAUNCH_TIMEOUT);
-			const replacement = readNotice<Result>(report);
-			if (!replacement || !("result" in replacement) || replacement.result !== restart.id) return;
+			const replacement = readNotice<ReadyResult>(report);
+			if (!replacement || !("result" in replacement) || replacement.result !== request.id) return;
+			if (tuning && parseTuningSession(replacement.tuning)?.id !== tuning.id) return;
 		}
 	} finally {
 		try {
@@ -1329,11 +1479,19 @@ async function launch(ctx: Context, request: LaunchRequest): Promise<LaunchResul
 		const deadline = performance.now() + LAUNCH_TIMEOUT;
 		do {
 			try {
-				const result = JSON.parse(fs.readFileSync(report, "utf8")) as Result;
+				const result = JSON.parse(fs.readFileSync(report, "utf8")) as ReadyResult;
 				if ("error" in result) throw new Error(result.error);
+				if (
+					!ID.test(result.result) ||
+					(isTuning(request.op) && parseTuningSession(result.tuning)?.id !== result.result)
+				) {
+					throw new Error(STARTUP_FAILED);
+				}
 				accepted = decide(dir, "accepted");
 				if (!accepted) throw new Error(STARTUP_FAILED);
-				return request.op === "start" ? await waitForCompanionAdmission(dir, result.result, supervisor) : result;
+				return request.op === "start" || request.op === "start-tuning"
+					? await waitForCompanionAdmission(dir, result.result, supervisor)
+					: { result: result.result };
 			} catch (error) {
 				if (!isEnoent(error)) throw error;
 			}
@@ -1469,16 +1627,19 @@ export async function runCompanionLifecycle(args: string[], bootstrap: () => Pro
 		const configured = configFromEnv();
 		if (configured.forkSource && !isCopy(request?.op)) throw new Error("A source store requires Fork or Clone");
 		const config = validateContext(configured, true);
+		requireOperationWorkspace(config, request?.op);
 		setProjectDir(config.cwd);
 		const ctx = await sessionContext(config);
 		let result: LaunchResult = { result: "" };
 		if (!request) result = { result: ctx.bucket };
 		else if (isLaunch(request)) {
-			const approved: LaunchRequest =
-				request.op === "start"
-					? { op: request.op, prompt: await readCompanionStartPrompt(Bun.stdin.stream()) }
-					: request;
-			result = await launch(ctx, approved);
+			if (request.op === "start-tuning") {
+				result = await launch(ctx, { op: request.op, ...(await readCompanionTuningStart(Bun.stdin.stream())) });
+			} else if (request.op === "start") {
+				result = await launch(ctx, { op: request.op, prompt: await readCompanionStartPrompt(Bun.stdin.stream()) });
+			} else {
+				result = await launch(ctx, request);
+			}
 		} else {
 			// Storage uses the already bound profile's index and history paths.
 			const { FileSessionStorage } = await import("./session-storage");

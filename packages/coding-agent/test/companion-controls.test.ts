@@ -28,6 +28,7 @@ import type { TodoPhase } from "../src/tools/details/todo";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../src/tools/todo";
 import { Composer } from "../src/ui/composer/composer";
 import { initTheme } from "../src/ui/theme/service";
+import { EventBus } from "../src/utils/event-bus";
 import { assistantMessage, messageTexts, type TestSessionOptions, useSessionHarness } from "./helpers/agent-session-8";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { testModel } from "./helpers/t-model-3";
@@ -256,6 +257,52 @@ it("selects only an exact, unambiguous session model without changing the defaul
 	expect(settings.getModelRole("default")).toBe("test/demo");
 	expect(registry.isSelectorSuppressed(selection.target)).toBe(true);
 	expect(session.messages).toEqual([]);
+});
+
+it("lists and admits only AIR choices reported active for this session", async () => {
+	const ordinary = testModel({ id: "ordinary" });
+	const { session, sessionManager } = harness.create({ model: ordinary });
+	const warm = testModel({ provider: "air", id: "warm" });
+	const other = testModel({ provider: "air", id: "other" });
+	spyOn(session, "getAvailableModels").mockReturnValue([ordinary, warm, other]);
+	spyOn(session.modelRegistry, "hasConfiguredAuth").mockReturnValue(true);
+	const eventBus = new EventBus();
+	const mode = { session, sessionManager, eventBus, hasPendingSubmission: () => false, compactionQueuedMessages: [] };
+	const controls = createCompanionControls(mode as unknown as InteractiveMode, { terminalOnly: () => false });
+	controlsToDispose.push(controls);
+
+	const select = { op: "model", target: "air/warm" } as const;
+	const denied = { op: "model", target: "air/other" } as const;
+	expect([...controls.models!()]).toEqual([["test/ordinary", ordinary.contextWindow ?? 0]]);
+	await expect(controls.execute(select)).rejects.toThrow("not available");
+
+	let active = new Set([warm.id]);
+	eventBus.on("air:resident-models:v1", data => {
+		const query = data as { sessionId: string; accept(ids: ReadonlySet<string>): void };
+		if (query.sessionId === sessionManager.getSessionId()) query.accept(active);
+	});
+	expect([...controls.models!()]).toEqual([
+		["test/ordinary", ordinary.contextWindow ?? 0],
+		["air/warm", warm.contextWindow ?? 0],
+	]);
+	await expect(controls.execute(denied)).rejects.toThrow("not available");
+
+	const metadata = Promise.withResolvers<void>();
+	const probing = Promise.withResolvers<void>();
+	spyOn(session.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+		probing.resolve();
+		await metadata.promise;
+		return model;
+	});
+	const before = session.model;
+	const waiting = controls.execute(select);
+	await Promise.race([waiting, probing.promise]);
+	active = new Set([other.id]);
+	metadata.resolve();
+	await expect(waiting).rejects.toThrow("not available");
+	expect(session.model).toBe(before);
+	await controls.execute(denied);
+	expect(controls.snapshot().model).toBe("air/other");
 });
 
 it.each(["steer", "followUp"] as const)("refuses stale %s after preparing the text", async op => {

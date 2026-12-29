@@ -15,6 +15,7 @@ import { splitUrlScheme } from "./url-scheme";
 import { ToolError } from "../tools/tool-errors";
 import type { ToolSession } from "../tools";
 import { TIER_RANK } from "../tools/approval";
+import { tuningAdvisor } from "../session/companion-tuning";
 import { AgentProtocolHandler } from "./agent-protocol";
 import { AttachmentProtocolHandler } from "./attachment-protocol";
 import { CfgProtocolHandler } from "./cfg-protocol";
@@ -409,6 +410,7 @@ export class InternalUrlRouter {
 
 	/** Parsed URL, scheme, and mirror-edit hooks of a registered `input` whose scheme declares `spec.write.edits`. */
 	remoteEdit(input: string): RemoteEditTarget | undefined {
+		if (tuningAdvisor()) return undefined;
 		const registered = this.#registered(input);
 		const hooks = registered?.handler.spec.write?.edits ? registered.handler.edit : undefined;
 		return hooks && registered && { url: parseInternalUrl(registered.url), scheme: registered.scheme, hooks };
@@ -442,6 +444,13 @@ export class InternalUrlRouter {
 		const registered = this.#registered(input);
 		if (!registered) return "write";
 		const policy = registered.handler.spec.write;
+		if (tuningAdvisor() && policy?.via !== "file") {
+			return {
+				tier: "write",
+				policy: "deny",
+				reason: "Use local file paths for changes in a protected tuning session",
+			};
+		}
 		if (!policy) return { tier: "write", policy: "deny", reason: `${registered.scheme}:// URLs are read-only` };
 		return policy.tier(parseInternalUrl(registered.url), content, session);
 	}
@@ -539,6 +548,9 @@ export class InternalUrlRouter {
 	 */
 	async write(input: string, content: string, context?: WriteContext): Promise<InternalWriteResult | void> {
 		const { parsed, handler } = this.#route(input);
+		if (tuningAdvisor() && handler.spec.write?.via !== "file") {
+			throw new Error("Use local file paths for changes in a protected tuning session.");
+		}
 		if (!handler.write) {
 			const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
 			throw new Error(`${scheme}:// URLs are read-only for write; use the protocol-specific tool for mutations.`);

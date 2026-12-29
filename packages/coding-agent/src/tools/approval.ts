@@ -20,6 +20,8 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
 import type { Settings } from "../config/settings";
+import { tuningAdvisor } from "../session/companion-tuning";
+import { tuningToolPolicy } from "../session/companion-tuning-guards";
 import type {
 	ExtensionApprovalAnswer,
 	ExtensionApprovalGrant,
@@ -108,6 +110,12 @@ function asPolicyMap(value: unknown): Record<string, unknown> {
  * configured (schema-default `yolo`) grant.
  */
 export function resolveApprovalFromContext(context?: ApprovalContextSource | null): ResolvedExecuteTimeApproval {
+	if (tuningAdvisor()) {
+		return {
+			approvalMode: "always-ask",
+			userPolicies: context?.settings ? asPolicyMap(cfgToolsApproval.get(context.settings)) : {},
+		};
+	}
 	if (context?.autoApprove === true) {
 		return {
 			approvalMode: "yolo",
@@ -158,7 +166,7 @@ export interface ResolvedApproval {
 	tier: ToolTier;
 	reason?: string;
 	override: boolean;
-	source?: "tool" | "user" | "mode" | "restriction";
+	source?: "tool" | "user" | "mode" | "restriction" | "tuning";
 	/**
 	 * `tools.approval` key whose user policy decided the call: the tool's name, or its legacy name
 	 * when a renamed tool inherits that policy. Kept when a restricted folder turns it into a prompt.
@@ -175,7 +183,7 @@ export function extensionAnswerable(
 	resolved: Pick<ResolvedApproval, "source">,
 	call: { hasUI: boolean; safetyChecks: boolean },
 ): boolean {
-	return call.hasUI && !call.safetyChecks && resolved.source !== "restriction";
+	return call.hasUI && !call.safetyChecks && resolved.source !== "restriction" && !tuningAdvisor();
 }
 
 const POLICY_VALUES: ReadonlySet<ApprovalPolicy> = new Set(["allow", "deny", "prompt"]);
@@ -484,6 +492,18 @@ function resolvePolicy(
 		};
 	}
 
+	if (tuningAdvisor()) {
+		const policy = tuningToolPolicy(tool.name, decision.tier === "read");
+		const mustAsk = decision.policy === "prompt" || decision.override || combinedUserPolicy === "prompt";
+		return {
+			policy: policy === "allow" && mustAsk ? "prompt" : policy,
+			tier: decision.tier,
+			override: true,
+			source: "tuning",
+			...(decision.reason ? { reason: decision.reason } : {}),
+		};
+	}
+
 	if (mode === "yolo") {
 		if (decision.policy) {
 			return {
@@ -649,6 +669,7 @@ export function sessionApprovalScope(
  */
 export function denyError(resolved: ResolvedApproval, toolName: string): Error {
 	const { source, reason, policyKey } = resolved;
+	if (source === "tuning") return new Error(`Tool "${toolName}" is not available in a protected tuning session.`);
 	if (source === "tool") {
 		return new Error(`Tool "${toolName}" is blocked by tool policy.${reason ? `\nReason: ${reason}` : ""}`);
 	}

@@ -486,6 +486,8 @@ import {
 	SWEEP_MIN_INTERVAL_MS,
 } from "./codex-auto-reset";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
+import { tuningAdvisor } from "./companion-tuning";
+import { assertTuningModel } from "./companion-tuning-guards";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
@@ -8330,6 +8332,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * itself. A transition hands its queue on once those nested in it have settled too, awaited or not.
 	 */
 	#enterSessionTransition<T>(rerun: () => Promise<T>): Promise<T> | undefined {
+		if (tuningAdvisor()) throw new Error("A protected tuning session cannot switch sessions or branches.");
 		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(rerun);
 		const store = sessionTransitionTurnScope.getStore();
 		const body = store?.body;
@@ -16113,6 +16116,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Move the active session and artifacts after enforcing mode transition invariants. */
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
+		if (tuningAdvisor()) throw new Error("A protected tuning session cannot move to another workspace.");
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
 	}
@@ -16829,6 +16833,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #setModelWithProviderSessionReset(model: Model, options?: { restoringSession: boolean }): Promise<void> {
+		const lockedAdvisor = tuningAdvisor();
+		if (lockedAdvisor) assertTuningModel(lockedAdvisor, model);
 		const currentModel = this.model;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
 		if (currentModel) {

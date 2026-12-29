@@ -285,6 +285,7 @@ const TRANSCRIPT_CACHE_SIZE = 4;
 const TODO_SPAWN_PROOF_BYTES = 512 * 1024;
 const TODO_SPAWN_READ_LIMIT = 4;
 const TODO_SPAWN_RECHECK_MS = 1_000;
+const AIR_RESIDENT_MODELS_EVENT = "air:resident-models:v1";
 const transcriptStorage = new FileSessionStorage();
 const emptyTranscript: readonly AgentMessage[] = [];
 const emptyStoredChat: StoredAgentChat = { messages: emptyTranscript };
@@ -392,6 +393,17 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 		) {
 			throw new Error("The session is busy.");
 		}
+	};
+
+	const residentAirModels = (current: Scope): ReadonlySet<string> | undefined => {
+		let models: ReadonlySet<string> | undefined;
+		mode.eventBus?.emit(AIR_RESIDENT_MODELS_EVENT, {
+			sessionId: current.id,
+			accept(active: ReadonlySet<string>) {
+				models = active;
+			},
+		});
+		return models;
 	};
 
 	return {
@@ -582,9 +594,10 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			if (disposed) throw new Error("The Companion link is closed.");
 			const current = currentScope();
 			verifyModelSelection(current);
+			const activeAir = residentAirModels(current);
 			const identifiers = new Map<string, number | undefined>();
 			for (const model of current.session.getAvailableModels()) {
-				if (model.provider.includes("/")) continue;
+				if (model.provider.includes("/") || (model.provider === "air" && !activeAir?.has(model.id))) continue;
 				const id = formatModelString(model);
 				identifiers.set(id, identifiers.has(id) ? undefined : (model.contextWindow ?? 0));
 			}
@@ -671,6 +684,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					const provider = target.slice(0, separator);
 					const id = target.slice(separator + 1);
 					const find = () => {
+						if (provider === "air" && !residentAirModels(current)?.has(id)) return undefined;
 						const models = session.getAvailableModels();
 						let match: (typeof models)[number] | undefined;
 						for (const model of models) {

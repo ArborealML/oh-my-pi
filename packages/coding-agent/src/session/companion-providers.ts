@@ -20,11 +20,15 @@ interface Named {
 	name: string;
 }
 
+interface ProviderModel extends Named {
+	tuningAvailable?: boolean;
+}
+
 export interface ProviderRow extends Named {
 	connected: boolean;
 	methods: Named[];
 	accounts: { id: string; label: string }[];
-	models: Named[];
+	models: ProviderModel[];
 	key: boolean;
 	detail?: string;
 }

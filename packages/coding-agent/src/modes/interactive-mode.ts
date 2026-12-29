@@ -175,6 +175,12 @@ import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queu
 import { type SessionContext } from "../session/session-context";
 import { companionCheckpoint } from "../session/companion-checkpoint";
 import { companionJournalRevision } from "../session/companion-lifecycle";
+import { tuningAdvisor } from "../session/companion-tuning";
+import {
+	TUNING_COMMAND_BLOCKED,
+	tuningControlAllowed,
+	tuningSlashCommandAllowed,
+} from "../session/companion-tuning-guards";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
@@ -285,6 +291,7 @@ import { CompanionBridge, companionOptions } from "./companion-bridge";
 import { companionChanges } from "./companion-changes";
 import { completeCompanionSlashArgument } from "./companion-completion";
 import {
+	type CompanionControls,
 	companionToolActivity,
 	createCompanionControls,
 	type GoalControlAction,
@@ -2454,6 +2461,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#onTranscriptAction(act: string, message: AssistantMessage | undefined, copyText?: string): void {
+		if (tuningAdvisor() && !act.startsWith("copy-")) return;
 		switch (act) {
 			case "retry":
 				void this.#inputController.handleRetry();
@@ -2733,22 +2741,24 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.isInitialized = true;
 
 		const streamCwd = this.sessionManager.getCwd();
-		this.#streamPublisher =
-			(await StreamPublisher.connectLazy({
-				cwd: streamCwd,
-				sessionId: this.sessionManager.getSessionId(),
-				title: path.basename(streamCwd),
-				frames: this.#frameSource(),
-				loadRedactor: () => StreamRedactor.load(streamCwd, cfgStreamRedactPatterns.get(this.settings)),
-				onStatus: status => this.statusLine.setModes({ stream: status ?? undefined }),
-				onChat: message => {
-					const chat = truncateToWidth(
-						replaceTabs(sanitizeText(`${message.name}: ${message.text}`)).replace(/[\r\n]+/g, " "),
-						TRUNCATE_LENGTHS.LINE,
-					);
-					this.showStatus(chat);
-				},
-			})) ?? undefined;
+		if (!tuningAdvisor()) {
+			this.#streamPublisher =
+				(await StreamPublisher.connectLazy({
+					cwd: streamCwd,
+					sessionId: this.sessionManager.getSessionId(),
+					title: path.basename(streamCwd),
+					frames: this.#frameSource(),
+					loadRedactor: () => StreamRedactor.load(streamCwd, cfgStreamRedactPatterns.get(this.settings)),
+					onStatus: status => this.statusLine.setModes({ stream: status ?? undefined }),
+					onChat: message => {
+						const chat = truncateToWidth(
+							replaceTabs(sanitizeText(`${message.name}: ${message.text}`)).replace(/[\r\n]+/g, " "),
+							TRUNCATE_LENGTHS.LINE,
+						);
+						this.showStatus(chat);
+					},
+				})) ?? undefined;
+		}
 		if (this.#streamPublisher) {
 			// Only the newest `stream.redactPatterns` edit's load applies, however the async loads interleave.
 			let redactorLoads = 0;
@@ -2761,17 +2771,25 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 		}
 
-		// Host before extension hooks run so a `session_start` dialog is retained for the first writer to join.
-		if (options.autoStartCollab === true) this.collabController.autoStart();
-		if (options.companion) {
-			this.#startCompanionBridge(options.companion, options.companionManaged, options.companionRestart);
-		}
-		if (options.companionReady) {
-			if (!this.#companion) throw new Error("The managed terminal could not start its Companion bridge.");
-			options.companionReady();
+		const startCompanion = () => {
+			if (options.companion) {
+				this.#startCompanionBridge(options.companion, options.companionManaged, options.companionRestart);
+			}
+			if (options.companionReady) {
+				if (!this.#companion) throw new Error("The managed terminal could not start its Companion bridge.");
+				options.companionReady();
+			}
+		};
+		const protectedTuning = tuningAdvisor() !== undefined;
+		// Ordinary launches host before hooks so Companion can answer any session_start dialog.
+		if (!protectedTuning) {
+			if (options.autoStartCollab === true) this.collabController.autoStart();
+			startCompanion();
 		}
 
 		await logger.time("InteractiveMode.init:hooks", () => this.initHooksAndCustomTools());
+		// A protected launch has no hooks. Do not accept prompts before the owner approval UI is bound.
+		if (protectedTuning) startCompanion();
 		const extensionRunner = this.session.extensionRunner;
 		if (extensionRunner) {
 			const syncWidgets = () =>
@@ -2941,6 +2959,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			cancel();
 			if (this.session.isDisposed) return;
 			this.statusLine.finishStartup();
+			if (tuningAdvisor()) return;
 			this.#predictStatusForNextLaunch();
 			work?.();
 			// Only main's interactive entrypoint hands over startup work; `omp render` and other
@@ -2966,13 +2985,17 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Builtin, extension, custom, and `/skill:<name>` commands derived from live session state. */
 	#buildPendingSlashCommands(): SlashCommand[] {
 		this.#slashIconPreset = currentTheme().symbols.preset;
+		const protectedTuning = tuningAdvisor() !== undefined;
 		const builtinCommands: SlashCommand[] = buildTuiBuiltinSlashCommands(
 			{ ctx: this },
 			(name, argument) => void this.#inputController.runInlineBuiltin(name, argument),
-		).map(cmd => ({
-			...cmd,
-			...slashIconFields(cmd.icon ?? "action"),
-		}));
+		)
+			.filter(cmd => !protectedTuning || tuningSlashCommandAllowed(cmd.name))
+			.map(cmd => ({
+				...cmd,
+				...slashIconFields(cmd.icon ?? "action"),
+			}));
+		if (protectedTuning) return builtinCommands;
 		const hookCommands: SlashCommand[] = (
 			this.session.extensionRunner?.getRegisteredCommands(BUILTIN_SLASH_COMMAND_RESERVED_NAMES) ?? []
 		).map(cmd => ({
@@ -4857,6 +4880,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Reconcile mode state from session entries on resume/switch. */
 	async #reconcileModeFromSession(options?: { preserveActiveGoal?: boolean }): Promise<void> {
+		if (tuningAdvisor()) return;
 		// Report only the restored result, not the cleared state in between.
 		using _hold = this.#holdModeChanges();
 		const vibeScopeAlreadySuspended = this.#vibeScopeSuspendedForSwitch;
@@ -5847,6 +5871,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		if (this.#blockTuningCommand()) return true;
 		if (this.goalModeEnabled || this.goalModePaused) {
 			this.showWarning("Exit goal mode first.");
 			return false;
@@ -6484,7 +6509,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		restart: InteractiveModeInitOptions["companionRestart"],
 		reconnect: LocalCompanionUpgrade["reconnect"],
 	): void {
-		if (this.#isShuttingDown || this.session.isDisposed || !isCompiledBinary()) return;
+		if (tuningAdvisor() || this.#isShuttingDown || this.session.isDisposed || !isCompiledBinary()) return;
 		if (this.#companionInstallation?.executable === executable) return;
 		this.#clearCompanionUpgrade();
 		if (executable === process.execPath || !path.isAbsolute(executable) || !this.sessionManager.getSessionFile())
@@ -6639,11 +6664,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		const submit = this.#companionSubmit;
 		if (!submit || this.#companion) return;
 		const { token, port } = bridge;
+		const protectedTuning = tuningAdvisor() !== undefined;
 		try {
 			const options = companionOptions(token, port);
 			if (!options) return;
 			this.#companion = new CompanionBridge(options, {
 				receipts: new CompanionReceipts(),
+				airProgressEvents: this.#eventBus,
 				journalRevision: async () => {
 					const { session, sessionManager } = this;
 					// An idle provider can still have a final message_end being journaled.
@@ -6672,6 +6699,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						journalHead: sessionManager.getEntriesView().at(-1),
 						journalPending: session.isGeneratingTitle,
 						cloneCheckpoint:
+							!protectedTuning &&
 							session.isRunActive &&
 							!this.#isShuttingDown &&
 							!this.collabGuest &&
@@ -6744,13 +6772,15 @@ export class InteractiveMode implements InteractiveModeContext {
 				},
 				todos: () => this.session.getTodoPhases(),
 				commands: () => this.#companionCommandNames(),
-				turns: createCompanionTurns(this, {
-					dispatching: () => this.#inputController.isDispatchingSubmission,
-					refreshIdentity: () =>
-						setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd()),
-					validate: text => this.#inputController.validateCompanionEditText(text),
-					submit: (text, id, images, verify) => submit(text, id, images, undefined, undefined, verify),
-				}),
+				turns: protectedTuning
+					? undefined
+					: createCompanionTurns(this, {
+							dispatching: () => this.#inputController.isDispatchingSubmission,
+							refreshIdentity: () =>
+								setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd()),
+							validate: text => this.#inputController.validateCompanionEditText(text),
+							submit: (text, id, images, verify) => submit(text, id, images, undefined, undefined, verify),
+						}),
 				overlay: () => {
 					if (
 						this.#isShuttingDown ||
@@ -6792,25 +6822,29 @@ export class InteractiveMode implements InteractiveModeContext {
 							logger.warn("Could not close the managed terminal for restart", { error: errorMessage(error) }),
 						);
 					}),
-				controls: createCompanionControls(this, {
-					bridgeToken: token,
-					imageInput: true,
-					fileInput: true,
-					goal: {
-						current: () => this.#companionGoal(),
-						execute: (verb, admission) => this.#handleCompanionGoalAction(verb, admission),
-					},
-					submitRunning: (text, id, run, images, files) => submit(text, id, images, files, run),
-					submitImmediate: (text, id, input) =>
-						submit(text, id, undefined, undefined, undefined, undefined, input),
-					isCompactionDispatching: item => this.#uiHelpers.isCompactionDispatching(item),
-					compactionDispatching: () => this.#uiHelpers.compactionDispatching(),
-					terminalOnly: () =>
-						this.editorAreaDialogOpen() ||
-						this.shell.overlays.open() ||
-						this.approvalOwnsComposer ||
-						!!this.#extensionUiController.composerAsk(),
-				}),
+				controls: this.#guardCompanionControls(
+					createCompanionControls(this, {
+						bridgeToken: token,
+						imageInput: true,
+						fileInput: true,
+						goal: protectedTuning
+							? undefined
+							: {
+									current: () => this.#companionGoal(),
+									execute: (verb, admission) => this.#handleCompanionGoalAction(verb, admission),
+								},
+						submitRunning: (text, id, run, images, files) => submit(text, id, images, files, run),
+						submitImmediate: (text, id, input) =>
+							submit(text, id, undefined, undefined, undefined, undefined, input),
+						isCompactionDispatching: item => this.#uiHelpers.isCompactionDispatching(item),
+						compactionDispatching: () => this.#uiHelpers.compactionDispatching(),
+						terminalOnly: () =>
+							this.editorAreaDialogOpen() ||
+							this.shell.overlays.open() ||
+							this.approvalOwnsComposer ||
+							!!this.#extensionUiController.composerAsk(),
+					}),
+				),
 				complete: (text, signal) =>
 					completeCompanionSlashArgument(
 						text,
@@ -6846,6 +6880,27 @@ export class InteractiveMode implements InteractiveModeContext {
 		} catch (error) {
 			this.showWarning(errorMessage(error));
 		}
+	}
+
+	#guardCompanionControls(controls: CompanionControls): CompanionControls {
+		if (!tuningAdvisor()) return controls;
+		return {
+			...controls,
+			models: undefined,
+			agentChat: undefined,
+			snapshot: () => ({
+				...controls.snapshot(),
+				agents: [],
+				runningModel: undefined,
+				effort: undefined,
+				goal: undefined,
+				inspection: undefined,
+			}),
+			execute: (action, verify, signal) => {
+				if (!tuningControlAllowed(action.op)) return Promise.reject(new Error(TUNING_COMMAND_BLOCKED));
+				return controls.execute(action, verify, signal);
+			},
+		};
 	}
 
 	*#companionCommandNames(): IterableIterator<string> {
@@ -7580,7 +7635,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * POSIX replaces the process image; the Windows launcher waits for this runtime to exit before relaunching.
 	 */
 	async restart(): Promise<void> {
-		if (this.#isShuttingDown) return;
+		if (this.#isShuttingDown || this.#blockTuningCommand()) return;
 		try {
 			// Bun can return a cached process.cwd() after the directory is unlinked. Linux fails
 			// `realpath(".")`; macOS still resolves the removed path, so stat what it names.
@@ -8549,7 +8604,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleContextCommand();
 	}
 
+	#blockTuningCommand(): boolean {
+		if (!tuningAdvisor()) return false;
+		this.showWarning(TUNING_COMMAND_BLOCKED);
+		return true;
+	}
+
 	#vibeSessionTransitionBlocked(): boolean {
+		if (this.#blockTuningCommand()) return true;
 		if (!this.vibeModeEnabled) return false;
 		this.showWarning("Exit vibe mode first.");
 		return true;
@@ -8784,6 +8846,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Start or stop the realtime voice surface. */
 	async handleLiveCommand(): Promise<void> {
+		if (this.#blockTuningCommand()) return;
 		const blocker = this.#liveStartBlocker();
 		if (blocker) {
 			this.showWarning(blocker);
@@ -8800,6 +8863,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async showDebugSelector(): Promise<void> {
+		if (this.#blockTuningCommand()) return;
 		await this.#selectorController.showDebugSelector();
 	}
 
@@ -8808,6 +8872,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showAgentHub(options?: AgentHubOpenOptions): void {
+		if (this.#blockTuningCommand()) return;
 		// On a tray host the key goes into the tray (or nothing); with its agents off it opens the hub.
 		if (options?.trayFirst && this.#trayShown()) {
 			if (this.hud.tray.focusTray() || cfgDisplayPinnedAgents.get(settings) !== "off") return;
@@ -8823,12 +8888,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);
 	}
 
-	handleBashCommand(command: string, excludeFromContext?: boolean): Promise<void> {
-		return this.#commandController.handleBashCommand(command, excludeFromContext);
+	async handleBashCommand(command: string, excludeFromContext?: boolean): Promise<void> {
+		if (this.#blockTuningCommand()) return;
+		await this.#commandController.handleBashCommand(command, excludeFromContext);
 	}
 
-	handlePythonCommand(code: string, excludeFromContext?: boolean): Promise<void> {
-		return this.#commandController.handlePythonCommand(code, excludeFromContext);
+	async handlePythonCommand(code: string, excludeFromContext?: boolean): Promise<void> {
+		if (this.#blockTuningCommand()) return;
+		await this.#commandController.handlePythonCommand(code, excludeFromContext);
 	}
 
 	async handleMCPCommand(text: string): Promise<void> {
@@ -8864,6 +8931,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showSettingsSelector(): void {
+		if (this.#blockTuningCommand()) return;
 		this.#selectorController.showSettingsSelector();
 	}
 
@@ -8872,6 +8940,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showAdvisorConfigure(): void {
+		if (this.#blockTuningCommand()) return;
 		this.#selectorController.showAdvisorConfigure();
 	}
 
@@ -8888,10 +8957,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showGitUi(revision?: string): void {
+		if (this.#blockTuningCommand()) return;
 		void this.#selectorController.showGitTui(revision);
 	}
 
 	showModelSelector(options?: { temporaryOnly?: boolean }): void {
+		if (this.#blockTuningCommand()) return;
 		this.#selectorController.showModelSelector(options);
 	}
 
@@ -8903,16 +8974,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#selectorController.showPluginSelector(mode);
 	}
 
-	showUserMessageSelector(options?: RewindOpen): Promise<void> {
-		return this.#selectorController.showUserMessageSelector(options);
+	async showUserMessageSelector(options?: RewindOpen): Promise<void> {
+		if (this.#blockTuningCommand()) return;
+		await this.#selectorController.showUserMessageSelector(options);
 	}
 
 	showCopySelector(): Promise<void> {
 		return this.#selectorController.showCopySelector();
 	}
 
-	showTreeSelector(): Promise<void> {
-		return this.#selectorController.showTreeSelector();
+	async showTreeSelector(): Promise<void> {
+		if (this.#blockTuningCommand()) return;
+		await this.#selectorController.showTreeSelector();
 	}
 
 	showThinkingSelector(): void {
@@ -8920,10 +8993,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showSessionSelector(source?: ForeignSessionSource): void {
+		if (this.#blockTuningCommand()) return;
 		void this.#selectorController.showSessionSelector(source);
 	}
 
 	async handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void> {
+		if (this.#blockTuningCommand()) return;
 		await this.#selectorController.handleResumeSession(sessionPath, options);
 	}
 
@@ -8944,6 +9019,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async showProviderSetup(): Promise<void> {
+		if (this.#blockTuningCommand()) return;
 		const { runProviderSetupWizard } = await import("./setup");
 		await runProviderSetupWizard(this);
 	}
@@ -9052,6 +9128,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
+		if (tuningAdvisor()) return Promise.resolve(false);
 		return this.#btwController.askWhileWorking(message);
 	}
 

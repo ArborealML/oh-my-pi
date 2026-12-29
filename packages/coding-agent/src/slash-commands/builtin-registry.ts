@@ -4,6 +4,8 @@ import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
 import type { InteractiveModeContext } from "../modes/types";
 import type { AgentSession } from "../session/agent-session";
+import { tuningAdvisor } from "../session/companion-tuning";
+import { TUNING_COMMAND_BLOCKED, tuningSlashCommandAllowed } from "../session/companion-tuning-guards";
 import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import {
@@ -221,6 +223,9 @@ async function dispatchBuiltinSlashCommand(
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused",
 ): Promise<string | boolean> {
+	if (tuningAdvisor() && !tuningSlashCommandAllowed(parsed.name, parsed.args)) {
+		throw new Error(TUNING_COMMAND_BLOCKED);
+	}
 	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
 	if (!command) return false;
 	if (parsed.args.length > 0 && !command.allowArgs) return false;

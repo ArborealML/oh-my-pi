@@ -160,7 +160,7 @@ describe("managed provider setup", () => {
 		}
 	}, 15_000);
 
-	it("loads an installed provider extension and removes its methods and models when uninstalled", async () => {
+	it("lists a signed-in extension provider for setup but not for protected tuning", async () => {
 		const fixture = await profileFixture();
 		try {
 			const extension = path.join(fixture.profile, "extensions", "provider-fixture.ts");
@@ -173,18 +173,27 @@ describe("managed provider setup", () => {
 				oauth: { name: "Fixture Login", login: async () => { throw new Error(${JSON.stringify(CANARY)}); } },
 			});`,
 			);
-			const installed = await request(fixture, { op: "list" });
-			expect(fixtureProvider(installed)).toMatchObject({
+			const auth = new AuthStorage(
+				await SqliteAuthCredentialStore.open(path.join(fixture.profile, "agent.db"), { encrypt: false }),
+			);
+			try {
+				await auth.credentials.upsert(PROVIDER, { type: "api_key", source: "login", key: CANARY });
+			} finally {
+				auth.close();
+			}
+			const installed = fixtureProvider(await request(fixture, { op: "list" }));
+			expect(installed).toMatchObject({
+				connected: true,
 				methods: [{ id: PROVIDER, name: "Fixture Login" }],
-				models: [{ id: "fixture-model", name: "Fixture Model" }],
 			});
+			expect(installed?.models).toEqual([{ id: MODEL, name: "Fixture Model" }]);
 			expect(await request(fixture, { op: "login", provider: PROVIDER, method: "openai-codex" })).toMatchObject({
 				kind: "error",
 				message: expect.stringContaining("method"),
 			});
 			expect((await request(fixture, { op: "login", provider: PROVIDER, method: PROVIDER }))?.kind).toBe("error");
 			await fs.unlink(extension);
-			expect(fixtureProvider(await request(fixture, { op: "list" }))).toBeUndefined();
+			expect(fixtureProvider(await request(fixture, { op: "list" }))).toMatchObject({ methods: [], models: [] });
 		} finally {
 			await fs.rm(fixture.root, { recursive: true, force: true });
 		}
@@ -221,6 +230,7 @@ describe("managed provider setup", () => {
 			expect(fixtureProvider(await request(fixture, { op: "list" }))).toMatchObject({
 				connected: true,
 				accounts: [],
+				models: [{ id: MODEL, tuningAvailable: true }],
 			});
 			const select = { op: "select", provider: PROVIDER, model: "fixture-model" } as const;
 			reject = 404;
@@ -280,7 +290,7 @@ describe("managed provider setup", () => {
 			expect(fixtureProvider(await request(fixture, { op: "list" }))).toMatchObject({
 				connected: true,
 				accounts: [{ label: "Saved API key" }],
-				models: [{ id: MODEL }],
+				models: [{ id: MODEL, tuningAvailable: true }],
 			});
 			seenAuth = null;
 			expect(await request(fixture, select)).toEqual({ kind: "done" });
@@ -497,6 +507,12 @@ ${sharedOrigin}`,
 				}
 				expect(refreshed?.models.map(model => model.id)).toEqual([MODEL]);
 				expect(seen).toContain("/v1/models");
+
+				seen.length = 0;
+				expect(fixtureProvider(await request(fixture, { op: "list" }))?.models).toMatchObject([
+					{ id: MODEL, tuningAvailable: true },
+				]);
+				expect(seen).toEqual([]);
 				expect(await request(fixture, { op: "select", provider: PROVIDER, model: MODEL })).toEqual({
 					kind: "done",
 				});

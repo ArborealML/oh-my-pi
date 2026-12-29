@@ -33,8 +33,15 @@ import type { TodoPhase } from "../src/tools/details/todo";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../src/tools/todo";
 import { Shell, type OverlayProjection } from "../src/ui/shell/shell";
 import { initTheme } from "../src/ui/theme/service";
+import { EventBus } from "../src/utils/event-bus";
 import { messageTexts, useSessionHarness } from "./helpers/agent-session-8";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
+
+interface AirProgress {
+	phase?: string;
+	prefill?: string;
+	decode?: string;
+}
 
 interface StateFrame {
 	type: "state";
@@ -86,7 +93,7 @@ interface StateFrame {
 				links?: { registered?: string; starts?: string[]; completed?: string; agents?: string[] };
 			})[];
 		}[];
-		controls?: ControlState;
+		controls?: ControlState & { airProgress?: AirProgress };
 	};
 }
 
@@ -119,8 +126,10 @@ type Frame =
 	| {
 			type: "stream";
 			id: string;
+			branch: string;
 			stream: string;
 			activity?: string;
+			airProgress?: AirProgress;
 			reasoning?: StateFrame["state"]["reasoning"];
 			providerRows?: StateFrame["state"]["messages"];
 	  };
@@ -138,6 +147,7 @@ function link(
 		history?: () => readonly AgentMessage[];
 		receipts?: CompanionReceipts;
 		activity?: () => string | undefined;
+		airProgressEvents?: EventBus;
 		journalRevision?: () => Promise<string | undefined>;
 		checkpoint?: () => Promise<string | undefined>;
 		changes?: () => Promise<{ edits: []; truncated: boolean }>;
@@ -3848,7 +3858,7 @@ it("reports the latest persisted compaction on the active branch without replayi
 it("sends coalesced absolute text without private thinking and clears partial text in the completed state", async () => {
 	const connection = link(async () => {});
 	try {
-		await connection.next("state");
+		const { state: initial } = await connection.next("state");
 		const message = assistantMessage([{ type: "thinking", thinking: "private reasoning" }]);
 		connection.session.partial = message;
 		const text = { type: "text" as const, text: "" };
@@ -3861,7 +3871,12 @@ it("sends coalesced absolute text without private thinking and clears partial te
 				assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta, partial: message },
 			});
 		}
-		expect(await connection.next("stream")).toEqual({ type: "stream", id: "first", stream: "the answer is here" });
+		expect(await connection.next("stream")).toEqual({
+			type: "stream",
+			id: "first",
+			branch: initial.branch,
+			stream: "the answer is here",
+		});
 		connection.session.partial = null;
 		connection.session.messages.push(message);
 		connection.bridge.onSessionEvent({ type: "message_end", message });
@@ -4012,7 +4027,13 @@ it("coalesces classified reasoning separately from the answer and collapses it a
 			{ id: earlierId, text: "Earlier summary", summary: true, active: false },
 			{ id: currentId, text: "Check [masked] ", summary: false, active: true },
 		];
-		expect(await connection.next("stream")).toEqual({ type: "stream", id: "first", stream: "", reasoning: open });
+		expect(await connection.next("stream")).toEqual({
+			type: "stream",
+			id: "first",
+			branch: initial.branch,
+			stream: "",
+			reasoning: open,
+		});
 		connection.reconnect();
 		const { state: reconnected } = await connection.next("state");
 		expect(reconnected.revision).toBe(initial.revision);
@@ -4029,13 +4050,20 @@ it("coalesces classified reasoning separately from the answer and collapses it a
 			{ id: earlierId, text: "Earlier summary", summary: true, active: false },
 			{ id: currentId, text: "Corrected [redacted]", summary: true, active: false },
 		];
-		expect(await connection.next("stream")).toEqual({ type: "stream", id: "first", stream: "", reasoning: closed });
+		expect(await connection.next("stream")).toEqual({
+			type: "stream",
+			id: "first",
+			branch: initial.branch,
+			stream: "",
+			reasoning: closed,
+		});
 
 		const answer = assistantMessage([...corrected.content, { type: "text", text: "The answer" }]);
 		connection.update({ type: "text_delta", contentIndex: index + 1, delta: "The answer", partial: answer });
 		expect(await connection.next("stream")).toEqual({
 			type: "stream",
 			id: "first",
+			branch: initial.branch,
 			stream: "The answer",
 			reasoning: closed,
 		});
@@ -4308,6 +4336,106 @@ it("updates phase without streaming private reasoning or changing the command re
 		connection.bridge.changed();
 		expect((await connection.next("state")).state.controls?.activity).toBeUndefined();
 		expect(JSON.stringify(connection.received)).not.toContain("private-word");
+	} finally {
+		connection.close();
+	}
+});
+
+it("streams AIR phase and rates without replacing controls or retaining rates from another request", async () => {
+	const events = new EventBus();
+	const connection = link(async () => {}, {
+		airProgressEvents: events,
+		activity: () => "Working",
+		controls: {
+			snapshot: () => ({ running: true, queue: [], agents: [] }),
+			async execute() {},
+			dispose() {},
+		},
+	});
+	const emit = (request: string, kind: string, progress?: object, sessionId = "first") =>
+		events.emit("air:progress:v1", { sessionId, request, kind, progress });
+	try {
+		const initial = (await connection.next("state")).state;
+		expect(initial.controls?.airProgress).toBeUndefined();
+
+		const prefill = { phase: "Reading Context (35.5%)", prefill: "1325.5 tok/s" };
+		emit("first-call", "start", prefill);
+		const first = await connection.next("stream");
+		expect(first.airProgress).toEqual(prefill);
+		expect(first.activity).toBe("Working");
+
+		const decoding = { phase: "Reasoning", prefill: "1325.5 tok/s", decode: "~17.2 tok/s" };
+		emit("first-call", "update", decoding);
+		expect((await connection.next("stream")).airProgress).toEqual(decoding);
+
+		connection.bridge.notice("Check");
+		const snapshot = (await connection.next("state")).state;
+		expect(snapshot.controls?.airProgress).toEqual(decoding);
+		expect(snapshot.revision).toBe(initial.revision);
+
+		emit("second-call", "start", { phase: "Submitting" });
+		emit("first-call", "update", { phase: "Responding", decode: "999.0 tok/s" });
+		emit("first-call", "clear");
+		emit("second-call", "update", { phase: "Responding" }, "foreign-session");
+		expect((await connection.next("stream")).airProgress).toEqual({ phase: "Submitting" });
+
+		emit("second-call", "update", {
+			phase: "raw AIR diagnostic",
+			prefill: "0.0 tok/s",
+			decode: "42.1 tok/s",
+			diagnostic: "do not send this",
+		});
+		expect((await connection.next("stream")).airProgress).toEqual({ decode: "42.1 tok/s" });
+
+		emit("second-call", "update", { phase: "Reading Context (100.0%)\n", decode: "42.1 tok/s\n" });
+		expect((await connection.next("stream")).airProgress).toBeUndefined();
+		expect(JSON.stringify(connection.received)).not.toMatch(/diagnostic|999\.0|first-call|second-call/);
+	} finally {
+		connection.close();
+	}
+});
+
+it("clears AIR progress on request end and branch transitions even while controls remain running", async () => {
+	const events = new EventBus();
+	const connection = link(async () => {}, {
+		airProgressEvents: events,
+		controls: {
+			snapshot: () => ({ running: true, queue: [], agents: [] }),
+			async execute() {},
+			dispose() {},
+		},
+	});
+	const emit = (request: string, kind: string, progress?: object) =>
+		events.emit("air:progress:v1", { sessionId: connection.session.id, request, kind, progress });
+	try {
+		const first = (await connection.next("state")).state;
+		const working = { phase: "Responding", decode: "30.0 tok/s" };
+		emit("finished", "start", working);
+		expect((await connection.next("stream")).airProgress).toEqual(working);
+		emit("finished", "clear");
+		emit("finished", "update", working);
+		expect((await connection.next("stream")).airProgress).toBeUndefined();
+
+		emit("old-branch", "start", working);
+		expect((await connection.next("stream")).airProgress).toEqual(working);
+		connection.session.transitioning = true;
+		connection.bridge.changed();
+		const clear = await connection.next("stream");
+		expect(clear.branch).toBe(first.branch);
+		expect(clear.airProgress).toBeUndefined();
+
+		connection.session.navigation++;
+		connection.session.transitioning = false;
+		emit("old-branch", "update", working);
+		connection.bridge.changed();
+		const replacement = (await connection.next("state")).state;
+		expect(replacement.controls?.airProgress).toBeUndefined();
+		expect(replacement.branch).not.toBe(first.branch);
+
+		emit("new-branch", "start", { phase: "Queued" });
+		const queued = await connection.next("stream");
+		expect(queued.branch).toBe(replacement.branch);
+		expect(queued.airProgress).toEqual({ phase: "Queued" });
 	} finally {
 		connection.close();
 	}

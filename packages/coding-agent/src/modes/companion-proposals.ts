@@ -1,4 +1,5 @@
 import { errorMessage } from "@oh-my-pi/pi-utils";
+import { tuningAdvisor } from "../session/companion-tuning";
 import { CompanionAnswerRejected, type CompanionDialog } from "./companion-bridge";
 
 type ProposalPresentation = (() => void) & { update(remote?: CompanionDialog): void };
@@ -45,6 +46,7 @@ export async function requestSessionProposal(
 	signal?: AbortSignal,
 ): Promise<ProposalOutcome> {
 	if (signal?.aborted) return { status: "canceled" };
+	if (tuningAdvisor()) return { status: "unavailable", reason: "Tuning sessions cannot propose other sessions." };
 	if (!prompt.trim() || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return { status: "invalid" };
 	const binding = hosts.get(id);
 	if (!binding) return { status: "unavailable" };

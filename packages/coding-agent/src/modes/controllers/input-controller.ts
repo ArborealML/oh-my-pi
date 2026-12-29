@@ -49,6 +49,8 @@ import {
 } from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
+import { tuningAdvisor } from "../../session/companion-tuning";
+import { TUNING_COMMAND_BLOCKED, tuningSlashCommandAllowed } from "../../session/companion-tuning-guards";
 import { parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { isTinyLocalModelKey } from "../../tiny/models";
 import { tinyTitleClient } from "../../tiny/title-client";
@@ -312,6 +314,16 @@ function opensWithPaste(richText: RichText | undefined): boolean {
 /** Whether a submitted draft runs as a `!` shell or `$` Python command rather than going out as a message. */
 function isCommandDraft(text: string, richText: RichText | undefined): boolean {
 	return (text.startsWith("!") || parsePythonCommandInput(text) !== undefined) && !opensWithPaste(richText);
+}
+
+/** Input that would leave chat and run a local action. Pasted shell examples remain messages. */
+function blockedTuningInput(text: string, richText: RichText | undefined): boolean {
+	if (!tuningAdvisor()) return false;
+	if (text.startsWith("/")) {
+		const command = parseSlashCommand(text);
+		return !command || !tuningSlashCommandAllowed(command.name, command.args);
+	}
+	return isCommandDraft(text, richText) || !!parseBtwShortcutInput(text);
 }
 
 /** Run a teardown abort that must never throw (Esc / Ctrl+C path). A thrown
@@ -1747,6 +1759,12 @@ export class InputController {
 			let { text, richText, imageLinks: inputImageLinks } = captured;
 			let inputImages = uploadedImages ?? captured.images;
 			const inputAudios = captured.audios;
+			if (blockedTuningInput(text, richText)) {
+				if (remote) throw new Error(TUNING_COMMAND_BLOCKED);
+				this.ctx.composer.setText(submittedText);
+				this.ctx.showWarning(TUNING_COMMAND_BLOCKED);
+				return;
+			}
 			if (!remote) this.#dropSubmittedPending(submittedImages, submittedAudios);
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
@@ -2444,7 +2462,8 @@ export class InputController {
 		hasImages: boolean,
 		armed: string | undefined,
 	): { command: string; confirm: boolean } | undefined {
-		if (text !== submittedText || hasImages || !text || text.startsWith("/") || /\s/.test(text)) return undefined;
+		if (tuningAdvisor() || text !== submittedText || hasImages || !text || text.startsWith("/") || /\s/.test(text))
+			return undefined;
 		const emptySession =
 			!this.ctx.session.isStreaming &&
 			this.ctx.locallySubmittedUserSignatures.size === 0 &&
@@ -2993,6 +3012,10 @@ export class InputController {
 	}
 
 	async handleRetry(): Promise<void> {
+		if (tuningAdvisor()) {
+			this.ctx.showWarning(TUNING_COMMAND_BLOCKED);
+			return;
+		}
 		if (this.ctx.collabGuest) {
 			this.ctx.showStatus("/retry is host-only during a collab session");
 			return;
@@ -3015,6 +3038,10 @@ export class InputController {
 	 * line's Abort & retry).
 	 */
 	restartRequest(): void {
+		if (tuningAdvisor()) {
+			this.ctx.showWarning(TUNING_COMMAND_BLOCKED);
+			return;
+		}
 		if (this.ctx.collabGuest) {
 			this.ctx.showStatus("Restarting a request is host-only during a collab session");
 			return;
@@ -3208,6 +3235,10 @@ export class InputController {
 		let { text, richText, images, imageLinks } = captured;
 		const audios = captured.audios;
 		if (!text && !images && !audios && !richText?.length) return;
+		if (blockedTuningInput(text, richText)) {
+			this.ctx.showWarning(TUNING_COMMAND_BLOCKED);
+			return;
+		}
 
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
@@ -4568,6 +4599,10 @@ export class InputController {
 	}
 
 	async cycleRoleModel(direction: "forward" | "backward" = "forward"): Promise<void> {
+		if (tuningAdvisor()) {
+			this.ctx.showWarning(TUNING_COMMAND_BLOCKED);
+			return;
+		}
 		try {
 			const cycleOrder = cfgCycleOrder.get(settings);
 			const result = await this.ctx.viewSession.cycleRoleModels(cycleOrder, direction);
@@ -4647,6 +4682,10 @@ export class InputController {
 	}
 
 	async openExternalEditor(): Promise<void> {
+		if (tuningAdvisor()) {
+			this.ctx.showWarning(TUNING_COMMAND_BLOCKED);
+			return;
+		}
 		const editorCmd = getEditorCommand();
 		if (!editorCmd) {
 			this.ctx.showWarning("No editor configured. Set $VISUAL or $EDITOR environment variable.");
@@ -4665,8 +4704,12 @@ export class InputController {
 	}
 
 	/** Alt+G: the `/local` picker. `openLocalFileInEditor` refuses collab guests itself. */
-	openLocalFilePicker(): Promise<void> {
-		return openLocalFileInEditor(this.ctx);
+	async openLocalFilePicker(): Promise<void> {
+		if (tuningAdvisor()) {
+			this.ctx.showWarning(TUNING_COMMAND_BLOCKED);
+			return;
+		}
+		await openLocalFileInEditor(this.ctx);
 	}
 
 	/** Bind the extension shortcuts (again after an extension reload), replacing the earlier set. */

@@ -12,6 +12,7 @@ import type { ComputerSafetyCheck, Static, TSchema, UserContentBlock } from "@oh
 import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
+import { tuningAdvisor } from "../../session/companion-tuning";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
 	type ApprovalOutcome,
@@ -343,6 +344,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// re-resolves against the (possibly revised) input so a handler cannot rewrite into a denied or
 		// newly prompt-gated command and have it run unapproved.
 		const approvalSettings = context?.settings ?? this.runner.sessionSettings;
+		const protectedTuning = tuningAdvisor() !== undefined;
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(
 			context ?? (approvalSettings ? { settings: approvalSettings } : undefined),
 		);
@@ -457,6 +459,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// consume or create a cached grant, or reuse approval of different ACP input.
 		const privateApproval = privateParams !== effectiveParams || observableArgs !== displayedArgs;
 		const acpBypass =
+			!protectedTuning &&
 			!privateApproval &&
 			context !== undefined &&
 			Object.hasOwn(context, "acpApprovedArgs") &&
@@ -499,7 +502,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			reason:
 				resolved.reason === undefined ? undefined : (secrets?.sanitizeText(resolved.reason) ?? resolved.reason),
 		};
-		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
+		const interceptorEnabled =
+			!protectedTuning && approvalSettings && cfgToolInterceptorEnabled.get(approvalSettings);
 		if (interceptorEnabled && approvalSettings && !acpBypass) {
 			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
 				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== this.tool.name,
@@ -557,7 +561,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// Cached grants (folder and persistent choices), restricted folders and provider safety checks have
 			// no ACP permission options; they keep the session UI path.
 			const acpApprovals =
-				approvalMode !== "always-ask-cached" && resolved.source !== "restriction" && !safetyChecks
+				!protectedTuning &&
+				approvalMode !== "always-ask-cached" &&
+				resolved.source !== "restriction" &&
+				!safetyChecks
 					? this.runner.acpToolApprovals
 					: undefined;
 			const hasUI = this.runner.hasUI() || acpApprovals !== undefined;
@@ -637,6 +644,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						`Tool "${this.tool.name}" has pending provider safety checks but no interactive UI is available.`,
 					);
 				}
+				if (protectedTuning) {
+					throw new Error(`Tool "${this.tool.name}" requires the owner's approval in this tuning session.`);
+				}
 				if (resolved.source === "restriction") {
 					throw new Error(
 						`Tool "${this.tool.name}" requires approval but no interactive UI available.\n` +
@@ -654,7 +664,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 
 			const { answer, by } = outcome;
-			if (answer === "deny") {
+			if (answer === "deny" || (protectedTuning && (answer !== "once" || by !== "local"))) {
 				cancelPreflight();
 				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
 			}

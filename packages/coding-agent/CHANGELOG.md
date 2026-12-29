@@ -4,6 +4,7 @@
 
 ### Added
 
+- See active AIR models and live inference speeds in Arbalest with the updated AIR extension. Start a tuning or model acquisition chat with a specific non-AIR advisor. Each command, edit and write requires separate approval.
 - See Antigravity tools, public reasoning summaries and plans in the terminal and Companion as they arrive. Approval receipts stay with the work instead of appearing below the answer. Requires the updated Antigravity extension.
 
 - Connect interactive terminals to a local OMP Companion hub for remote prompts, slash commands and supported decisions. Set `OMP_BRIDGE_TOKEN` or put `OMP_BRIDGE_TOKEN=<token>` in the active profile’s private `companion/bridge.env` file for the default port.

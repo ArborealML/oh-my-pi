@@ -15,6 +15,7 @@ import {
 import type { TodoPhase, TodoStatus } from "../tools/details/todo";
 import { truncateHeadBytes, truncateTailBytes } from "../tools/streaming-output";
 import type { OverlayProjection } from "../ui/shell/shell";
+import type { EventBus } from "../utils/event-bus";
 import { commandOutput, type CommandOutput, type CommandOutputReply } from "./command-output";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import type { CompanionChanges } from "./companion-changes";
@@ -86,6 +87,46 @@ const TERMINAL_DIALOG_NOTICE = "Finish the open dialog in the terminal.";
 const MAX_AGENT_CHAT_CACHE = 4;
 const LEGACY_ACTIVITY = "external-agent-activity";
 const LEGACY_TOOL_LOG = "dev.arboreal.omp-antigravity.tool-log";
+const AIR_PROGRESS_EVENT = "air:progress:v1";
+const AIR_PHASES: Record<string, true> = {
+	Submitting: true,
+	Queued: true,
+	"Switching model": true,
+	"Waiting for AIR": true,
+	"Waiting for AIR restart": true,
+	Reasoning: true,
+	Responding: true,
+	"Preparing Tool": true,
+};
+const AIR_CONTEXT_PHASE = /^Reading Context \((?:(?:[0-9]|[1-9][0-9])\.[0-9]|100\.0)%\)$/;
+const AIR_RATE = /^~?(?:0|[1-9][0-9]{0,15})(?:\.[0-9]{1,3})? tok\/s$/;
+
+interface AirProgress {
+	phase?: string;
+	prefill?: string;
+	decode?: string;
+}
+
+function airRate(value: unknown): string | undefined {
+	if (typeof value !== "string" || value.length > 27 || !value.endsWith(" tok/s") || !AIR_RATE.test(value))
+		return undefined;
+	const rate = Number(value.slice(value.startsWith("~") ? 1 : 0, -6));
+	return rate > 0 && rate <= Number.MAX_SAFE_INTEGER ? value : undefined;
+}
+
+function airProgress(value: unknown): AirProgress | undefined {
+	if (!isRecord(value)) return undefined;
+	const label = value.phase;
+	const phase =
+		typeof label === "string" &&
+		label.length <= 32 &&
+		(Object.hasOwn(AIR_PHASES, label) || (label.endsWith(")") && AIR_CONTEXT_PHASE.test(label)))
+			? label
+			: undefined;
+	const prefill = airRate(value.prefill);
+	const decode = airRate(value.decode);
+	if (phase || prefill || decode) return { phase, prefill, decode };
+}
 
 interface ToolMetadata {
 	id: string;
@@ -178,6 +219,7 @@ interface CompanionHost {
 	journalRevision?(): Promise<string | undefined>;
 	checkpoint?(): Promise<string | undefined>;
 	activity?(): string | undefined;
+	airProgressEvents?: Pick<EventBus, "on">;
 	history?(): readonly AgentMessage[];
 	context?(): Context | undefined;
 	compactedAt?(): number | undefined;
@@ -340,6 +382,7 @@ interface JournalProof {
 
 interface SentView {
 	activity?: string;
+	airProgress?: AirProgress;
 	branch: string;
 	journalRevision?: string;
 	cloneCheckpoint?: true;
@@ -400,6 +443,8 @@ export class CompanionBridge {
 	#goalRequest?: { controller: AbortController; sessionId: string; branch: string };
 	#turnLeaf: string | null | undefined;
 	#controls?: ControlState;
+	#airRequest?: { id: string; scope: string; progress?: AirProgress };
+	#unsubscribeAirProgress?: () => void;
 	#queuePreview?: { sessionId: string; revision: string; targets: readonly string[] };
 	#inputRun?: object;
 	#output?: {
@@ -457,7 +502,30 @@ export class CompanionBridge {
 
 	start(starting = false): void {
 		this.#starting = starting;
+		this.#unsubscribeAirProgress ??= this.host.airProgressEvents?.on(AIR_PROGRESS_EVENT, event =>
+			this.#onAirProgress(event),
+		);
 		this.#connect();
+	}
+
+	#onAirProgress(event: unknown): void {
+		if (!isRecord(event) || typeof event.request !== "string" || !event.request || event.request.length > 64) return;
+		const view = this.host.view();
+		if (view.transitioning || event.sessionId !== view.id) return;
+		const scope = this.#scope(view);
+		if (event.kind === "start") {
+			this.#airRequest = { id: event.request, scope, progress: airProgress(event.progress) };
+		} else {
+			const request = this.#airRequest;
+			if (request?.id !== event.request || request.scope !== scope) return;
+			if (event.kind === "clear") this.#airRequest = undefined;
+			else if (event.kind === "update") {
+				const progress = airProgress(event.progress);
+				if (Bun.deepEquals(progress, request.progress)) return;
+				request.progress = progress;
+			} else return;
+		}
+		this.changed();
 	}
 
 	ready(): void {
@@ -497,6 +565,9 @@ export class CompanionBridge {
 
 	close(): void {
 		this.#closed = true;
+		this.#unsubscribeAirProgress?.();
+		this.#unsubscribeAirProgress = undefined;
+		this.#airRequest = undefined;
 		this.#lostInstallation();
 		this.#proposals?.release();
 		this.#proposals = undefined;
@@ -600,6 +671,7 @@ export class CompanionBridge {
 			case "agent_pause":
 			case "manual_compaction_end":
 			case "auto_compaction_end":
+				this.#airRequest = undefined;
 				this.#transcriptDirty = true;
 				this.#retirePartial();
 				break;
@@ -612,6 +684,8 @@ export class CompanionBridge {
 				break;
 			case "manual_compaction_start":
 			case "auto_compaction_start":
+				this.#airRequest = undefined;
+				break;
 			case "queue_update":
 			case "todo_auto_clear":
 				break;
@@ -1763,14 +1837,17 @@ export class CompanionBridge {
 		if (view.transitioning) {
 			this.#journal = undefined;
 			this.#overlay = undefined;
+			this.#airRequest = undefined;
 			this.#retirePartial(view.partial ?? this.#eventPartial ?? this.#partial);
-			if (previous && (previous.reasoning || previous.providerRows)) {
+			if (previous && (previous.reasoning || previous.providerRows || previous.airProgress)) {
+				previous.airProgress = undefined;
 				previous.reasoning = undefined;
 				if (previous.providerRows) previous.stream = "";
 				previous.providerRows = undefined;
 				this.#send(socket, {
 					type: "stream",
 					id: previous.id,
+					branch: previous.branch,
 					stream: previous.stream,
 					activity: previous.activity,
 				});
@@ -1843,6 +1920,7 @@ export class CompanionBridge {
 			context = this.host.context?.();
 		}
 		const scope = this.#scope(view);
+		if (this.#airRequest?.scope !== scope) this.#airRequest = undefined;
 		if (this.#streamScope !== undefined && this.#streamScope !== scope) this.#retirePartial();
 		this.#streamScope = scope;
 		const partial = view.partial === this.#retiredPartial ? null : view.partial;
@@ -1904,8 +1982,11 @@ export class CompanionBridge {
 		const notice = terminalOnly ? TERMINAL_DIALOG_NOTICE : this.#notice?.text;
 		const compactionNotice = terminalOnly ? undefined : this.#notice?.compactionNotice;
 		// Display-only progress must not invalidate controls or resend the transcript.
-		const activity =
-			controls && (controls.running || view.busy) ? this.#activity(partial, controls.running) : undefined;
+		const running = controls?.running ?? false;
+		const displayProgress = controls !== undefined && (running || view.busy);
+		const activity = displayProgress ? this.#activity(partial, running) : undefined;
+		if (!displayProgress) this.#airRequest = undefined;
+		const airProgress = this.#airRequest?.progress;
 		const pending = this.#hasPendingManagedWork(controls);
 		const busy =
 			this.#starting ||
@@ -1932,6 +2013,7 @@ export class CompanionBridge {
 		}
 		const next: SentView = {
 			activity,
+			airProgress,
 			revision,
 			branch,
 			journalRevision,
@@ -1994,7 +2076,7 @@ export class CompanionBridge {
 					cloneCheckpoint,
 					receipts: this.host.receipts?.scope,
 					installation: true,
-					controls: activity ? { ...controls, activity } : controls,
+					controls: controls && (activity || airProgress ? { ...controls, activity, airProgress } : controls),
 					policy: next.policy,
 					session: { id, title, project, busy, managed, live: true },
 					messages,
@@ -2018,10 +2100,20 @@ export class CompanionBridge {
 		} else if (
 			previous.stream !== stream ||
 			previous.activity !== activity ||
+			!Bun.deepEquals(previous.airProgress, airProgress) ||
 			previous.reasoning !== reasoning ||
 			previous.providerRows !== providerRows
 		) {
-			this.#send(socket, { type: "stream", id: view.id, stream, activity, reasoning, providerRows });
+			this.#send(socket, {
+				type: "stream",
+				id: view.id,
+				branch,
+				stream,
+				activity,
+				airProgress,
+				reasoning,
+				providerRows,
+			});
 		}
 	}
 

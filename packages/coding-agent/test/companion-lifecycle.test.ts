@@ -1,5 +1,6 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { richTextToLlmText } from "@oh-my-pi/pi-coding-agent/atoms";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-root";
@@ -7,8 +8,10 @@ import { COMPANION_FILE_HEADING, persistCompanionFiles } from "@oh-my-pi/pi-codi
 import {
 	companionJournalRevision,
 	companionRestartExecutable,
+	companionRestartRequest,
 	prepareCompanionLaunch,
 	readCompanionStartPrompt,
+	readCompanionTuningStart,
 	verifyCompanionUpgrade,
 	waitForCompanionAdmission,
 	waitForCompanionStartAcceptance,
@@ -71,6 +74,29 @@ describe("approved Companion starts", () => {
 		["side question command", " ? Do a separate task"],
 	])("refuses %s", async (_name, prompt) => {
 		await expect(readCompanionStartPrompt(promptBody(prompt))).rejects.toThrow(/must contain text/);
+	});
+});
+
+describe("approved tuning starts", () => {
+	const request = {
+		mode: "tune" as const,
+		prompt: "Inspect the host configuration",
+		provider: "anthropic",
+		model: "advisor/v1",
+	};
+
+	it("requires a separate, exact advisor identity and plain kickoff text", async () => {
+		const body = (value: unknown) => input(encoder.encode(JSON.stringify(value)));
+		await expect(readCompanionTuningStart(body(request))).resolves.toEqual({
+			prompt: request.prompt,
+			tuning: { mode: request.mode, provider: request.provider, model: request.model },
+		});
+		await expect(readCompanionTuningStart(body({ ...request, model: "advisor/../other" }))).rejects.toThrow(
+			/advisor/,
+		);
+		await expect(readCompanionTuningStart(body({ ...request, provider: "AIR" }))).rejects.toThrow(/outside AIR/);
+		await expect(readCompanionTuningStart(body({ ...request, mode: "other" }))).rejects.toThrow(/valid mode/);
+		await expect(readCompanionTuningStart(body({ ...request, prompt: "/restart" }))).rejects.toThrow(/command/);
 	});
 });
 
@@ -178,7 +204,7 @@ describe.skipIf(!process.getuid)("Companion copy isolation", () => {
 		const open = fs.promises.open;
 		return spyOn(fs.promises, "open").mockImplementation(async (name, flags, mode) => {
 			const handle = await open(name, flags, mode);
-			if (name === file && typeof flags === "number" && (flags & fs.constants.O_NOFOLLOW)) {
+			if (name === file && typeof flags === "number" && flags & fs.constants.O_NOFOLLOW) {
 				const read = handle.read.bind(handle);
 				handle.read = (async (buffer: Buffer, offset: number, length: number, position: number | null) => {
 					handle.read = read;
@@ -236,7 +262,9 @@ describe.skipIf(!process.getuid)("Companion copy isolation", () => {
 						},
 					});
 					expect(await Bun.file(file).text()).toContain("result appeared only on the source");
-					expect(await Bun.file(manager.getSessionFile()!).text()).not.toContain("result appeared only on the source");
+					expect(await Bun.file(manager.getSessionFile()!).text()).not.toContain(
+						"result appeared only on the source",
+					);
 				} finally {
 					await manager.close();
 				}
@@ -425,6 +453,129 @@ describe.skipIf(!process.getuid)("Companion copy isolation", () => {
 		} finally {
 			await source.close();
 		}
+	});
+});
+
+describe.skipIf(!process.getuid)("protected Companion tuning journals", () => {
+	const dirs = useTempAgentDir("omp-companion-tuning-");
+	const kickoff = {
+		op: "start-tuning",
+		prompt: "Inspect the host configuration",
+		tuning: { mode: "get_new_model", provider: "anthropic", model: "advisor/v1" },
+	} as const;
+
+	beforeEach(() => {
+		spyOn(os, "homedir").mockReturnValue(fs.realpathSync(dirs.dir));
+	});
+	afterEach(() => {
+		spyOn(os, "homedir").mockRestore();
+	});
+
+	function setup(granted = true) {
+		const root = getSessionsDir();
+		const owners = path.join(root, ".companion-owners");
+		const cwd = path.join(os.homedir(), ".arbalest", "tuning", "target-v1");
+		fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
+		fs.mkdirSync(owners, { recursive: true, mode: 0o700 });
+		const identity = (dir: string) => {
+			const stat = fs.lstatSync(dir, { bigint: true });
+			return `${stat.dev}:${stat.ino}`;
+		};
+		if (granted)
+			fs.writeFileSync(path.join(cwd, ".companion-tuning-workspace"), `${identity(cwd)}\n`, { mode: 0o600 });
+		const storage = new FileSessionStorage(root);
+		const ctx = {
+			omp: fs.realpathSync(process.execPath),
+			profile: dirs.dir,
+			profileName: undefined,
+			cwd,
+			root,
+			owners,
+			bucket: SessionManager.getDefaultSessionDir(cwd, undefined, storage),
+			context: [dirs.dir, cwd, root, owners].map(identity).join(":"),
+		};
+		return { ctx, storage };
+	}
+
+	it("refuses normal launches anywhere in the tuning namespace and protected launches without a grant", async () => {
+		const { ctx, storage } = setup(false);
+		await expect(prepareCompanionLaunch(ctx, { op: "new" }, storage)).rejects.toThrow(/protected tuning session/);
+		await expect(prepareCompanionLaunch(ctx, kickoff, storage)).rejects.toThrow(/workspace is unavailable/);
+	});
+
+	it.each(["fork-tuning", "clone-tuning"] as const)("keeps the approved advisor through %s and resume", async op => {
+		const { ctx, storage } = setup();
+		const source = await prepareCompanionLaunch(ctx, kickoff, storage);
+		const id = source.manager.getSessionId();
+		let closed = false;
+		try {
+			source.manager.appendModelChange("different/history-model");
+			source.manager.appendMessage({ role: "user", content: "Saved work", timestamp: 500 });
+			const revision = (await companionJournalRevision(source.manager))!;
+			await expect(prepareCompanionLaunch(ctx, { op: "clone", id, revision }, storage)).rejects.toThrow(
+				/protected tuning session/,
+			);
+			if (op === "fork-tuning") {
+				await source.manager.close();
+				closed = true;
+			}
+			const copy = await prepareCompanionLaunch(ctx, { op, id, revision }, storage);
+			const copiedId = copy.manager.getSessionId();
+			let copiedRevision: string;
+			try {
+				expect(copiedId).not.toBe(id);
+				copiedRevision = (await companionJournalRevision(copy.manager))!;
+			} finally {
+				await copy.manager.close();
+			}
+			const resumed = await prepareCompanionLaunch(
+				ctx,
+				{ op: "resume-tuning", id: copiedId, revision: copiedRevision },
+				storage,
+			);
+			try {
+				expect(resumed.tuning).toMatchObject({ ...kickoff.tuning, id: copiedId });
+			} finally {
+				await resumed.manager.close();
+			}
+		} finally {
+			if (!closed) await source.manager.close();
+		}
+	});
+
+	it("refuses a supervisor restart when the saved advisor changes, even if the new advisor is valid", async () => {
+		const { ctx, storage } = setup();
+		const { manager, tuning } = await prepareCompanionLaunch(ctx, kickoff, storage);
+		if (!tuning) {
+			await manager.close();
+			throw new Error("Expected a protected tuning identity");
+		}
+		await manager.close();
+		const notice = {
+			op: "restart-tuning",
+			id: tuning.id,
+			file: tuning.file,
+			timestamp: tuning.timestamp,
+			prompt: kickoff.prompt,
+		} as const;
+		expect(() => companionRestartRequest({ ...notice, op: "restart" }, tuning)).toThrow(/approved managed session/);
+		expect(() => companionRestartRequest({ ...notice, id: "different-session" }, tuning)).toThrow(
+			/approved managed session/,
+		);
+		const restart = companionRestartRequest(notice, tuning);
+		expect(restart).not.toHaveProperty("prompt");
+		const reopened = await prepareCompanionLaunch(ctx, restart, storage);
+		try {
+			expect(reopened.tuning).toMatchObject(kickoff.tuning);
+		} finally {
+			await reopened.manager.close();
+		}
+
+		const record = path.join(ctx.owners, `tuning-${tuning.id}.json`);
+		fs.chmodSync(record, 0o600);
+		fs.writeFileSync(record, JSON.stringify({ ...tuning, model: "advisor/v2" }));
+		fs.chmodSync(record, 0o400);
+		await expect(prepareCompanionLaunch(ctx, restart, storage)).rejects.toThrow(/identity.*changed/);
 	});
 });
 

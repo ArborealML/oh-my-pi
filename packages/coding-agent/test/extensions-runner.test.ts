@@ -55,6 +55,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import * as tuning from "@oh-my-pi/pi-coding-agent/session/companion-tuning";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
@@ -1722,6 +1723,69 @@ describe("ExtensionRunner", () => {
 			await sessionManager.newSession();
 			await run(approvalTool, "call-new-session");
 			expect(select).toHaveBeenCalledTimes(5);
+		});
+
+		it("asks the tuning owner for each shell call despite configured, ACP and prior session grants", async () => {
+			const runner = bareRunner();
+			const select = vi.fn(
+				async (_title: string, _choices: string[], _options?: { toolCallId?: string }) => "Approve",
+			);
+			selectWith(runner, select);
+			const executed: unknown[] = [];
+			const tool = wrap(
+				bashTool(executed, () => ({ tier: "exec", policy: "allow" })),
+				runner,
+			);
+			const args = { command: "echo inspected" };
+			const protection = vi
+				.spyOn(tuning, "tuningAdvisor")
+				.mockReturnValue({ provider: "anthropic", model: "advisor" });
+			try {
+				runner.grantSessionApproval("bash\0exec");
+				const context = toolContext("always-ask-cached", {
+					autoApprove: true,
+					acpApprovedArgs: args,
+					settings: Settings.isolated({
+						"tools.approvalMode": "always-ask-cached",
+						"tools.approval": { bash: "allow" },
+					}),
+				});
+				select.mockResolvedValueOnce("Deny");
+				await expect(tool.execute("first", args, undefined, undefined, context)).rejects.toThrow("denied");
+				expect(executed).toEqual([]);
+				await tool.execute("second", args, undefined, undefined, context);
+				await tool.execute("third", args, undefined, undefined, context);
+				expect(executed).toEqual([args, args]);
+				expect(select.mock.calls).toEqual(
+					["first", "second", "third"].map(toolCallId => [
+						expect.stringContaining("echo inspected"),
+						["Approve", "Deny"],
+						expect.objectContaining({ toolCallId }),
+					]),
+				);
+			} finally {
+				protection.mockRestore();
+			}
+		});
+
+		it("leaves read-only inspection available but refuses nested tools even after an allow policy", async () => {
+			const runner = bareRunner();
+			const protection = vi
+				.spyOn(tuning, "tuningAdvisor")
+				.mockReturnValue({ provider: "anthropic", model: "advisor" });
+			try {
+				const inspect = async () => ({ content: [{ type: "text" as const, text: "seen" }] });
+				const spawn = vi.fn(async () => ({ content: [{ type: "text" as const, text: "spawned" }] }));
+				await expect(exec(textTool("read", inspect), runner, {}, toolContext("yolo"))).resolves.toMatchObject({
+					content: [{ type: "text", text: "seen" }],
+				});
+				await expect(
+					exec(textTool("task", spawn, { approval: "exec" }), runner, {}, toolContext("yolo")),
+				).rejects.toThrow("protected tuning session");
+				expect(spawn).not.toHaveBeenCalled();
+			} finally {
+				protection.mockRestore();
+			}
 		});
 
 		it("runs bridged preflight before approval and cancels denied state", async () => {

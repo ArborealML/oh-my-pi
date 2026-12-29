@@ -43,6 +43,7 @@ import {
 	type ProviderInteraction,
 	type ProviderRow,
 } from "./companion-providers";
+import { parseTuningIdentity } from "./companion-tuning";
 import { resolveRoleModelFull } from "./role-models";
 
 const NEEDS_AUTH = "The provider did not accept the credentials. Check the key or sign in again.";
@@ -164,11 +165,29 @@ export function providerLiteralKey(raw: string): string {
 	return key;
 }
 
+async function startupTuningModels(registry: ModelRegistry): Promise<Map<string, Set<string>>> {
+	// Protected tuning starts from the profile and local caches, before any extension registers a provider.
+	await registry.hydrateCredentialScopedModelCaches();
+	const idsByProvider = new Map<string, Set<string>>();
+	for (const model of registry.getAll()) {
+		if (!model.input.includes("text") || !registry.hasConfiguredAuth(model)) continue;
+		const { provider, id } = model;
+		if (!parseTuningIdentity({ mode: "tune", provider, model: id })) continue;
+		const resolved = registry.find(provider, id);
+		if (resolved?.provider !== provider || resolved.id !== id) continue;
+		let ids = idsByProvider.get(provider);
+		if (!ids) idsByProvider.set(provider, (ids = new Set()));
+		ids.add(id);
+	}
+	return idsByProvider;
+}
+
 function catalog(
 	auth: AuthStorage,
 	registry: ModelRegistry,
 	settings: Settings,
 	runtime: ReadonlySet<string>,
+	tuningModels: ReadonlyMap<string, ReadonlySet<string>> | undefined,
 ): ProviderCatalog {
 	const allModels = registry.getAll();
 	const models = allModels.filter(isChat);
@@ -227,6 +246,8 @@ function catalog(
 		const expired = credentials.some(({ credential }) => credential.type === "oauth" && credential.expires <= now);
 		const rejected = credentials.some(row => auth.usage.authRejection(id, row.id) !== undefined);
 		const enabled = !disabled.has(id) && providerPauseReason(id) === undefined;
+		const connected = enabled && (available.has(id) || Boolean(source) || credentials.length > 0);
+		const tuningIds = connected ? tuningModels?.get(id) : undefined;
 		const credentialsAllowed = enabled && allowsProviderCredentials(registry, id, providerModels);
 		const latest = new Map<string, { fraction?: number; reset?: number }>();
 		const activeIdentities = new Set(
@@ -269,7 +290,7 @@ function catalog(
 		providers.push({
 			id,
 			name: expose(authPolicyFor(id) ? providerDisplayName(id) : (methods.get(id)?.[0]?.name ?? id)) || id,
-			connected: enabled && (available.has(id) || Boolean(source) || credentials.length > 0),
+			connected,
 			methods: credentialsAllowed
 				? (methods.get(id) ?? [])
 						.filter(method => visibleId(method.id))
@@ -286,7 +307,11 @@ function catalog(
 			}),
 			models: catalogModels
 				.filter(model => visibleId(model.id))
-				.map(model => ({ id: model.id, name: expose(model.name) || model.id })),
+				.map(model => ({
+					id: model.id,
+					name: expose(model.name) || model.id,
+					tuningAvailable: tuningIds?.has(model.id) || undefined,
+				})),
 			key:
 				credentialsAllowed &&
 				source?.kind !== "config" &&
@@ -490,6 +515,8 @@ export async function runProviderAction(
 			fetch: keylessDiscoveryOrigins ? discoveryFetch(keylessDiscoveryOrigins) : fetchWithKey,
 			autoDiscoverAccounts: false,
 		});
+		const tuningModels = action.op === "list" ? await startupTuningModels(registry) : undefined;
+		verify();
 		const { extensions, runtime } = await discoverAndLoadExtensions(
 			cfgExtensions.get(settings),
 			scope.cwd,
@@ -565,7 +592,7 @@ export async function runProviderAction(
 				}
 				await registry.refresh(action.refresh ? "online" : "offline");
 				verify();
-				return catalog(auth, registry, settings, runtimeProviders);
+				return catalog(auth, registry, settings, runtimeProviders, tuningModels);
 			}
 			case "login": {
 				const method = loginMethods(auth).find(
