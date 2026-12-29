@@ -1,6 +1,12 @@
 Wait only when blocked with nothing else to do.
 Blocks on background jobs/services you started, or on the answer to a question you sent this run{% if subagent %}, or on your parent's next message{% endif %}.
 Nothing you started running and no answer owed? Returns at once; so does a wait on an agent that is idle with nothing to wake it, or that is waiting on you.
+{% if ownerRequests %}
+- To await a recorded My Tasks request, pass its request ID as `owner`. Keep working until only blocked work remains.
+- Do not wait just because a request exists. Do not poll My Tasks while waiting. Handle whichever awaited reply or background result arrives first.
+- A progress update is not a result. Answer a clarification with `update_owner_request` using `comment`. Do not create a new request.
+- Treat a decline, return, or withdrawal as an end to the request, not a success. If the owner says to handle it yourself, follow that guidance only within the stated scope.
+{% endif %}
 - MUST wait only on your own jobs/services, or rarely the answer to a question that blocks you.
 - NEVER wait for another agent's progress or for messages nobody owes you.
 - Agent you wait on is waiting on you? Answer it first.

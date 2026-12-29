@@ -20,6 +20,7 @@ import type { CompanionFile } from "../src/modes/companion-files";
 import { requestSessionProposal } from "../src/modes/companion-proposals";
 import { CompanionReceipts } from "../src/modes/companion-receipts";
 import type { CompanionTurns } from "../src/modes/companion-turns";
+import { type AttachmentOffer, UPLOAD_CHUNK } from "../src/modes/companion-uploads";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
 import { companionCheckpoint } from "../src/session/companion-checkpoint";
@@ -102,6 +103,7 @@ type Frame =
 	| { type: "checkpoint"; id: string; request: string; journalRevision?: string }
 	| { type: "receipt"; id: string; request: string; command: string; status: string }
 	| { type: "history"; messages: StateFrame["state"]["messages"]; history: StateFrame["state"]["history"] }
+	| { type: "imagechunk"; ticket: string; offset: number; size: number; mime: string; data: string }
 	| { type: "explorer"; request: string; reply: { kind: string; truncated?: boolean } }
 	| {
 			type: "agentchat";
@@ -122,6 +124,9 @@ type Frame =
 	| { type: "forked"; id: string; request: string; session: string }
 	| { type: "result"; id: string; request: string; error?: string }
 	| { type: "queuepreview"; id: string; request: string; images: Omit<ImageContent, "type">[]; files: CompanionFile[] }
+	| { type: "queuepreviewstream"; id: string; request: string; attachments: AttachmentOffer[] }
+	| { type: "queuepreviewchunk"; request: string; index: number; offset: number; data: string; error?: string }
+	| { type: "uploadack"; request: string; index: number; offset: number; error?: string }
 	| { type: "completions"; id: string; request: string; items: string[]; windows?: number[] }
 	| {
 			type: "stream";
@@ -2276,14 +2281,18 @@ it("rejects malformed or over-limit attachments as a whole and accepts an image-
 		);
 		expect((await send("wrong-mime", [{ ...pixel, mimeType: "image/gif" }])).error).toMatch(/image data/i);
 		expect((await send("invalid-base64", [{ ...pixel, data: `${pixel.data}#` }])).error).toMatch(/image data/i);
-		expect((await send("too-many", Array(5).fill(pixel))).error).toMatch(/up to four/i);
 		const half = { ...pixel, data: pixel.data.padEnd(3 * 1024 * 1024, "A") };
 		expect((await send("too-large", [half, half, pixel])).error).toMatch(/6 MiB/i);
 		expect(submitted).toHaveLength(0);
 		expect(
-			(await send("valid", [{ ...pixel, url: "https://private/image", path: "/private/host.png" }])).error,
+			(
+				await send("valid", [
+					{ ...pixel, url: "https://private/image", path: "/private/host.png" },
+					...Array(5).fill(pixel),
+				])
+			).error,
 		).toBeUndefined();
-		expect(submitted).toEqual([{ text: "", images: [pixel] }]);
+		expect(submitted).toEqual([{ text: "", images: Array(6).fill(pixel) }]);
 	} finally {
 		connection.close();
 	}
@@ -2339,7 +2348,7 @@ it("rejects invalid file batches without sending any part of them and accepts a 
 		expect((await send("no-name", [{ ...file, name: "" }])).error).toMatch(/name and data/i);
 		expect((await send("bad-padding-bits", [file, { ...empty, data: "AR==" }])).error).toMatch(/base64/i);
 		expect((await send("missing-padding", [{ ...file, data: "AP8" }])).error).toMatch(/base64/i);
-		expect((await send("too-many", [file, empty, file, empty], [pixel])).error).toMatch(/up to four/i);
+		expect((await send("too-many", [file, empty, file, empty, file], [pixel])).error).toMatch(/up to four/i);
 		const full = { ...file, data: "A".repeat(6 * 1024 * 1024) };
 		expect((await send("too-large-together", [full], [pixel])).error).toMatch(/6 MiB/i);
 		expect((await send("slash", [file], undefined, "  /clear")).error).toMatch(/not a command/i);
@@ -2494,7 +2503,7 @@ it("projects image bytes in their own rows without leaking tool metadata or priv
 	}
 });
 
-it("uses a separate six MiB snapshot budget for newest complete images without dropping older text", async () => {
+it("keeps inline images within the snapshot budget and leaves tickets for older images", async () => {
 	const connection = link(async () => {});
 	try {
 		const newer = { ...pixel, data: pixel.data.padEnd(6 * 1024 * 1024, "B") };
@@ -2505,9 +2514,122 @@ it("uses a separate six MiB snapshot budget for newest complete images without d
 		const { state } = await connection.next("state");
 		expect(state.messages).toEqual([
 			{ role: "user", text: "Old caption", timestamp: 1 },
+			{
+				role: "image",
+				text: `omp-attachment:${new Bun.CryptoHasher("sha256").update(Buffer.from(pixel.data, "base64")).digest("hex")}`,
+			},
 			{ role: "user", text: "New caption", timestamp: 2 },
 			{ role: "image", text: `data:image/png;base64,${newer.data}` },
 		]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("streams typed assistant raster bytes over five MiB without putting them in the state frame", async () => {
+	const connection = link(async () => {});
+	try {
+		// The wire validates the format header. Trailing bytes exercise several chunks without rasterizing a large image.
+		const raw = Buffer.alloc(5 * 1024 * 1024 + 9, 0x41);
+		Buffer.from(pixel.data, "base64").copy(raw);
+		const image = { ...pixel, data: raw.toString("base64").replace(/=+$/, ""), url: "file:///private.png" };
+		connection.session.messages.push(assistantMessage([{ type: "text", text: "Preview" }, image]));
+		const ticket = `omp-attachment:${new Bun.CryptoHasher("sha256").update(raw).digest("hex")}`;
+		const { state } = await connection.next("state");
+		expect(state.messages).toEqual([
+			{ role: "assistant", text: "Preview", timestamp: 1 },
+			{ role: "image", text: ticket, timestamp: 1 },
+		]);
+		const chunkSize = 768 * 1024;
+		for (let offset = 0; offset < raw.length; offset += chunkSize) {
+			connection.send({ type: "imagechunk", id: "first", branch: state.branch, ticket, offset });
+			const { data, ...header } = await connection.next("imagechunk");
+			expect(header).toEqual({ type: "imagechunk", ticket, offset, size: raw.length, mime: "image/png" });
+			expect(Buffer.from(data, "base64").equals(raw.subarray(offset, offset + chunkSize))).toBe(true);
+		}
+		connection.send({ type: "imagechunk", id: "first", branch: state.branch, ticket, offset: raw.length });
+		expect(await connection.next("imagechunk")).toEqual({
+			type: "imagechunk",
+			ticket,
+			offset: raw.length,
+			size: 0,
+			mime: "",
+			data: "",
+		});
+	} finally {
+		connection.close();
+	}
+});
+
+it("serves older history images only while their published branch is current", async () => {
+	const oldImage = { ...pixel, data: pixel.data.padEnd(6 * 1024 * 1024 + 4, "A") };
+	const oldBytes = Buffer.from(oldImage.data, "base64");
+	const ticket = `omp-attachment:${new Bun.CryptoHasher("sha256").update(oldBytes).digest("hex")}`;
+	const source: AgentMessage[] = [
+		{
+			role: "toolResult",
+			toolCallId: "read-id",
+			toolName: "read",
+			content: [oldImage],
+			isError: false,
+			timestamp: 1,
+		},
+		...Array.from({ length: 200 }, (_, i): AgentMessage => ({
+			role: "user",
+			content: `New message ${i}`,
+			timestamp: i + 2,
+		})),
+	];
+	const connection = link(async () => {}, { history: () => source });
+	try {
+		const { state } = await connection.next("state");
+		expect(state.messages.some(row => row.role === "image")).toBe(false);
+		const action = { type: "imagechunk", id: "first", branch: state.branch, ticket, offset: oldBytes.length - 2 };
+		connection.send(action);
+		expect((await connection.next("imagechunk")).size).toBe(0);
+
+		connection.send({
+			type: "history",
+			id: "first",
+			branch: state.branch,
+			request: "older",
+			before: state.history.before,
+		});
+		const page = await connection.next("history");
+		expect(page.messages.at(-1)).toEqual({ role: "image", text: ticket });
+		connection.send(action);
+		const tail = await connection.next("imagechunk");
+		expect(tail.data).toBe(oldBytes.subarray(action.offset).toString("base64"));
+		expect(tail.size).toBe(oldBytes.length);
+
+		connection.send({ ...action, id: "another-session" });
+		expect((await connection.next("imagechunk")).size).toBe(0);
+		connection.session.navigation++;
+		connection.send(action);
+		expect((await connection.next("imagechunk")).size).toBe(0);
+	} finally {
+		connection.close();
+	}
+});
+
+it("does not issue a ticket from a text reference, a hidden image, or masked raster bytes", async () => {
+	const hidden = { ...pixel, data: pixel.data.padEnd(6 * 1024 * 1024 + 4, "A") };
+	const masked = { ...pixel, data: `${hidden.data}secretRASTER` };
+	const connection = link(async () => {}, { mask: text => text.replaceAll("secretRASTER", "[masked]") });
+	try {
+		const ticket = `omp-attachment:${new Bun.CryptoHasher("sha256").update(Buffer.from(hidden.data, "base64")).digest("hex")}`;
+		const maskedTicket = `omp-attachment:${new Bun.CryptoHasher("sha256").update(Buffer.from(masked.data, "base64")).digest("hex")}`;
+		connection.session.messages.push(
+			{ role: "custom", customType: "hidden", content: [hidden], display: false, timestamp: 1 },
+			{ role: "user", content: ticket, timestamp: 2 },
+			assistantMessage([masked]),
+		);
+		const { state } = await connection.next("state");
+		expect(state.messages).toEqual([{ role: "user", text: ticket, timestamp: 2 }]);
+		for (const denied of [ticket, maskedTicket]) {
+			connection.send({ type: "imagechunk", id: "first", branch: state.branch, ticket: denied, offset: 0 });
+			expect((await connection.next("imagechunk")).data).toBe("");
+		}
 	} finally {
 		connection.close();
 	}
@@ -2918,6 +3040,126 @@ it("fences queue edits by the published target even when a replacement has the s
 		});
 		expect((await connection.next("result")).error).toMatch(/session changed/i);
 		expect(calls).toBe(2);
+	} finally {
+		connection.close();
+	}
+});
+
+it("assembles bounded chunks into typed images only at submission", async () => {
+	const original = Buffer.concat([Buffer.from(pixel.data, "base64"), Buffer.alloc(UPLOAD_CHUNK)]);
+	const submitted: ImageContent[] = [];
+	const connection = link(
+		async (_text, _id, images) => {
+			if (images) for (const image of images) submitted.push(image);
+		},
+		{
+			controls: {
+				snapshot: () => ({ running: false, agents: [], queue: [], images: true, files: true }),
+				execute: async () => {},
+				dispose: () => {},
+			},
+		},
+	);
+	try {
+		const { state } = await connection.next("state");
+		const { branch, revision } = state;
+		const id = state.session.id;
+		const request = "upload";
+		connection.send({
+			type: "uploadstart",
+			id,
+			branch,
+			revision,
+			request,
+			index: 0,
+			attachment: { kind: "image", mime: pixel.mimeType, size: original.length },
+		});
+		expect(await connection.next("uploadack")).toEqual({ type: "uploadack", request, index: 0, offset: 0 });
+		for (let offset = 0; offset < original.length; offset += UPLOAD_CHUNK) {
+			const end = Math.min(offset + UPLOAD_CHUNK, original.length);
+			connection.send({
+				type: "uploadchunk",
+				id,
+				request,
+				index: 0,
+				offset,
+				data: original.subarray(offset, end).toString("base64"),
+			});
+			expect(await connection.next("uploadack")).toEqual({ type: "uploadack", request, index: 0, offset: end });
+		}
+		expect(submitted).toEqual([]);
+		connection.send({ type: "uploadsubmit", id, request, revision, text: "", mode: "submit" });
+		expect(await connection.next("result")).toEqual({ type: "result", id, request });
+		expect(submitted).toEqual([{ ...pixel, data: original.toString("base64") }]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("does not remove a large queued draft until its entire preview is read", async () => {
+	const image = { ...pixel, data: pixel.data + "AAAA".repeat(UPLOAD_CHUNK * 2) };
+	const originalSize = Buffer.byteLength(image.data, "base64");
+	const target = { id: "steer", text: "Review", attachments: ["Image #1"] };
+	const request = "preview";
+	let queued = true;
+	const connection = link(async () => {}, {
+		controls: {
+			snapshot: () => ({
+				running: true,
+				agents: [],
+				queue: queued ? [target.text] : [],
+				queueTargets: queued ? [target] : [],
+				queueOrder: queued ? [target.id] : [],
+				steering: queued ? 1 : 0,
+			}),
+			execute: async action => {
+				if (action.op === "previewQueued") return { images: [image], files: [] };
+				if (action.op === "recallQueued") queued = false;
+			},
+			dispose: () => {},
+		},
+	});
+	try {
+		const { state } = await connection.next("state");
+		const id = state.session.id;
+		const revision = state.revision;
+		const targets = [target.id];
+		connection.send({ type: "control", id, revision, request, action: { op: "previewQueuedStream", targets } });
+		expect(await connection.next("queuepreviewstream")).toEqual({
+			type: "queuepreviewstream",
+			id,
+			request,
+			attachments: [{ kind: "image", mime: pixel.mimeType, size: originalSize }],
+		});
+		const recall = (request: string, queuePreview: string) =>
+			connection.send({
+				type: "control",
+				id,
+				revision,
+				request,
+				queuePreview,
+				action: { op: "recallQueued", targets },
+			});
+		recall("early", request);
+		expect((await connection.next("result")).error).toMatch(/recover the queued attachments/i);
+		for (let offset = 0; offset < originalSize; offset += UPLOAD_CHUNK) {
+			connection.send({ type: "queuepreviewnext", id, request, index: 0, offset });
+			const chunk = await connection.next("queuepreviewchunk");
+			const start = (offset / 3) * 4;
+			expect(chunk).toEqual({
+				type: "queuepreviewchunk",
+				request,
+				index: 0,
+				offset,
+				data: image.data.slice(start, start + (UPLOAD_CHUNK / 3) * 4),
+			});
+		}
+		recall("not-owner", "wrong-preview");
+		expect((await connection.next("result")).error).toMatch(/recover the queued attachments/i);
+		expect(queued).toBe(true);
+		recall("full", request);
+		expect(await connection.next("result")).toEqual({ type: "result", id, request: "full" });
+		expect(queued).toBe(false);
 	} finally {
 		connection.close();
 	}

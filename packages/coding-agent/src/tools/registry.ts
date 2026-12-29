@@ -47,6 +47,7 @@ import type { AsyncNotifyEntry, AsyncNotifySource } from "../session/async-notif
 import type { ClientBridge } from "../session/client-bridge";
 import type { CostGateApi } from "../session/cost-gate";
 import type { CustomMessage } from "../session/messages";
+import type { OwnerRequests } from "../session/owner-requests";
 import type { UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
@@ -80,6 +81,7 @@ import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
+import { ownerRequestToolFactories } from "./owner-requests";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ProposeSessionTool } from "./propose-session";
 import { ReadTool } from "./read";
@@ -204,6 +206,8 @@ export interface ToolSession {
 	canPromptUser?: boolean;
 	/** Keep `ask` in a headless fork's roster; execution still requires UI. */
 	advertiseHeadlessAsk?: boolean;
+	/** Live, authenticated capability for this session's My Tasks requests. */
+	readonly ownerRequests?: OwnerRequests;
 	/** Register the `vibe_*` tools in a `/tan` clone of a vibe-mode parent; every call fails. */
 	advertiseVibeTools?: boolean;
 	/** The user approves `cfg://` writes for this session (top-level TUI session only). */
@@ -668,6 +672,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	ast_grep: s => new AstGrepTool(s),
 	ast_edit: s => new AstEditTool(s),
 	ask: AskTool.createIf,
+	...ownerRequestToolFactories,
 	propose_session: ProposeSessionTool.createIf,
 	debug: DebugTool.createIf,
 	eval: s => new EvalTool(s),
@@ -897,6 +902,7 @@ async function buildBuiltinToolPlan(
 		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
 		if (name === "ask") return cfgAskEnabled.get(session.settings);
+		if (Object.hasOwn(ownerRequestToolFactories, name)) return session.ownerRequests !== undefined;
 		if (name === "context_notes" || name === "new_context")
 			return cfgCompactionExperimentalContextManagement.get(session.settings);
 		if (name === "checkpoint" || name === "rewind")

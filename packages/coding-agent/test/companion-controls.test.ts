@@ -1110,12 +1110,19 @@ it("recalls the chronological suffix across queues without changing earlier targ
 
 	const initial = controls.snapshot();
 	expect(initial.queue).toEqual(["Start recall", compaction.text, "Earlier follow-up", "Later follow-up"]);
-	const [oldStart, compact, keep, later] = initial.queueTargets!.map(target => target!.id);
-	expect(initial.queueOrder).toEqual([keep, oldStart, later, compact]);
-	await controls.execute({ op: "editQueued", target: oldStart, text: "New text, same send order" });
-	const start = controls.snapshot().queueTargets![0]!.id;
-	expect(controls.snapshot().queueOrder).toEqual([keep, start, later, compact]);
-	await expect(controls.execute({ op: "recallQueued", targets: [oldStart, later, compact] })).rejects.toThrow(
+	const [start, compact, keep, oldLater] = initial.queueTargets!.map(target => target!.id);
+	expect(initial.queueOrder).toEqual([keep, start, oldLater, compact]);
+	for (const target of [start, compact])
+		await expect(controls.execute({ op: "editQueued", target, text: "Never edited in place" })).rejects.toThrow(
+			/Recall this steer/,
+		);
+	expect(agent.peekSteeringQueue()).toEqual([steer]);
+	expect(mode.compactionQueuedMessages).toEqual([compaction]);
+	await controls.execute({ op: "editQueued", target: oldLater, text: "New text, same send order" });
+	const changed = controls.snapshot();
+	const later = changed.queueTargets![3]!.id;
+	expect(changed.queueOrder).toEqual([keep, start, later, compact]);
+	await expect(controls.execute({ op: "recallQueued", targets: [start, oldLater, compact] })).rejects.toThrow(
 		/cannot be restored/,
 	);
 	await expect(controls.execute({ op: "recallQueued", targets: [start, compact, later] })).rejects.toThrow(
@@ -1133,6 +1140,9 @@ it("recalls the chronological suffix across queues without changing earlier targ
 	});
 	try {
 		await controls.execute({ op: "recallQueued", targets: [start, later, compact] });
+		await expect(controls.execute({ op: "recallQueued", targets: [start, later, compact] })).rejects.toThrow(
+			/cannot be restored/,
+		);
 		expect(observed).toEqual([[[], [earlier], []]]);
 		expect(controls.snapshot().queueOrder).toEqual([keep]);
 	} finally {
@@ -1163,6 +1173,23 @@ it("does not cross a masked or omitted draft to recall visible messages", async 
 	await controls.execute({ op: "recallQueued", targets: [after] });
 	expect(agent.peekSteeringQueue()).toEqual([prior]);
 	expect(agent.peekFollowUpQueue()).toEqual([hidden]);
+
+	// A newly admitted or removed row invalidates the old suffix as a whole.
+	const lastSteer = userMessage("Still pending");
+	agent.steer(lastSteer);
+	const pending = controls.snapshot();
+	const start = pending.queueTargets![1]!.id;
+	const newer = userMessage("New follow-up");
+	agent.followUp(newer);
+	await expect(controls.execute({ op: "recallQueued", targets: [start] })).rejects.toThrow(/cannot be restored/);
+	expect(agent.peekSteeringQueue()).toEqual([prior, lastSteer]);
+	const newTarget = controls.snapshot().queueTargets!.at(-1)!.id;
+	agent.splicePendingQueue("steering", [lastSteer]);
+	await expect(controls.execute({ op: "recallQueued", targets: [start, newTarget] })).rejects.toThrow(
+		/cannot be restored/,
+	);
+	expect(agent.peekFollowUpQueue()).toEqual([hidden, newer]);
+	agent.splicePendingQueue("followUp", [newer]);
 
 	for (let i = 0; i < 128; i++) agent.followUp(userMessage(`Follow-up ${i}`));
 	const capped = controls.snapshot();
@@ -1271,11 +1298,11 @@ it("keeps uploaded input in its selected queue and removes only the chosen origi
 });
 
 it.each(["count", "encoded size"] as const)(
-	"allows individual edits when the combined queued uploads exceed the recall %s limit",
+	"keeps the steer queued when the combined uploads exceed the recall %s limit",
 	async limit => {
 		using dir = TempDir.createSync("omp-companion-recall-budget-");
 		const { entered, response } = interruptibleResponse();
-		const { controls, session, sessionManager, agent } = submissionFixture({ mock: { responses: [response] } });
+		const { controls, session, sessionManager } = submissionFixture({ mock: { responses: [response] } });
 		spyOn(sessionManager, "getArtifactsDir").mockReturnValue(dir.path());
 		const running = session.prompt("First prompt");
 		await entered;
@@ -1295,12 +1322,18 @@ it.each(["count", "encoded size"] as const)(
 			await expect(controls.execute({ op: "previewQueued", targets })).rejects.toThrow(/cannot be restored/);
 			await expect(controls.execute({ op: "recallQueued", targets })).rejects.toThrow(/cannot be restored/);
 
-			const followUpMessage = agent.peekFollowUpQueue()[0]!;
-			await controls.execute({ op: "editQueued", target: steer!.id, text: "Edited steer" });
+			await expect(controls.execute({ op: "editQueued", target: steer!.id, text: "Edited steer" })).rejects.toThrow(
+				/Recall this steer/,
+			);
+			await expect(
+				controls.execute({ op: "editQueuedAttached", target: steer!.id, text: "Edited steer", remove: [0] }),
+			).rejects.toThrow(/Recall this steer/);
+			expect(controls.snapshot().queueTargets).toEqual(before.queueTargets);
+			await controls.execute({ op: "editQueued", target: followUp!.id, text: "Edited follow-up" });
 			const after = controls.snapshot();
-			expect(after.queue).toEqual(["Edited steer", "Follow up"]);
-			expect(after.queueTargets![0]!.attachments).toEqual(steerFiles.map(file => file.name));
-			expect(agent.peekFollowUpQueue()).toEqual([followUpMessage]);
+			expect(after.queue).toEqual(["Steer", "Edited follow-up"]);
+			expect(after.queueTargets![0]).toEqual(steer);
+			expect(after.queueTargets![1]!.attachments).toEqual(followFiles.map(file => file.name));
 		} finally {
 			await session.abort({ deliverQueuedMessages: false });
 			await running;
@@ -1372,21 +1405,21 @@ it("changes only the chosen duplicate and never removes the other message's atta
 it("keeps compaction-held queue slots and media, and refuses a target already taken by the flush", async () => {
 	const { controls, mode } = fixture();
 	const media: ImageContent = { type: "image", mimeType: "image/png", data: "cXVldWVk" };
-	const first: CompactionQueuedMessage = { mode: "followUp", text: "Duplicate" };
-	const attachment: CompactionQueuedMessage = { mode: "steer", text: "", images: [media] };
+	const first: CompactionQueuedMessage = { mode: "steer", text: "Duplicate" };
+	const attachment: CompactionQueuedMessage = { mode: "followUp", text: "", images: [media] };
 	const last: CompactionQueuedMessage = { mode: "followUp", text: "Duplicate" };
 	mode.compactionQueuedMessages = [first, attachment, last];
 	const before = controls.snapshot();
-	expect(before.queueTargets?.[0]?.text).toBe("");
-	const target = before.queueTargets![0]!.id;
+	expect(before.queueTargets?.[1]?.text).toBe("");
+	const target = before.queueTargets![1]!.id;
 	await controls.execute({ op: "editQueued", target, text: "Use the attachment" });
 	expect(mode.compactionQueuedMessages).toEqual([first, { ...attachment, text: "Use the attachment" }, last]);
 	await controls.execute({ op: "cancelQueued", target: before.queueTargets![2]!.id });
 	expect(mode.compactionQueuedMessages).toEqual([first, { ...attachment, text: "Use the attachment" }]);
-	const edited = controls.snapshot().queueTargets![0]!;
+	const edited = controls.snapshot().queueTargets![1]!;
 	await controls.execute({ op: "editQueuedAttached", target: edited.id, text: "Without the image", remove: [0] });
-	expect(mode.compactionQueuedMessages).toEqual([first, { mode: "steer", text: "Without the image" }]);
-	const handoff = controls.snapshot().queueTargets![1]!.id;
+	expect(mode.compactionQueuedMessages).toEqual([first, { mode: "followUp", text: "Without the image" }]);
+	const handoff = controls.snapshot().queueTargets![0]!.id;
 	mode.compactionQueuedMessages = [{ ...first }];
 	await expect(controls.execute({ op: "cancelQueued", target: handoff })).rejects.toThrow("no longer available");
 	expect(mode.compactionQueuedMessages).toEqual([first]);

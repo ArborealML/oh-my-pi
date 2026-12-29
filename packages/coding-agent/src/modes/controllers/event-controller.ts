@@ -16,6 +16,7 @@ import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
+import { ownerRuntimeForSession } from "../../session/owner-requests";
 import type { RequestTrace } from "../../session/request-trace";
 import type { WakeSources } from "../../session/agent-session-events";
 import {
@@ -3420,8 +3421,9 @@ export class EventController {
 				this.ctx.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
 			else this.ctx.runYieldCompaction();
 		}
-		// The user stopped the run themselves: no prediction or toast for it.
-		if (options?.interrupted) return;
+		// A suspended owner wait isn't a completed turn. Don't predict the owner's
+		// reply or send a completion toast while My Tasks is waiting for it.
+		if (options?.interrupted || ownerRuntimeForSession(this.ctx.sessionManager)?.suspended) return;
 		if (this.#settledRunStatus(event, this.#retryPending).state === "done") this.composerPrediction.request();
 		this.sendErrorNotification(event);
 		// A voice call's delegated turn settles quietly (`#settledRunStatus`): no "Complete" toast mid-call.

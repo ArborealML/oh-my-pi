@@ -41,6 +41,7 @@ import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/ski
 import type { InteractiveModeContext, QueueCommandInput, SubmittedUserInput } from "../../modes/types";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { ownerRuntimeForSession } from "../../session/owner-requests";
 import { cfgHideThinkingBlock } from "../../session/settings";
 import {
 	executeBuiltinSlashCommand,
@@ -1346,7 +1347,15 @@ export class InputController {
 		// peer messages) can resume it; its row stays mounted, so this is checked
 		// before the loader's abort.
 		const awaitingAsyncWork = this.ctx.eventController.isAwaitingAsyncWork();
-		if (this.ctx.working === "turn" && !awaitingAsyncWork) {
+		if (
+			!this.ctx.session.isRunActive &&
+			!this.ctx.composer.text().trim() &&
+			ownerRuntimeForSession(this.ctx.sessionManager)?.waiting
+		) {
+			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }).catch(error => {
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+			});
+		} else if (this.ctx.working === "turn" && !awaitingAsyncWork) {
 			this.#confirmTurnStop(confirmed, () => {
 				if (this.ctx.working !== "turn") return;
 				// A turn the model has not answered yet — not even its first reasoning token — is

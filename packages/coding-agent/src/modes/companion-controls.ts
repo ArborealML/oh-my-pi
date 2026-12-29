@@ -8,6 +8,7 @@ import {
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
 import { richTextToPlainCopy } from "../atoms";
 import type { CollabGuestLink } from "../collab/guest";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
@@ -31,6 +32,7 @@ import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings"
 import type { AgentSession } from "../session/agent-session";
 import { isAgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
 import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages";
+import { ownerRuntimeForSession } from "../session/owner-requests";
 import {
 	companionQueuedAttachmentLabels,
 	companionQueuedDraft,
@@ -61,12 +63,14 @@ import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 
 export interface ControlState {
 	running: boolean;
+	ownerWaiting?: boolean;
 	loadFailures?: string[];
 	activity?: string;
 	model?: string;
 	effort?: { current?: string; levels: string[] };
 	images?: true;
 	files?: true;
+	uploadChunks?: true;
 	runningInput?: true;
 	runningAttachments?: true;
 	runningCompletion?: true;
@@ -466,6 +470,9 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			const goal = !current.guest ? options.goal?.current() : undefined;
 			return {
 				running: running(current),
+				ownerWaiting: current.guest
+					? undefined
+					: ownerRuntimeForSession(mode.sessionManager)?.suspended || undefined,
 				model: model && !model.provider.includes("/") ? formatModelString(model) : undefined,
 				loadFailures: current.guest
 					? undefined
@@ -729,11 +736,13 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 							throw new Error("The active run changed or is stopping. Review the session before trying again.");
 						}
 					};
-					const verifyDestination = () => {
+					const verifyDestination = (dispatching: boolean) => {
 						verifyScope();
+						// Once dispatched, isStreaming includes this replacement's own setup.
+						// Keep fencing competing runs through the final agent claim.
 						if (
 							current.inputRun !== run ||
-							session.isStreaming ||
+							(dispatching ? session.agent.state.isStreaming : session.isStreaming) ||
 							session.isAborting ||
 							session.isCompacting ||
 							session.isBashRunning ||
@@ -757,12 +766,12 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 									},
 								});
 								await session.waitForAdmittedSubmissions();
-								const verifyReplacement = () => {
-									verifyDestination();
+								const verifyReplacement = (dispatching: boolean) => {
+									verifyDestination(dispatching);
 									if (session.isRunActive) throw new Error("The interrupted run has not ended.");
 								};
-								verifyReplacement();
-								await dispatch(verifyReplacement);
+								verifyReplacement(false);
+								await dispatch(() => verifyReplacement(true));
 							}),
 					});
 					return;
@@ -787,7 +796,13 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 							session.runStartedAt !== runStartedAt ||
 							(attached && current.inputRun !== inputRun) ||
 							session.isAborting ||
-							(!session.isRunActive && !(interrupt && (session.isStreaming || mode.hasPendingSubmission())))
+							(!session.isRunActive &&
+								!(
+									interrupt &&
+									(session.isStreaming ||
+										mode.hasPendingSubmission() ||
+										ownerRuntimeForSession(mode.sessionManager)?.waiting)
+								))
 						) {
 							throw new Error(
 								"The active run changed or is stopping. Review the current session before trying again.",
@@ -800,6 +815,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 							// Explicit Stop is not Escape: don't move terminal focus or withdraw queued drafts.
 							if (mode.cancelPendingSubmission()) {
 								if (mode.loopModeEnabled) mode.pauseLoop();
+								await ownerRuntimeForSession(mode.sessionManager)?.stop();
 							} else {
 								await session.abort({
 									reason: USER_INTERRUPT_LABEL,
@@ -844,6 +860,13 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					const remove = action.op === "editQueuedAttached" ? action.remove : undefined;
 					let text: string | undefined;
 					if (action.op !== "cancelQueued") {
+						if (
+							target.queue === "steering" ||
+							(target.queue === "compaction" && target.item.deref()?.mode === "steer")
+						)
+							throw new Error(
+								"Recall this steer to the composer before editing it. You can also edit it from the terminal.",
+							);
 						text = action.text;
 						if (!editable) throw new Error("Edit this queued message from the terminal.");
 						if (
@@ -951,8 +974,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 							(target.queue === "steering" ? steering : followUp).add(item);
 							if (preview) {
 								const upload = current.queueUploads.get(item);
-								if (upload?.images) preview.images.push(...upload.images);
-								if (upload?.files) preview.files.push(...upload.files);
+								if (upload?.images) for (const image of upload.images) preview.images.push(image);
+								if (upload?.files) for (const file of upload.files) preview.files.push(file);
 							}
 						}
 					}
@@ -1604,14 +1627,14 @@ function queueDisplay(
 	const queued = scope.session.getCompanionQueue();
 	const result: string[] = [];
 	const targets: NonNullable<ControlState["queueTargets"]> = [];
-	const order: { position: number; id: string; upload?: QueueUpload }[] = [];
+	const order: { position: number; id: string }[] = [];
 	// Only the last barrier matters to a suffix; keep it even when its row
 	// was omitted by the display limit or is owned by an in-progress dispatch.
 	let barrier = -1;
-	const noteOrder = (item: object, id?: string, upload?: QueueUpload) => {
+	const noteOrder = (item: object, id?: string) => {
 		if (!canWrite) return;
 		const position = getQueuedMessageOrder(item);
-		if (id && position !== undefined) order.push({ position, id, upload });
+		if (id && position !== undefined) order.push({ position, id });
 		else barrier = Math.max(barrier, position ?? Number.POSITIVE_INFINITY);
 	};
 	const staleUploads = scope.queueUploads.size ? new Set(scope.queueUploads.keys()) : undefined;
@@ -1661,7 +1684,7 @@ function queueDisplay(
 			const files = upload?.files?.length ?? 0;
 			const restorable =
 				editable && images === row.recallImages && images + files === (row.attachments?.length ?? 0);
-			noteOrder(row.item, restorable ? target?.id : undefined, upload);
+			noteOrder(row.item, restorable ? target?.id : undefined);
 		}
 	};
 	const canWriteCompaction = canWrite && compactionQueueCurrent(mode);
@@ -1712,6 +1735,26 @@ function queueDisplay(
 	let queueOrder: ControlState["queueOrder"];
 	if (order.length || barrier >= 0) {
 		order.sort((a, b) => a.position - b.position);
+		// Every suffix must fit back into one draft. Images, including photos
+		// delivered as files to text-only models, have a streaming path.
+		let filesLeft = COMPANION_MAX_ATTACHMENTS;
+		let bytesLeft = COMPANION_ATTACHMENT_BYTES;
+		for (let i = order.length - 1; i >= 0 && order[i].position > barrier; i--) {
+			const target = scope.queueTargets.get(order[i].id)?.target;
+			const item = target && target.queue !== "compaction" && target.item.deref();
+			const files = item && scope.queueUploads.get(item)?.files;
+			if (!files) continue;
+			for (const file of files) {
+				if (parseImageMetadata(Buffer.from(file.data.slice(0, 16), "base64"))) continue;
+				filesLeft--;
+				bytesLeft -= file.data.length;
+			}
+			if (filesLeft < 0 || bytesLeft < 0) {
+				barrier = order[i].position;
+				order.splice(0, i + 1);
+				break;
+			}
+		}
 		queueOrder = [];
 		for (let i = 0; i < order.length; i++) {
 			// Reused identities cannot identify one exact draft, regardless of queue.
@@ -1720,26 +1763,10 @@ function queueDisplay(
 				barrier = Math.max(barrier, position);
 			} else queueOrder.push(id);
 		}
-		let safe = 0;
-		let count = 0;
-		let bytes = 0;
-		for (let i = order.length - 1; i >= 0 && order[i].position > barrier; i--) {
-			const { upload } = order[i];
-			if (upload) {
-				count += (upload.images?.length ?? 0) + (upload.files?.length ?? 0);
-				if (count > COMPANION_MAX_ATTACHMENTS) break;
-				bytes += upload.images?.reduce((sum, image) => sum + image.data.length, 0) ?? 0;
-				bytes += upload.files?.reduce((sum, file) => sum + file.data.length, 0) ?? 0;
-				if (bytes > COMPANION_ATTACHMENT_BYTES) break;
-			}
-			safe++;
-		}
-		const start = queueOrder.length - safe;
-		if (count > COMPANION_MAX_ATTACHMENTS || bytes > COMPANION_ATTACHMENT_BYTES) {
-			// This row still has an edit target, but a recall that includes it will not fit.
-			queueOrder[start - 1] = null;
-		} else if (barrier >= 0) {
-			queueOrder.splice(start, 0, null);
+		if (barrier >= 0) {
+			let safe = 0;
+			for (let i = order.length - 1; i >= 0 && order[i].position > barrier; i--) safe++;
+			queueOrder.splice(queueOrder.length - safe, 0, null);
 		}
 	}
 	// Match InputController's Alt+Up order. The leading live/delivering messages

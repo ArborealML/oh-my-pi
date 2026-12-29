@@ -9,7 +9,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 
 export type CompanionAlertPolicy = Readonly<{ wait: boolean; done: boolean; error: boolean; seconds: number }>;
@@ -182,8 +182,20 @@ export class CompanionAlerts {
 		} else if (event.type === "agent_end") {
 			const start = this.#started?.session === session ? this.#started.at : undefined;
 			this.#started = undefined;
-			const last = event.messages.findLast(message => message.role === "assistant");
-			if (!last || last.stopReason === "aborted" || last.stopReason === "toolUse") return;
+			const lastAt = event.messages.findLastIndex(message => message.role === "assistant");
+			const last = event.messages[lastAt];
+			if (last?.role !== "assistant" || last.stopReason === "aborted" || last.stopReason === "toolUse") return;
+			for (let index = lastAt + 1; index < event.messages.length; index++) {
+				const message = event.messages[index];
+				if (
+					message.role === "toolResult" &&
+					message.toolName === "wait" &&
+					isRecord(message.details) &&
+					isRecord(message.details.waitingOwner) &&
+					message.details.waitingOwner.suspended === true
+				)
+					return;
+			}
 			const policy = this.policy(session);
 			if (last.stopReason === "error") {
 				if (policy.error) this.#record(session, "error", crypto.randomUUID());

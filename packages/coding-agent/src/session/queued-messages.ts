@@ -2,7 +2,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { flattenRichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
-import { COMPANION_FILE_HEADING, COMPANION_MAX_ATTACHMENTS } from "../modes/companion-files";
+import { COMPANION_FILE_HEADING } from "../modes/companion-files";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
 import type { RestoredQueuedMessage } from "./agent-session-types";
 import { type CustomMessage, readQueueChipText, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "./messages";
@@ -196,7 +196,6 @@ function companionFileSection(richText?: readonly RichTextPart[]) {
 		if (!uploadFolder || (folder !== undefined && uploadFolder !== folder)) return undefined;
 		folder = uploadFolder;
 		files ??= [];
-		if (files.length === COMPANION_MAX_ATTACHMENTS) return undefined;
 		files.push(file);
 		const before = richText[i - 1];
 		if (before === "\n") continue;
@@ -236,7 +235,7 @@ export function companionQueuedAttachmentLabels(
 	canRemoveImages: boolean,
 ): string[] | undefined {
 	const count = images + (draft.files?.length ?? 0);
-	if (!count || count > COMPANION_MAX_ATTACHMENTS || (images && !canRemoveImages)) return undefined;
+	if (!count || (images && !canRemoveImages)) return undefined;
 	// Linked media can have separate source notices. Don't edit it in place from Companion.
 	if (
 		draft.richText?.some(

@@ -175,6 +175,8 @@ import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queu
 import { type SessionContext } from "../session/session-context";
 import { companionCheckpoint } from "../session/companion-checkpoint";
 import { companionJournalRevision } from "../session/companion-lifecycle";
+import { persistOwnerEvidence } from "../session/owner-evidence";
+import { OwnerRequestRuntime } from "../session/owner-requests";
 import { tuningAdvisor } from "../session/companion-tuning";
 import {
 	TUNING_COMMAND_BLOCKED,
@@ -1509,6 +1511,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	#streamPublisher: StreamPublisher | undefined;
 	#companion: CompanionBridge | undefined;
+	#ownerRuntime?: { session: AgentSession; id: string; runtime: OwnerRequestRuntime };
 	#companionStartupSettled = false;
 	#companionInstallation: CompanionInstallation | undefined;
 	#companionUpgradeTimer: NodeJS.Timeout | undefined;
@@ -6669,6 +6672,73 @@ export class InteractiveMode implements InteractiveModeContext {
 			const options = companionOptions(token, port);
 			if (!options) return;
 			this.#companion = new CompanionBridge(options, {
+				owner: protectedTuning
+					? undefined
+					: () => {
+							const { session, sessionManager } = this;
+							const id = sessionManager.getSessionId();
+							const agentId = session.getAgentId();
+							if (
+								this.collabGuest ||
+								this.#isShuttingDown ||
+								!sessionManager.getSessionFile() ||
+								!agentId ||
+								AgentRegistry.global().get(agentId)?.session !== session
+							)
+								return;
+							if (this.#ownerRuntime?.session === session && this.#ownerRuntime.id === id)
+								return this.#ownerRuntime.runtime;
+							this.#ownerRuntime?.runtime.close();
+							const sameSession = () =>
+								this.session === session &&
+								this.sessionManager === sessionManager &&
+								sessionManager.getSessionId() === id &&
+								AgentRegistry.global().get(agentId)?.session === session &&
+								!this.#isShuttingDown &&
+								!this.collabGuest &&
+								!session.isDisposed &&
+								!session.isSessionTransitioning &&
+								!session.isAborting &&
+								!this.editorAreaDialogOpen() &&
+								!this.shell.overlays.open() &&
+								!this.approvalOwnsComposer &&
+								!this.#extensionUiController.composerAsk();
+							const runtime = new OwnerRequestRuntime({
+								manager: sessionManager,
+								settleJournal: () => session.settleInFlightMessagePersistence(),
+								canResume: () =>
+									this.#companionStartupSettled &&
+									sameSession() &&
+									!session.isRunActive &&
+									!session.isStreaming &&
+									!session.hasAdmittedSubmission &&
+									!session.isCompacting &&
+									!session.isBashRunning &&
+									!session.isEvalRunning &&
+									!this.hasPendingSubmission() &&
+									!this.#liveCommandController.active,
+								resume: (result, verify) =>
+									session.resumeOwnerResult(result, () => {
+										verify();
+										if (!sameSession())
+											throw new Error("The waiting session changed. The result is still in My Tasks.");
+									}),
+								evidence: (_detail, entry) =>
+									persistOwnerEvidence(
+										sessionManager,
+										entry.reply.files ?? [],
+										text => session.obfuscator?.obfuscate(text) ?? text,
+									),
+								onError: message => this.showWarning(message),
+							});
+							this.#ownerRuntime = { session, id, runtime };
+							return runtime;
+						},
+				ownerChanged: () => {
+					void this.session.reconcileBuiltinTools({ refreshPrompt: false }).catch(() => {
+						logger.warn("Could not refresh owner assignment tools");
+					});
+				},
 				receipts: new CompanionReceipts(),
 				airProgressEvents: this.#eventBus,
 				journalRevision: async () => {
@@ -6689,6 +6759,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					if (this.#working.kind === "retry") return "Retrying";
 					if (this.session.isBashRunning) return "Running command";
 					if (this.session.isEvalRunning) return "Evaluating";
+					if (this.#ownerRuntime?.runtime.suspended && !this.session.isRunActive) return "Waiting for owner";
 					return companionToolActivity(this.session) ?? this.#working.phase;
 				},
 				view: () => {
@@ -6870,9 +6941,12 @@ export class InteractiveMode implements InteractiveModeContext {
 					(receipt => {
 						if (!managed()) throw new Error("This session was not started by Companion.");
 						if (receipt()) {
-							void this.shutdown({ cancellable: false }).catch(error =>
-								logger.warn("Companion could not close its terminal", { error: errorMessage(error) }),
-							);
+							const stopped = this.#ownerRuntime?.runtime.stop() ?? Promise.resolve();
+							void stopped
+								.then(() => this.shutdown({ cancellable: false }))
+								.catch(error =>
+									logger.warn("Companion could not close its terminal", { error: errorMessage(error) }),
+								);
 						}
 					}),
 			});
@@ -7455,6 +7529,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#clearCompanionUpgrade();
 		this.#companion?.close();
 		this.#companion = undefined;
+		this.#ownerRuntime?.runtime.close();
+		this.#ownerRuntime = undefined;
 		this.#companionSubmit = undefined;
 		this.#cancelStartupBackground?.();
 		this.#wrappedLoad?.abort();

@@ -274,6 +274,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
+import { ownerRequestsForSession } from "./session/owner-requests";
 import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
@@ -3037,6 +3038,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasUI: options.hasUI ?? false,
 			canPromptUser: options.interactivePrompts ?? options.hasUI ?? false,
 			advertiseHeadlessAsk: options.advertiseHeadlessAsk,
+			get ownerRequests() {
+				return ownerRequestsForSession(sessionManager);
+			},
 			advertiseVibeTools: options.advertiseVibeTools === true && isSubagentSession,
 			settingsApproval: options.settingsApproval === true && !isSubagentSession,
 			tuiTranscript,

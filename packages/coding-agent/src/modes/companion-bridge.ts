@@ -5,6 +5,7 @@ import { isRecord, sanitizeText, stringProperty } from "@oh-my-pi/pi-utils";
 import { base64ImageDataFailureReason, parseImageMetadata, SUPPORTED_IMAGE_MIME_TYPES } from "@oh-my-pi/pi-utils/mime";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../session/agent-session-events";
+import { OWNER_RESULT, type OwnerEvent, type OwnerFrame, type OwnerRequestRuntime } from "../session/owner-requests";
 import type { SessionEntry } from "../session/session-entries";
 import {
 	companionFailureCategory,
@@ -47,10 +48,22 @@ import {
 	isCompanionTurnId,
 	requireCompanionTurn,
 } from "./companion-turns";
+import {
+	type InputAttachments,
+	parseUploadAction,
+	QueueUploadPreview,
+	sameUploadScope,
+	SUBMIT_FILE_NAME_BYTES,
+	type UploadAction,
+	UploadBatch,
+} from "./companion-uploads";
 
 const FRAME_BYTES = 16 * 1024 * 1024;
 const SNAPSHOT_TEXT_BYTES = 512 * 1024;
-const SUBMIT_FILE_NAME_BYTES = 1024;
+const SNAPSHOT_IMAGE_BYTES = 6 * 1024 * 1024;
+const IMAGE_CHUNK_BYTES = 768 * 1024;
+const IMAGE_CHUNK_BASE64 = (IMAGE_CHUNK_BYTES / 3) * 4;
+const IMAGE_TICKET_PREFIX = "omp-attachment:";
 const MESSAGE_BYTES = 8 * 1024;
 const MASK_INPUT_CHARS = 128 * 1024;
 const STREAM_BYTES = 32 * 1024;
@@ -128,6 +141,20 @@ function airProgress(value: unknown): AirProgress | undefined {
 	if (phase || prefill || decode) return { phase, prefill, decode };
 }
 
+interface HandoffMetadata {
+	action: string;
+	requests: { id: string; title?: string; kind?: string; status?: string; waiting?: boolean }[];
+}
+
+const OWNER_TOOL_ACTION: Record<string, string> = {
+	assign_to_owner: "create",
+	request_owner_decision: "create",
+	request_owner_input: "create",
+	request_owner_review: "create",
+	list_owner_requests: "list",
+	update_owner_request: "update",
+};
+
 interface ToolMetadata {
 	id: string;
 	name: string;
@@ -136,6 +163,7 @@ interface ToolMetadata {
 	intent?: string;
 	todoOp?: TodoTimelineOp;
 	started?: string;
+	handoff?: HandoffMetadata;
 }
 
 interface Message {
@@ -147,7 +175,8 @@ interface Message {
 }
 
 type TranscriptMessage = Message & { reasoningText?: string };
-type TranscriptRow = TranscriptMessage | { image: unknown };
+type TranscriptImageBlock = { type: string; data?: unknown; mimeType?: unknown };
+type TranscriptRow = TranscriptMessage | { image: TranscriptImageBlock };
 
 interface ReasoningBlock {
 	id: string;
@@ -215,6 +244,8 @@ interface SessionView {
 
 interface CompanionHost {
 	installation?(executable: string): void;
+	owner?(): OwnerRequestRuntime | undefined;
+	ownerChanged?(): void;
 	receipts?: CompanionReceipts;
 	journalRevision?(): Promise<string | undefined>;
 	checkpoint?(): Promise<string | undefined>;
@@ -246,7 +277,6 @@ type AttachedControl = Extract<ControlAction, { op: "steerAttached" | "followUpA
 type WireAttachedControl = {
 	[Op in AttachedControl["op"]]: { op: Op; text: string; images?: unknown; files?: unknown };
 }[AttachedControl["op"]];
-type InputAttachments = { images?: ImageContent[]; files?: CompanionFile[] };
 
 type Action = { id: string; request: string; command?: string } & (
 	| { type: "receipt"; command: string }
@@ -259,11 +289,14 @@ type Action = { id: string; request: string; command?: string } & (
 	| { type: "submit"; text: string; revision: string; images?: unknown; files?: unknown }
 	| { type: "answer"; decision: string; choice: number | null; text?: string }
 	| { type: "launch"; decision: string; choice: number; text: string }
-	| { type: "installation"; executable: string; launch: boolean }
+	| { type: "installation"; executable: string; launch: boolean; handoffs: boolean }
+	| OwnerFrame
 	| { type: "launched"; session?: string; error?: string }
 	| {
 			type: "control";
 			revision: string;
+			streamPreview?: true;
+			queuePreview?: string;
 			action:
 				| Exclude<ControlAction, AttachedControl>
 				| WireAttachedControl
@@ -274,7 +307,10 @@ type Action = { id: string; request: string; command?: string } & (
 	  }
 	| { type: "complete"; revision: string; text: string }
 	| { type: "models"; revision: string }
+	| ImageChunkAction
 );
+
+type ImageChunkAction = { type: "imagechunk"; branch: string; ticket: string; offset: number };
 
 export interface CompanionDialog {
 	launch?: boolean;
@@ -446,6 +482,8 @@ export class CompanionBridge {
 	#airRequest?: { id: string; scope: string; progress?: AirProgress };
 	#unsubscribeAirProgress?: () => void;
 	#queuePreview?: { sessionId: string; revision: string; targets: readonly string[] };
+	readonly #uploads = new Map<string, UploadBatch>();
+	readonly #uploadPreviews = new Map<string, QueueUploadPreview>();
 	#inputRun?: object;
 	#output?: {
 		id: string;
@@ -482,7 +520,13 @@ export class CompanionBridge {
 	#reasoningDirty = true;
 	#activeReasoning?: number;
 	#activeText?: number | null;
-	#transcript = new TranscriptProjection(text => this.#masked(text));
+	#transcript = new TranscriptProjection(
+		text => this.#masked(text),
+		false,
+		false,
+		(assignment, call) => this.#ownerRuntime?.waitingOn(assignment, call) ?? false,
+	);
+	#transcriptImages?: TranscriptImages;
 	#providerPlan?: readonly unknown[];
 	#todoHistory?: CompanionTodoHistory;
 	#todoJournalTail?: SessionEntry;
@@ -491,6 +535,10 @@ export class CompanionBridge {
 	#proposals?: { id: string; project: string; release(): void };
 	#launch?: { request: string; id: string; finish: NonNullable<CompanionDialog["onLaunch"]> };
 	#launchAvailable = false;
+	#ownerApproved?: { id: string; project: string };
+	#ownerRuntime?: OwnerRequestRuntime;
+	#ownerLink?: { branch: string; managed: boolean };
+	#ownerBlocked?: boolean;
 	#agentChats = new Map<string, CompanionAgentChat>();
 
 	constructor(
@@ -531,6 +579,7 @@ export class CompanionBridge {
 	ready(): void {
 		this.#starting = false;
 		this.#generation++;
+		this.#ownerRuntime?.maybeResume();
 		this.commandsChanged();
 	}
 
@@ -558,9 +607,62 @@ export class CompanionBridge {
 
 	#lostInstallation(): void {
 		this.#launchAvailable = false;
+		this.#ownerApproved = undefined;
+		this.#disconnectOwner();
 		const pending = this.#launch;
 		this.#launch = undefined;
 		pending?.finish();
+	}
+
+	#disconnectOwner(): void {
+		const runtime = this.#ownerRuntime;
+		if (!runtime) return;
+		this.#ownerRuntime = undefined;
+		this.#ownerLink = undefined;
+		this.#ownerBlocked = undefined;
+		runtime.disconnect();
+		this.host.ownerChanged?.();
+	}
+
+	#syncOwner(socket: WebSocket, view: SessionView): void {
+		const { id, project } = view;
+		const branch = this.#branch(view);
+		const runtime =
+			!view.transitioning &&
+			this.#ownerApproved?.id === id &&
+			this.#ownerApproved.project === project &&
+			this.#last?.id === id &&
+			this.#last.branch === branch
+				? this.host.owner?.()
+				: undefined;
+		if (runtime !== this.#ownerRuntime) this.#disconnectOwner();
+		if (!runtime) return;
+		const managed = view.managed === true;
+		if (this.#ownerLink?.branch !== branch || this.#ownerLink.managed !== managed) {
+			const attached = this.#ownerRuntime === runtime;
+			this.#ownerRuntime = runtime;
+			this.#ownerLink = { branch, managed };
+			runtime.connect({
+				id,
+				branch,
+				managed,
+				send: (request, run, action) => {
+					const current = this.host.view();
+					return (
+						this.#ownerRuntime === runtime &&
+						current.id === id &&
+						current.project === project &&
+						!current.transitioning &&
+						this.#branch(current) === branch &&
+						this.#send(socket, { type: "owner", id, branch, request, run, action })
+					);
+				},
+			});
+			if (!attached) this.host.ownerChanged?.();
+		}
+		const blocked = runtime.blocked;
+		if (this.#ownerBlocked && !blocked) runtime.maybeResume();
+		this.#ownerBlocked = blocked;
 	}
 
 	close(): void {
@@ -582,6 +684,7 @@ export class CompanionBridge {
 		const socket = this.#socket;
 		this.#socket = undefined;
 		this.#queuePreview = undefined;
+		this.#clearTransfers();
 		socket?.close(1000);
 	}
 
@@ -651,6 +754,14 @@ export class CompanionBridge {
 				}
 				break;
 			}
+			case "tool_execution_update":
+				if (
+					event.toolName === "wait" &&
+					isRecord(event.partialResult?.details) &&
+					isRecord(event.partialResult.details.waitingOwner)
+				)
+					this.#transcriptDirty = true;
+				break;
 			case "tool_execution_start":
 			case "tool_execution_end":
 				this.#endActiveReasoning();
@@ -904,6 +1015,7 @@ export class CompanionBridge {
 			this.#flushTimer = undefined;
 			this.#socket = undefined;
 			this.#queuePreview = undefined;
+			this.#clearTransfers();
 			this.#goalRequest?.controller.abort();
 			this.#lostInstallation();
 			this.#scheduleReconnect();
@@ -1021,7 +1133,8 @@ export class CompanionBridge {
 	}
 
 	#observeControls(view: SessionView): ControlState | undefined {
-		let next = this.host.controls?.snapshot();
+		const current = this.host.controls?.snapshot();
+		let next: ControlState | undefined = current && { ...current, uploadChunks: true };
 		const inputRun = (next?.immediate || next?.runningAttachments) && this.host.controls?.inputRun?.();
 		if (inputRun !== this.#inputRun) {
 			this.#inputRun = inputRun;
@@ -1079,6 +1192,7 @@ export class CompanionBridge {
 			// must not invalidate every click, but a different generation must.
 			if (
 				next?.running !== this.#controls?.running ||
+				next?.ownerWaiting !== this.#controls?.ownerWaiting ||
 				next?.runningModel !== this.#controls?.runningModel ||
 				next?.model !== this.#controls?.model ||
 				!Bun.deepEquals(next?.effort, this.#controls?.effort) ||
@@ -1304,21 +1418,73 @@ export class CompanionBridge {
 					throw new Error("The queued range changed or cannot be restored in Companion.");
 				if (!preview || preview.images.length + preview.files.length !== attachmentCount)
 					throw new Error("The queued attachments are no longer available.");
-				const sent = this.#send(socket, {
-					type: "queuepreview",
-					id: view.id,
-					request: command.request,
-					images: preview.images.map(({ mimeType, data }) => ({ mimeType, data })),
-					files: preview.files.map(({ name, data }) => ({
-						name: this.#text(name, SUBMIT_FILE_NAME_BYTES) || "file",
-						data,
-					})),
-				});
-				if (sent && attachmentCount)
-					this.#queuePreview = { sessionId: view.id, revision: command.revision, targets: action.targets };
+				const request = command.request;
+				const images = preview.images;
+				const files = preview.files.map(({ name, data }) => ({
+					name: this.#text(name, SUBMIT_FILE_NAME_BYTES) || "file",
+					data,
+				}));
+				let bytes = 0;
+				for (const image of images) bytes += image.data.length;
+				for (const file of files) bytes += file.data.length;
+				const streamed = bytes > COMPANION_ATTACHMENT_BYTES || files.length > COMPANION_MAX_ATTACHMENTS;
+				if (streamed && !command.streamPreview)
+					throw new Error("Update Arbalest Companion to recover large queued attachments.");
+				const sessionId = view.id;
+				const revision = command.revision;
+				const targets = action.targets;
+				const inline = streamed
+					? undefined
+					: {
+							type: "queuepreview",
+							id: sessionId,
+							request,
+							images: images.map(({ mimeType, data }) => ({ mimeType, data })),
+							files,
+						};
+				if (command.streamPreview) {
+					const transfer = new QueueUploadPreview(
+						{ id: sessionId, revision, branch: this.#branch(current) },
+						targets,
+						streamed ? images : [],
+						streamed ? files : [],
+						() => this.#discardTransfer(request),
+					);
+					const sent = this.#send(
+						socket,
+						inline ?? {
+							type: "queuepreviewstream",
+							id: sessionId,
+							request,
+							attachments: transfer.offers,
+						},
+					);
+					if (!sent) {
+						transfer.discard();
+						throw new Error("The queued attachment list could not be sent. Nothing was recalled.");
+					}
+					this.#uploadPreviews.set(request, transfer);
+				} else {
+					if (!inline || !this.#send(socket, inline))
+						throw new Error("The queued attachments could not be sent. Nothing was recalled.");
+					if (attachmentCount) this.#queuePreview = { sessionId, revision, targets };
+				}
 				return true;
 			}
-			if (attachmentCount) {
+			if (command.queuePreview !== undefined) {
+				const preview = this.#uploadPreviews.get(command.queuePreview);
+				if (
+					!preview?.complete ||
+					!sameUploadScope(preview.scope, {
+						id: view.id,
+						revision: command.revision,
+						branch: this.#branch(view),
+					}) ||
+					!Bun.deepEquals(preview.targets, action.targets)
+				)
+					throw new Error("Recover the queued attachments before recalling this range.");
+				this.#discardTransfer(command.queuePreview);
+			} else if (attachmentCount) {
 				const preview = this.#queuePreview;
 				if (
 					preview?.sessionId !== view.id ||
@@ -1526,15 +1692,179 @@ export class CompanionBridge {
 		this.#send(socket, { type: "checkpoint", id, request, journalRevision });
 	}
 
-	async #receive(socket: WebSocket, action: Action): Promise<void> {
+	#imagesFor(view: SessionView, source: readonly AgentMessage[]): TranscriptImages {
+		const scope = this.#scope(view);
+		if (this.#transcriptImages?.scope !== scope) this.#transcriptImages = new TranscriptImages(scope);
+		this.#transcriptImages.source = source;
+		return this.#transcriptImages;
+	}
+
+	#receiveImageChunk(
+		socket: WebSocket,
+		view: SessionView,
+		{ id, branch, ticket, offset }: Action & ImageChunkAction,
+	): void {
+		const images = this.#transcriptImages;
+		const chunk =
+			!view.transitioning &&
+			view.id === id &&
+			this.#last?.id === id &&
+			this.#last.branch === branch &&
+			this.#branch(view) === branch &&
+			images?.scope === this.#scope(view)
+				? images.chunk(ticket, offset)
+				: undefined;
+		this.#send(socket, { type: "imagechunk", ticket, offset, size: 0, mime: "", data: "", ...chunk });
+	}
+
+	#discardTransfer(request: string): void {
+		const upload = this.#uploads.get(request);
+		if (upload) {
+			this.#uploads.delete(request);
+			void upload.discard();
+		}
+		const preview = this.#uploadPreviews.get(request);
+		if (preview) {
+			this.#uploadPreviews.delete(request);
+			preview.discard();
+		}
+	}
+
+	#clearTransfers(): void {
+		for (const request of this.#uploads.keys()) this.#discardTransfer(request);
+		for (const request of this.#uploadPreviews.keys()) this.#discardTransfer(request);
+	}
+
+	async #receiveUpload(socket: WebSocket, action: UploadAction, view: SessionView): Promise<void> {
+		const { id, request } = action;
+		if (action.type === "uploadcancel") {
+			this.#discardTransfer(request);
+			return;
+		}
+		const scope = { id: view.id, revision: this.#revision(view), branch: this.#branch(view) };
+		const changed = "The chat changed. Review the draft before trying again.";
+		try {
+			if (view.id !== id || view.transitioning || view.terminalOnly || this.#dialogs.size) throw new Error(changed);
+			if (action.type === "queuepreviewnext") {
+				const preview = this.#uploadPreviews.get(request);
+				if (!preview || !sameUploadScope(scope, preview.scope)) throw new Error(changed);
+				const { index, offset } = action;
+				const data = preview.chunk(index, offset);
+				if (!this.#send(socket, { type: "queuepreviewchunk", request, index, offset, data }))
+					this.#discardTransfer(request);
+				return;
+			}
+			let batch = this.#uploads.get(request);
+			if (action.type === "uploadstart") {
+				const { revision, branch, index, attachment } = action;
+				const controls = this.#observeControls(view);
+				scope.revision = this.#revision(view);
+				if (
+					!sameUploadScope(scope, { id, revision, branch }) ||
+					!controls ||
+					(attachment.kind === "image" ? !controls.images : !controls.files)
+				)
+					throw new Error(changed);
+				if (!batch && index === 0) {
+					batch = new UploadBatch(scope, () => this.#discardTransfer(request));
+					this.#uploads.set(request, batch);
+				}
+				if (!batch || !sameUploadScope(scope, batch.scope)) throw new Error(changed);
+				batch.start(index, attachment);
+				if (!this.#send(socket, { type: "uploadack", request, index, offset: 0 })) this.#discardTransfer(request);
+			} else if (action.type === "uploadchunk") {
+				if (!batch || !sameUploadScope(scope, batch.scope)) throw new Error(changed);
+				const { index, offset, data } = action;
+				const next = await batch.chunk(index, offset, data);
+				if (
+					this.#uploads.get(request) === batch &&
+					!this.#send(socket, { type: "uploadack", request, index, offset: next })
+				)
+					this.#discardTransfer(request);
+			} else {
+				if (!batch || !sameUploadScope(scope, batch.scope) || action.revision !== scope.revision)
+					throw new Error(changed);
+				this.#uploads.delete(request);
+				const attachments = await batch.take(this.options.token);
+				const current = this.host.view();
+				if (
+					socket !== this.#socket ||
+					current.transitioning ||
+					!sameUploadScope(scope, {
+						id: current.id,
+						revision: this.#revision(current),
+						branch: this.#branch(current),
+					})
+				)
+					throw new Error(changed);
+				const { text, revision, mode, command } = action;
+				const normal: Action =
+					mode === "submit"
+						? { type: "submit", id, request, revision, text, command }
+						: {
+								type: "control",
+								id,
+								request,
+								revision,
+								command,
+								action: { op: mode === "steer" ? "steerAttached" : "followUpAttached", text },
+							};
+				await this.#receive(socket, normal, attachments);
+			}
+		} catch (cause) {
+			this.#discardTransfer(request);
+			// Disk errors may include an operating-system path; never return it to a reader.
+			const error =
+				cause instanceof Error && !("code" in cause)
+					? this.#text(cause.message)
+					: "The terminal could not stage the attachment.";
+			if (action.type === "uploadsubmit") this.#send(socket, { type: "result", id, request, error });
+			else if (action.type === "queuepreviewnext")
+				this.#send(socket, {
+					type: "queuepreviewchunk",
+					request,
+					index: action.index,
+					offset: action.offset,
+					data: "",
+					error,
+				});
+			else
+				this.#send(socket, {
+					type: "uploadack",
+					request,
+					index: action.index,
+					offset: action.type === "uploadstart" ? 0 : action.offset,
+					error,
+				});
+		}
+	}
+
+	async #receive(socket: WebSocket, action: Action | UploadAction, staged?: InputAttachments): Promise<void> {
 		let error: string | undefined;
 		const view = this.host.view();
 		const { id, request, command } = action;
+		if (
+			action.type === "uploadstart" ||
+			action.type === "uploadchunk" ||
+			action.type === "uploadcancel" ||
+			action.type === "uploadsubmit" ||
+			action.type === "queuepreviewnext"
+		)
+			return this.#receiveUpload(socket, action, view);
 		if (action.type === "checkpoint") return this.#receiveCheckpoint(socket, action, view);
+		if (action.type === "imagechunk") return this.#receiveImageChunk(socket, view, action);
 		const receipts = this.host.receipts;
+		if (action.type === "owner_ready" || action.type === "owner_result") {
+			if (id === view.id && !view.transitioning && this.#last?.branch === this.#branch(view)) {
+				this.#ownerRuntime?.receive(action);
+			}
+			return;
+		}
 		if (action.type === "installation") {
 			if (id !== view.id || view.transitioning) return;
 			this.#launchAvailable = action.launch;
+			this.#ownerApproved = action.handoffs ? { id, project: view.project } : undefined;
+			this.#syncOwner(socket, view);
 			if (!this.#proposals) {
 				this.#proposals = {
 					id,
@@ -1608,12 +1938,13 @@ export class CompanionBridge {
 		}
 
 		let admission: Admission | undefined;
-		let attachments: InputAttachments | undefined;
+		let attachments = staged;
 		try {
-			if (action.type === "submit" && (action.images !== undefined || action.files !== undefined)) {
+			if (!staged && action.type === "submit" && (action.images !== undefined || action.files !== undefined)) {
 				this.#observeControls(view);
 				attachments = parseSubmitAttachments(action.images, action.files, this.options.token);
 			} else if (
+				!staged &&
 				action.type === "control" &&
 				(action.action.op === "steerAttached" || action.action.op === "followUpAttached")
 			) {
@@ -1657,7 +1988,12 @@ export class CompanionBridge {
 				const source = this.host.history?.() ?? view.messages;
 				if (action.before[0] > source.length) error = "The session history changed.";
 				else {
-					const page = this.#transcript.snapshot(source, action.before, this.#sourceBusy);
+					const page = this.#transcript.snapshot(
+						source,
+						action.before,
+						this.#sourceBusy,
+						this.#imagesFor(view, source),
+					);
 					this.#send(socket, {
 						type: "history",
 						id: view.id,
@@ -1835,6 +2171,7 @@ export class CompanionBridge {
 		}
 		// Transcript and ID may change in either order during a transition.
 		if (view.transitioning) {
+			this.#disconnectOwner();
 			this.#journal = undefined;
 			this.#overlay = undefined;
 			this.#airRequest = undefined;
@@ -1899,7 +2236,12 @@ export class CompanionBridge {
 			this.#sourceTail = view.messages.at(-1);
 			this.#transcriptDirty = false;
 			this.#providerPlan = latestProviderPlan(source);
-			({ messages, history } = this.#transcript.snapshot(source, undefined, view.busy));
+			({ messages, history } = this.#transcript.snapshot(
+				source,
+				undefined,
+				view.busy,
+				this.#imagesFor(view, source),
+			));
 			// Older clients do not know how to request the preceding window.
 			if (history.before[0]) messages.unshift({ role: "custom", text: TRANSCRIPT_OMITTED });
 		}
@@ -2011,6 +2353,13 @@ export class CompanionBridge {
 			revision = this.#revision(view);
 			if (this.#journal) this.#journal.revision = revision;
 		}
+		if (previous?.revision !== revision || previous?.branch !== branch || previous?.id !== view.id) {
+			const scope = { id: view.id, revision, branch };
+			for (const [request, batch] of this.#uploads)
+				if (!sameUploadScope(scope, batch.scope)) this.#discardTransfer(request);
+			for (const [request, preview] of this.#uploadPreviews)
+				if (!sameUploadScope(scope, preview.scope)) this.#discardTransfer(request);
+		}
 		const next: SentView = {
 			activity,
 			airProgress,
@@ -2115,6 +2464,7 @@ export class CompanionBridge {
 				providerRows,
 			});
 		}
+		if (this.#ownerApproved) this.#syncOwner(socket, view);
 	}
 
 	#snapshotReasoning(content: AssistantMessage["content"], activeOnly: boolean): ReasoningBlock[] | undefined {
@@ -2701,18 +3051,98 @@ function isRecordedTimestamp(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
+interface TranscriptImageRef {
+	block: WeakRef<TranscriptImageBlock>;
+	at: number;
+}
+
+interface StreamedImage {
+	image: ImageContent;
+	rawData: unknown;
+	ticket: string;
+	size: number;
+}
+
+function transcriptImageAt(message: AgentMessage | undefined, image: TranscriptImageBlock): boolean {
+	return (
+		!!message &&
+		"content" in message &&
+		Array.isArray(message.content) &&
+		message.content.some(part => part === image)
+	);
+}
+
+/** Only tickets issued for a typed image in this branch can be read back. */
+class TranscriptImages {
+	source: readonly AgentMessage[] = [];
+	#issued = new Map<string, TranscriptImageRef>();
+	#images = new WeakMap<TranscriptImageBlock, StreamedImage>();
+
+	constructor(readonly scope: string) {}
+
+	reference(block: TranscriptImageBlock, image: ImageContent, at: number): string {
+		let stored = this.#images.get(block);
+		if (stored?.image.mimeType !== image.mimeType || stored.rawData !== block.data) {
+			const { data } = image;
+			const hash = new Bun.CryptoHasher("sha256");
+			for (let start = 0; start < data.length; start += IMAGE_CHUNK_BASE64) {
+				hash.update(Buffer.from(data.slice(start, start + IMAGE_CHUNK_BASE64), "base64"));
+			}
+			const size = (data.length / 4) * 3 - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
+			stored = { image, rawData: block.data, size, ticket: IMAGE_TICKET_PREFIX + hash.digest("hex") };
+			this.#images.set(block, stored);
+		}
+		if (this.#issued.get(stored.ticket)?.block.deref() !== block) {
+			this.#issued.set(stored.ticket, { block: new WeakRef(block), at });
+		}
+		return stored.ticket;
+	}
+
+	chunk(ticket: string, offset: number): { size: number; mime: string; data: string } | undefined {
+		const ref = this.#issued.get(ticket);
+		if (!ref) return undefined;
+		const block = ref.block.deref();
+		if (block?.type !== "image") return undefined;
+		const stored = this.#images.get(block);
+		if (!stored || stored.ticket !== ticket || offset >= stored.size || block.data !== stored.rawData)
+			return undefined;
+		const { image, size } = stored;
+		if (block.mimeType !== image.mimeType) return undefined;
+		// Older provider logs can be projected beside their assistant message, and
+		// a transcript rebuild may move the same block to a different source index.
+		if (!transcriptImageAt(this.source[ref.at], block)) {
+			const at = this.source.findIndex(message => transcriptImageAt(message, block));
+			if (at === -1) return undefined;
+			ref.at = at;
+		}
+
+		const end = Math.min(size, offset + IMAGE_CHUNK_BYTES);
+		const startGroup = Math.floor(offset / 3);
+		const encoded = image.data.slice(startGroup * 4, Math.ceil(end / 3) * 4);
+		const data =
+			offset % 3 === 0
+				? encoded
+				: Buffer.from(encoded, "base64")
+						.subarray(offset % 3, end - startGroup * 3)
+						.toString("base64");
+		return { size, mime: image.mimeType, data };
+	}
+}
+
 class TranscriptProjection {
 	constructor(
 		private readonly mask: (raw: string) => string,
 		private readonly agent = false,
 		// The parent must see whole fields to mask its own secrets across arbitrary cuts.
 		private readonly beforeParentMask = false,
+		private readonly ownerWaiting?: (assignment: string, call: string) => boolean,
 	) {}
 
 	snapshot(
 		source: readonly AgentMessage[],
 		[end, skip]: Cursor = [source.length, 0],
 		running = false,
+		images?: TranscriptImages,
 	): {
 		messages: TranscriptMessage[];
 		history: History;
@@ -2721,7 +3151,7 @@ class TranscriptProjection {
 		const positions: Cursor[] = [];
 		const first = Math.max(0, end - MAX_MESSAGES);
 		let remaining = CHAT_PAGE_BYTES;
-		let imageBytes = COMPANION_ATTACHMENT_BYTES;
+		let imageBytes = SNAPSHOT_IMAGE_BYTES;
 		let before: Cursor = [first, 0];
 		// A provider attempt is not yet a turn failure while retries can replace it.
 		// Earlier turns, and failures already recorded at settle, stay visible.
@@ -2753,10 +3183,18 @@ class TranscriptProjection {
 				const rowOffset = offset++;
 				let item: TranscriptMessage;
 				if ("image" in row) {
-					const image = boundedImage(row.image, imageBytes);
-					if (!image) continue;
-					imageBytes -= image.data.length;
-					item = { role: "image", text: `data:${image.mimeType};base64,${image.data}` };
+					const image = boundedImage(row.image, images ? Infinity : imageBytes);
+					if (!image || this.mask(image.data) !== image.data) continue;
+					if (messages.length >= MAX_MESSAGES) {
+						before = [i + 1, rowOffset];
+						break outer;
+					}
+					if (images && image.data.length > imageBytes) {
+						item = { role: "image", text: images.reference(row.image, image, i) };
+					} else {
+						imageBytes -= image.data.length;
+						item = { role: "image", text: `data:${image.mimeType};base64,${image.data}` };
+					}
 				} else {
 					if (!row.text && !row.reasoningText && !row.tool) continue;
 					remaining -= rowTextBytes(row);
@@ -2826,6 +3264,24 @@ class TranscriptProjection {
 			case "toolResult": {
 				if (isSyntheticToolResultMessage(message)) break;
 				const tool = this.#toolIdentity(message.toolCallId, message.toolName);
+				if (!this.agent && !message.isError && isRecord(message.details)) {
+					const details = message.details;
+					if (message.toolName === "wait") {
+						if (isRecord(details.owner)) tool.handoff = this.#handoff("received", [details.owner]);
+						else if (isRecord(details.waitingOwner)) {
+							const id = details.waitingOwner.id;
+							if (typeof id === "string") {
+								tool.handoff = this.#handoff("wait", [
+									{ id, waiting: this.ownerWaiting?.(id, message.toolCallId) },
+								]);
+							}
+						}
+					} else if (Object.hasOwn(OWNER_TOOL_ACTION, message.toolName) && Array.isArray(details.requests)) {
+						const action =
+							typeof details.action === "string" ? details.action : OWNER_TOOL_ACTION[message.toolName];
+						tool.handoff = this.#handoff(action, details.requests);
+					}
+				}
 				if (message.isError) tool.failed = true;
 				else {
 					const timeline = todoTimeline(message);
@@ -2837,7 +3293,7 @@ class TranscriptProjection {
 				yield* this.#images(message.content);
 				yield {
 					role: message.role,
-					text: this.#content(message.content, MESSAGE_BYTES - toolTextBytes(tool)),
+					text: tool.handoff ? tool.name : this.#content(message.content, MESSAGE_BYTES - toolTextBytes(tool)),
 					tool,
 				};
 				break;
@@ -2845,6 +3301,15 @@ class TranscriptProjection {
 			case "custom":
 			case "hookMessage":
 				if (
+					!this.agent &&
+					message.role === "custom" &&
+					message.customType === OWNER_RESULT &&
+					isRecord(message.details)
+				) {
+					const tool = this.#toolIdentity("", "owner_reply");
+					tool.handoff = this.#handoff("received", [message.details]);
+					yield { role: "toolResult", tool, text: "Owner reply" };
+				} else if (
 					message.role === "custom" &&
 					message.customType === COMPANION_TURN_FAILURE &&
 					!message.display &&
@@ -3068,9 +3533,39 @@ class TranscriptProjection {
 		return { id: projectedToolId(id, this.mask) ?? "", name: this.#text(name, 128) };
 	}
 
+	#handoff(action: string, input: readonly unknown[]): HandoffMetadata | undefined {
+		const requests: HandoffMetadata["requests"] = [];
+		for (const value of input.slice(0, 8)) {
+			if (!isRecord(value)) continue;
+			const id = typeof value.id === "string" ? visibleIdentity(value.id, 128, this.mask) : "";
+			const title = typeof value.title === "string" ? this.#text(value.title, 256) : undefined;
+			if (id === undefined || (!id && !title)) continue;
+			requests.push({
+				id,
+				title,
+				kind: typeof value.kind === "string" ? this.#text(value.kind, 32) : undefined,
+				status: typeof value.status === "string" ? this.#text(value.status, 32) : undefined,
+				waiting: typeof value.waiting === "boolean" ? value.waiting : undefined,
+			});
+		}
+		const safeAction = this.#text(action, 32);
+		if (safeAction && requests.length) return { action: safeAction, requests };
+	}
+
 	#toolCall(part: ToolCall): Message {
 		const tool = this.#toolIdentity(part.id, part.name);
 		const args = !this.agent && isRecord(part.arguments) ? part.arguments : undefined;
+		if (args) {
+			if (part.name === "wait" && typeof args.owner === "string") {
+				tool.handoff = this.#handoff("wait", [
+					{ id: args.owner, waiting: this.ownerWaiting?.(args.owner, part.id) },
+				]);
+			} else if (Object.hasOwn(OWNER_TOOL_ACTION, part.name)) {
+				tool.handoff = this.#handoff(OWNER_TOOL_ACTION[part.name], [
+					{ id: args.id ?? args.request_id, title: args.title },
+				]);
+			}
+		}
 		// Only display subjects and intent, never the argument object or arbitrary payload fields.
 		const target =
 			args &&
@@ -3225,13 +3720,24 @@ function boundedText(raw: string, bytes: number, mask: (text: string) => string,
 }
 
 function toolTextBytes(tool: ToolMetadata): number {
+	let handoff = 0;
+	if (tool.handoff) {
+		handoff = Buffer.byteLength(tool.handoff.action);
+		for (const item of tool.handoff.requests)
+			handoff +=
+				Buffer.byteLength(item.id) +
+				Buffer.byteLength(item.title ?? "") +
+				Buffer.byteLength(item.kind ?? "") +
+				Buffer.byteLength(item.status ?? "");
+	}
 	return (
 		Buffer.byteLength(tool.id) +
 		Buffer.byteLength(tool.name) +
 		Buffer.byteLength(tool.target ?? "") +
 		Buffer.byteLength(tool.intent ?? "") +
 		Buffer.byteLength(tool.started ?? "") +
-		(tool.todoOp?.length ?? 0)
+		(tool.todoOp?.length ?? 0) +
+		handoff
 	);
 }
 
@@ -3276,8 +3782,7 @@ function parseSubmitAttachments(imageField: unknown, fileField: unknown, token: 
 	const fileItems = fileField === undefined ? [] : fileField;
 	if (!Array.isArray(imageItems)) throw new Error("Send image attachments as a list.");
 	if (!Array.isArray(fileItems)) throw new Error("Send file attachments as a list.");
-	if (imageItems.length + fileItems.length > COMPANION_MAX_ATTACHMENTS)
-		throw new Error("Attach up to four files or images.");
+	if (fileItems.length > COMPANION_MAX_ATTACHMENTS) throw new Error("Attach up to four files.");
 
 	const images: ImageContent[] = [];
 	const files: CompanionFile[] = [];
@@ -3319,7 +3824,7 @@ function transcriptCursor(cursor: unknown): Cursor | undefined {
 	}
 }
 
-function parseAction(data: unknown): Action | undefined {
+function parseAction(data: unknown): Action | UploadAction | undefined {
 	if (typeof data !== "string" || data.length > FRAME_BYTES || Buffer.byteLength(data) > FRAME_BYTES) return undefined;
 	let value: unknown;
 	try {
@@ -3329,16 +3834,47 @@ function parseAction(data: unknown): Action | undefined {
 	}
 	if (!isRecord(value) || typeof value.id !== "string") return undefined;
 	if (value.type === "installation" && typeof value.executable === "string" && typeof value.launch === "boolean")
-		return { type: "installation", id: value.id, request: "", executable: value.executable, launch: value.launch };
+		return {
+			type: "installation",
+			id: value.id,
+			request: "",
+			executable: value.executable,
+			launch: value.launch,
+			handoffs: value.handoffs === true,
+		};
+	if (value.type === "imagechunk") {
+		const { id, branch, ticket, offset } = value;
+		if (
+			typeof branch === "string" &&
+			typeof ticket === "string" &&
+			/^omp-attachment:[0-9a-f]{64}$/.test(ticket) &&
+			typeof offset === "number" &&
+			Number.isSafeInteger(offset) &&
+			offset >= 0 &&
+			value.command === undefined
+		)
+			return { type: "imagechunk", id, request: "", branch, ticket, offset };
+		return undefined;
+	}
 	if (typeof value.request !== "string") return undefined;
 	const { id, request, command } = value;
+	if (value.type === "owner_result" || value.type === "owner_ready") {
+		const { type, run, event } = value;
+		if (typeof run !== "string" || !isRecord(event) || !Array.isArray(event.items) || !Array.isArray(event.rules))
+			return;
+		return { type, id, request, run, event: event as unknown as OwnerEvent };
+	}
 	if (value.type === "receipt" && typeof command === "string") return { type: "receipt", id, request, command };
-	const action = parseFields(value, id, request);
+	const action = parseUploadAction(value, id, request) ?? parseFields(value, id, request);
 	if (action && command !== undefined) action.command = typeof command === "string" ? command : "";
 	return action;
 }
 
-function parseFields(value: Record<string, unknown>, id: string, request: string): Action | undefined {
+function parseFields(
+	value: Record<string, unknown>,
+	id: string,
+	request: string,
+): Exclude<Action, OwnerFrame> | undefined {
 	const { type, decision, choice, text, revision } = value;
 	if (type === "launched")
 		return {
@@ -3415,6 +3951,7 @@ function parseFields(value: Record<string, unknown>, id: string, request: string
 			case "shutdown":
 				return { type, id, request, revision, action: { op } };
 			case "previewQueued":
+			case "previewQueuedStream":
 			case "recallQueued": {
 				const { targets } = value.action;
 				if (
@@ -3424,7 +3961,16 @@ function parseFields(value: Record<string, unknown>, id: string, request: string
 					targets.every(id => typeof id === "string" && id.length > 0 && Buffer.byteLength(id) <= 128) &&
 					new Set(targets).size === targets.length
 				)
-					return { type, id, request, revision, action: { op, targets } };
+					return {
+						type,
+						id,
+						request,
+						revision,
+						streamPreview: op === "previewQueuedStream" ? true : undefined,
+						queuePreview:
+							op === "recallQueued" && typeof value.queuePreview === "string" ? value.queuePreview : undefined,
+						action: { op: op === "previewQueuedStream" ? "previewQueued" : op, targets },
+					};
 				break;
 			}
 			case "cancelQueued":
@@ -3439,7 +3985,6 @@ function parseFields(value: Record<string, unknown>, id: string, request: string
 				} else if (
 					Array.isArray(remove) &&
 					remove.length > 0 &&
-					remove.length <= COMPANION_MAX_ATTACHMENTS &&
 					remove.every(i => typeof i === "number" && Number.isSafeInteger(i) && i >= 0) &&
 					new Set(remove).size === remove.length
 				) {

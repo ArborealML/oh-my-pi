@@ -3,6 +3,7 @@ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { StructuredSubagentOutput } from "../../task/task-details";
 import { type JobWidgetView } from "./job-widget";
 import type { IrcDeliveryReceipt } from "../../irc/irc-types";
+import type { OwnerReceipt } from "../../session/owner-requests";
 
 /** A replaceable progress snapshot, not an elapsed wait that delivered previously unseen output. */
 export function isWaitingPollDetails(details: unknown): boolean {
@@ -137,6 +138,8 @@ export interface AgentActivitySnapshot {
 export interface CoordinationDetails {
 	meta?: OutputMeta;
 	op: CoordinationOp;
+	owner?: OwnerReceipt;
+	waitingOwner?: { id: string; run: string; suspended?: boolean };
 	from?: string;
 	to?: string;
 	/** Session title of a recipient in another omp instance, shown in place of its pid `to`. */

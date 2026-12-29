@@ -563,6 +563,7 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	isUserWrittenPrompt,
 } from "./messages";
+import { OWNER_RESULT, type OwnerReceipt, ownerReceiptText, ownerRuntimeForSession } from "./owner-requests";
 import { companionFailureCategory, COMPANION_TURN_FAILURE } from "./transcript/companion-turn-failure";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
 import {
@@ -5577,6 +5578,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!(event.message.role === "user" && (event.message.synthetic || event.message.attribution === "agent"))
 		) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
+			// A fresh owner-authored turn supersedes an earlier parked wait.
+			ownerRuntimeForSession(this.sessionManager)?.stop();
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -6292,6 +6295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (event.type === "message_end") {
 					try {
 						await messageEndPersistence;
+						ownerRuntimeForSession(this.sessionManager)?.committed(event.message);
 					} catch (persistenceError) {
 						logger.warn("Failed to persist message after session event emission failed", {
 							error: String(persistenceError),
@@ -6342,6 +6346,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Handle session persistence
 		if (event.type === "message_end") {
 			await messageEndPersistence;
+			ownerRuntimeForSession(this.sessionManager)?.committed(event.message);
 			if (this.#promptGeneration !== eventPromptGeneration) return;
 			if (interruptedThinkingMessage) {
 				this.sessionManager.appendCustomMessageEntry(
@@ -7291,6 +7296,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#afterToolCall(ctx: AfterToolCallContext): AfterToolCallResult | undefined {
+		const details = ctx.result?.details;
+		if (
+			ctx.toolCall.name === "wait" &&
+			!ctx.isError &&
+			isRecord(details) &&
+			isRecord(details.waitingOwner) &&
+			details.waitingOwner.suspended === true &&
+			ownerRuntimeForSession(this.sessionManager)?.waiting
+		) {
+			// Suspension is a clean terminal tool result, not a successful task yield.
+			// Keep the result in the transcript but suppress empty-stop/compaction retries.
+			this.#yieldTerminationPending = true;
+			this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
+		}
 		if (
 			this.#isTerminalYieldToolResult({
 				toolName: ctx.toolCall.name,
@@ -11763,6 +11782,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
+	/** Continue the original admitted session with a typed, non-user result. */
+	async resumeOwnerResult(result: OwnerReceipt, verify: () => void): Promise<void> {
+		await this.#admitSubmission(async () => {
+			verify();
+			const release = await this.#maintenance.waitForMaintenanceCleanup();
+			let claimed = false;
+			try {
+				verify();
+				const content = ownerReceiptText(result);
+				const outcome = await this.#promptWithMessage(
+					{
+						role: "custom",
+						customType: OWNER_RESULT,
+						content,
+						details: result,
+						display: true,
+						attribution: "agent",
+						timestamp: Date.now(),
+					},
+					content,
+					{ admittedSubmission: true, verifyPromptAdmission: verify },
+				);
+				claimed = outcome === true;
+				if (!claimed) throw new Error("The waiting session could not resume. The result is still in My Tasks.");
+			} finally {
+				release?.(claimed);
+			}
+		});
+	}
+
 	/**
 	 * @returns true when the message is (or will be) picked up by an agent turn
 	 * — queued into a running turn, or a new turn started synchronously. A drop
@@ -12251,7 +12300,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "onPromptDispatched"
+			| "toolChoice"
+			| "images"
+			| "skipCompactionCheck"
+			| "solutionSpace"
+			| "onPromptAdmitted"
+			| "onPromptDispatched"
+			| "verifyPromptAdmission"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -12569,19 +12624,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			try {
-				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-					if (options?.admittedSubmission && this.agent.state.isStreaming) {
-						this.#runningAdmittedSubmission = this.agent.waitForIdle();
-					}
-					// `agent.prompt` claims streaming synchronously before its
-					// first await: this callback fires exactly when THIS
-					// client-owned run goes live (never on a busy-retry that
-					// waits behind an autonomous run) — wake steers parked on
-					// the dispatch so they admit into the run they targeted.
-					this.#wakeDispatchLiveWaiters();
-					options?.followUpBatch?.release();
-					options?.onPromptDispatched?.();
-				});
+				const run = this.#recovery.promptAgentWithIdleRetry(
+					messages,
+					agentPromptOptions,
+					() => {
+						if (options?.admittedSubmission && this.agent.state.isStreaming) {
+							this.#runningAdmittedSubmission = this.agent.waitForIdle();
+						}
+						// `agent.prompt` claims streaming synchronously before its
+						// first await: this callback fires exactly when THIS
+						// client-owned run goes live (never on a busy-retry that
+						// waits behind an autonomous run) — wake steers parked on
+						// the dispatch so they admit into the run they targeted.
+						this.#wakeDispatchLiveWaiters();
+						options?.followUpBatch?.release();
+						options?.onPromptDispatched?.();
+					},
+					options?.verifyPromptAdmission,
+				);
 				await run;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
@@ -15471,6 +15531,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		options?.verifyAbortAdmission?.();
 		const userInterrupt = isInterruptReason(options?.reason);
+		const ownerStop = userInterrupt
+			? ownerRuntimeForSession(this.sessionManager)
+					?.stop()
+					?.catch(() => {})
+			: undefined;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session. A paused run counts:
@@ -15525,7 +15590,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
 			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
-			await Promise.all([postPromptDrain, computerControlRevocation]);
+			await Promise.all([postPromptDrain, computerControlRevocation, ownerStop]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();
 			// agent_end maintenance can enqueue a retry after the first cancellation.

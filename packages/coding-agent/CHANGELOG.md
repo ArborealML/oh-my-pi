@@ -4,6 +4,7 @@
 
 ### Added
 
+- Agents can send work, decisions, reviews, and questions to My Tasks in Arbalest and continue working until they need a reply.
 - Arbalest can show how long a work block took in live chats and subagent history when the messages have recorded times.
 - See active AIR models and live inference speeds in Arbalest with the updated AIR extension. Start a tuning or model acquisition chat with a specific non-AIR advisor. Each command, edit and write requires separate approval.
 - See Antigravity tools, public reasoning summaries and plans in the terminal and Companion as they arrive. Approval receipts stay with the work instead of appearing below the answer. Requires the updated Antigravity extension.
@@ -33,7 +34,8 @@
 - Check each model’s context limit in OMP Companion and change the active session’s model without changing your default.
 - Navigate the model and reasoning effort pickers from OMP Companion with `/switch` and `/effort`.
 - Open Model Hub with `/model` in OMP Companion to assign models to roles. Sign in from the terminal.
-- Edit or cancel a pending steer or follow-up in OMP Companion without recalling the rest of the queue.
+- Edit a pending follow-up or cancel a pending message without recalling the rest of the queue.
+- Send and receive large images in Arbalest without fitting the entire batch into one chat message. Update the app and hub as well as the CLI.
 - In an idle session, edit and resend a prompt, rewind the conversation or fork a separate session from OMP Companion.
 - See current context use and the last compaction time in OMP Companion, and view compaction events with available token counts in chat history.
 - See when OMP finished a reply in Companion. Older replies use the provider’s timestamp when available.

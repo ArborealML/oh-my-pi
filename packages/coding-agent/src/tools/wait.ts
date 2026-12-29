@@ -35,6 +35,7 @@ import {
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { PromptCacheEntry } from "../session/cache-warmer";
+import { type OwnerWait, ownerReceiptText } from "../session/owner-requests";
 import { stalledWaiters } from "../session/stalled-waiters";
 import { RpcTimeoutError } from "../thread/rpc";
 import type { IrcMessage } from "../irc/irc-types";
@@ -44,7 +45,7 @@ import { throwIfAborted } from "./tool-errors";
 
 import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
-const waitSchema = type({});
+const waitSchema = type({ "owner?": "string > 0" });
 /**
  * Windows (ms) a blocking wait gives its first wake before it returns with
  * nothing new under `wait.idleTimeout: ladder` (the default; a job or service
@@ -447,6 +448,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	#description = "";
 	/** The `wait.idleTimeout` value {@link #description} was rendered for. */
 	#descriptionFor: WaitIdleTimeout | undefined;
+	#descriptionHasOwner = false;
 
 	constructor(private readonly session: ToolSession) {
 		this.#endTurn = session.tuiTranscript === true;
@@ -455,8 +457,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 
 	get description(): string {
 		const idleTimeout = waitIdleTimeout.get(this.session.settings);
-		if (idleTimeout !== this.#descriptionFor) {
+		const ownerRequests = Boolean(this.session.ownerRequests);
+		if (idleTimeout !== this.#descriptionFor || ownerRequests !== this.#descriptionHasOwner) {
 			this.#description = prompt.render(waitDescription, {
+				ownerRequests,
 				endTurn: this.#endTurn,
 				externalHost: this.session.backgroundLifecycle !== "interactive",
 				subagent: (this.session.taskDepth ?? 0) > 0,
@@ -465,17 +469,21 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				longest: formatDuration(typeof idleTimeout === "number" ? idleTimeout : WAIT_TOP_MIN_MS),
 			});
 			this.#descriptionFor = idleTimeout;
+			this.#descriptionHasOwner = ownerRequests;
 		}
 		return this.#description;
 	}
 
 	async execute(
-		_toolCallId: string,
-		_params: typeof waitSchema.infer,
+		toolCallId: string,
+		params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<CoordinationDetails>> {
+		const ownerRequests = params.owner ? this.session.ownerRequests : undefined;
+		if (params.owner && !ownerRequests)
+			throw new Error("Owner assignments require an available Companion connection.");
 		// The earlier `task`/`bash`/`eval` calls of the batch register the jobs this call waits on.
 		try {
 			const earlier = earlierCalls(context, signal, everyCall);
@@ -580,6 +588,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			const replies: PendingReplies = messaging
 				? pendingReplies(messaging)
 				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
+			if (replies.from.length === 0 && params.owner && ownerRequests) {
+				const owner = ownerRequests.wait(params.owner, toolCallId, signal);
+				try {
+					return await this.#suspendOwner(owner, signal);
+				} finally {
+					owner.cancel();
+				}
+			}
 			if (replies.from.length === 0) {
 				// An idle poll, not a failure: flagged so the loop guard keeps counting
 				// across it, unless an interrupt (news for the model) landed meanwhile,
@@ -610,19 +626,63 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				};
 			}
 		}
-		return this.#blockUntilWake({
-			jobs,
-			waited,
-			manager,
-			messaging,
-			serviceRunning,
-			idle,
-			signal,
-			onUpdate,
-			startedAtMs: callStartedAt,
-			settledAtEntry,
-			heldAtEntry,
-		});
+		const owner = params.owner ? ownerRequests?.wait(params.owner, toolCallId, signal) : undefined;
+		try {
+			return await this.#blockUntilWake({
+				jobs,
+				waited,
+				manager,
+				messaging,
+				serviceRunning,
+				owner,
+				idle,
+				signal,
+				onUpdate,
+				startedAtMs: callStartedAt,
+				settledAtEntry,
+				heldAtEntry,
+			});
+		} finally {
+			owner?.cancel();
+		}
+	}
+
+	async #takeOwner(owner: OwnerWait): Promise<AgentToolResult<CoordinationDetails> | undefined> {
+		const receipt = await owner.take();
+		if (receipt)
+			return {
+				content: [{ type: "text", text: ownerReceiptText(receipt) }],
+				details: { op: "wait", owner: receipt, jobs: [] },
+			};
+	}
+
+	async #suspendOwner(
+		owner: OwnerWait,
+		signal: AbortSignal | undefined,
+	): Promise<AgentToolResult<CoordinationDetails>> {
+		try {
+			await owner.registered;
+		} catch (error) {
+			if (signal?.reason === TOOL_INTERRUPT_ABORT_REASON) return interruptedResult();
+			throw error;
+		}
+		if (signal?.reason === TOOL_INTERRUPT_ABORT_REASON) return interruptedResult();
+		signal?.throwIfAborted();
+		// The state check and suspension are synchronous: a reply arriving just after
+		// this handoff belongs to the idle continuation, not another foreground wait.
+		if (owner.suspend())
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Waiting for owner assignment ${owner.id}. The result will continue this session.`,
+					},
+				],
+				details: { op: "wait", waitingOwner: { id: owner.id, run: owner.run, suspended: true }, jobs: [] },
+			};
+		const result = await this.#takeOwner(owner);
+		if (!result) throw new Error("This owner wait is no longer available.");
+		return result;
 	}
 
 	/**
@@ -636,6 +696,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		manager: AsyncJobManagerApi | undefined;
 		messaging: WaitMessaging | undefined;
 		serviceRunning: boolean;
+		owner: OwnerWait | undefined;
 		idle: IdleStreak | undefined;
 		signal: AbortSignal | undefined;
 		onUpdate: AgentToolUpdateCallback<CoordinationDetails> | undefined;
@@ -652,6 +713,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			manager,
 			messaging,
 			serviceRunning,
+			owner,
 			idle,
 			signal,
 			onUpdate,
@@ -670,7 +732,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			});
 		manager?.watchJobs(watchedIds);
 		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, waited);
+		const span = owner ? undefined : this.#idleSpan(replyWait, streak, waited);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
@@ -752,7 +814,31 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		let progressTimer: NodeJS.Timeout | undefined;
 		let watching = true;
 		let elapsedTails: ElapsedTails | undefined;
-		let wake: "job" | "message" | "service" | "unanswerable" | "timeout" | "abort";
+		let wake: "job" | "message" | "service" | "unanswerable" | "timeout" | "abort" | "owner";
+		const ownerLeg = owner?.registered.then(
+			async () => {
+				if (watching && onUpdate) {
+					try {
+						onUpdate({
+							content: [],
+							details: {
+								op: "wait",
+								waitingOwner: { id: owner.id, run: owner.run },
+								jobs: snapshotJobs(this.session, jobs, true),
+							},
+						});
+					} catch (error) {
+						skipLateRead(error, "Owner wait progress");
+					}
+				}
+				await owner.ready;
+				return "owner" as const;
+			},
+			error => {
+				if (signal?.aborted) return "abort" as const;
+				throw error;
+			},
+		);
 		try {
 			if (onUpdate && manager && jobs.length > 0) {
 				const emitProgress = () => {
@@ -776,6 +862,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				emitProgress();
 			}
 			const otherLegs = [
+				...(ownerLeg ? [ownerLeg] : []),
 				...(busLeg ? [busLeg.then(() => "message" as const)] : []),
 				...(serviceLeg ? [serviceLeg.then(() => "service" as const)] : []),
 				...(replyWait ? [replyGone.promise.then(() => "unanswerable" as const)] : []),
@@ -786,7 +873,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			const jobLegs =
 				waited.length > 0 ? [nextReport(watchedJobs, reportAbort.signal).then(() => "job" as const)] : [];
 			wake = await Promise.race([...jobLegs, ...otherLegs]);
-			if (wake === "job" && watchedJobs().some(job => job.status === "running")) {
+			if (!owner && wake === "job" && watchedJobs().some(job => job.status === "running")) {
 				const settle = Promise.withResolvers<void>();
 				const settleTimer = setTimeout(settle.resolve, WAIT_SETTLE_WINDOW_MS);
 				try {
@@ -863,6 +950,12 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				if (signal.reason === TOOL_INTERRUPT_ABORT_REASON) return interruptedResult();
 				throwIfAborted(signal);
 			}
+			if (owner && wake === "owner") {
+				const result = await this.#takeOwner(owner);
+				if (!result) throw new Error("This owner wait is no longer available.");
+				return result;
+			}
+			if (owner && wake === "unanswerable") return this.#suspendOwner(owner, signal);
 			if (manager && waited.length > 0) {
 				// Fresh rows: a worker's job rows are snapshots whose status stays what it was when read. `waited` holds
 				// every member of the waves it covers, so the report can tell which of them are still open.
