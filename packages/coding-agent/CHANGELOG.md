@@ -8,6 +8,8 @@
 
 - Connect interactive terminals to a local OMP Companion hub for remote prompts, slash commands and supported decisions. Set `OMP_BRIDGE_TOKEN` or put `OMP_BRIDGE_TOKEN=<token>` in the active profile’s private `companion/bridge.env` file for the default port.
 - Review a proposed session in Companion. Edit the starting prompt, ask the agent for a revision, or decline. Only **Approve and start** creates a session in the same workspace.
+- Edit a pending steer in Arbalest to return it and later pending messages to the composer in send order, including supported attachments.
+- Connect a provider and test a default model from a paired Arbalest app before opening a workspace or starting a chat.
 - Compatible terminals can switch to an updated CLI when idle or after saving a completed batch of tool results. An open question, draft or queue delays the switch.
 - OMP Companion shows the active todo list, distinguishes steering from queued follow-ups, and displays tool targets and results. You can send and receive images in live sessions.
 - Completed tasks in Companion show elapsed time when the session recorded one start and a finish.
@@ -48,6 +50,8 @@
 ### Fixed
 
 - Fixed split cloning in Arbalest incorrectly reporting a changed session when a read split a Unicode escape in saved history.
+- Clone a running conversation from the history saved when the terminal receives the request. Later tool results stay in the original conversation.
+- Isolated bridge tests from the running terminal’s notification folder so test failures no longer appear in Arbalest.
 - Long IRC messages stay in their cards in OMP Companion. Scroll up after a turn finishes to read provider-supplied reasoning that spans multiple pages.
 - OMP Companion shows when an assistant or subagent cannot finish a reply, even if the failure leaves no reply text.
 - OMP Companion no longer cuts off long prompts and replies at 8 KiB when a turn finishes. Scroll up to read earlier parts of a reply that spans multiple pages.

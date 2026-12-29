@@ -708,6 +708,7 @@ export class ModelRegistry {
 	readonly #accountCoveragePasses = new Map<string, Promise<void>>();
 	/** Account keys a coverage pass fetched that discovery still does not tag (denied, or listing nothing), by provider. */
 	readonly #undiscoverableAccounts = new Map<string, Set<string>>();
+	readonly #autoDiscoverAccounts: boolean;
 	#accountCoverageCheckQueued = false;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
@@ -987,6 +988,8 @@ export class ModelRegistry {
 			/** Model discovery cache database. Defaults beside an explicit models config. */
 			cacheDbPath?: string;
 			fetch?: FetchImpl;
+			/** Disable automatic live discovery for OAuth accounts not covered by cached rosters. */
+			autoDiscoverAccounts?: boolean;
 			/**
 			 * Make this registry a mirror of `owner` (a worker thread's replica of a
 			 * main-thread registry built from its {@link mirrorInputs}). `authStorage`
@@ -1009,6 +1012,7 @@ export class ModelRegistry {
 			settings: options?.settings,
 		};
 		this.#settings = options?.settings;
+		this.#autoDiscoverAccounts = options?.autoDiscoverAccounts ?? true;
 		this.#fetch =
 			options?.fetch ??
 			(isBunTestRuntime()
@@ -3288,7 +3292,12 @@ export class ModelRegistry {
 		forceLocalProbe = false,
 	): Promise<void> {
 		try {
-			await this.#runRuntimeDiscoveries(strategy === "online-if-uncached" ? "offline" : strategy, providerFilter, credentialScoped, forceLocalProbe);
+			await this.#runRuntimeDiscoveries(
+				strategy === "online-if-uncached" ? "offline" : strategy,
+				providerFilter,
+				credentialScoped,
+				forceLocalProbe,
+			);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
@@ -3298,7 +3307,7 @@ export class ModelRegistry {
 	}
 
 	#queueAccountCoverageCheck(): void {
-		if (this.#accountCoverageCheckQueued) return;
+		if (!this.#autoDiscoverAccounts || this.#accountCoverageCheckQueued) return;
 		this.#accountCoverageCheckQueued = true;
 		queueMicrotask(() => {
 			this.#accountCoverageCheckQueued = false;

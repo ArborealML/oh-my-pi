@@ -78,7 +78,7 @@ export class CompanionAlerts {
 
 	constructor(
 		private readonly failed: (message: string) => void,
-		root = Bun.env.OMP_COMPANION_ALERT_DIR,
+		root: string | undefined,
 	) {
 		if (root) {
 			const directory = resolve(root);

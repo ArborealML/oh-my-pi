@@ -18,8 +18,15 @@ import type { OverlayProjection } from "../ui/shell/shell";
 import { commandOutput, type CommandOutput, type CommandOutputReply } from "./command-output";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import type { CompanionChanges } from "./companion-changes";
-import { type CompanionControls, type ControlAction, type ControlState, QUEUE_EDIT_BYTES } from "./companion-controls";
-import { COMPANION_MAX_ATTACHMENTS, type CompanionFile } from "./companion-files";
+import {
+	type CompanionControls,
+	type ControlAction,
+	type ControlState,
+	matchesQueueSuffix,
+	QUEUE_EDIT_BYTES,
+	QUEUE_TARGET_LIMIT,
+} from "./companion-controls";
+import { COMPANION_ATTACHMENT_BYTES, COMPANION_MAX_ATTACHMENTS, type CompanionFile } from "./companion-files";
 import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
 import { bindProposals } from "./companion-proposals";
 import type { Admission, CompanionReceipts } from "./companion-receipts";
@@ -42,7 +49,6 @@ import {
 
 const FRAME_BYTES = 16 * 1024 * 1024;
 const SNAPSHOT_TEXT_BYTES = 512 * 1024;
-const ATTACHMENT_BYTES = 6 * 1024 * 1024;
 const SUBMIT_FILE_NAME_BYTES = 1024;
 const MESSAGE_BYTES = 8 * 1024;
 const MASK_INPUT_CHARS = 128 * 1024;
@@ -170,6 +176,7 @@ interface CompanionHost {
 	installation?(executable: string): void;
 	receipts?: CompanionReceipts;
 	journalRevision?(): Promise<string | undefined>;
+	checkpoint?(): Promise<string | undefined>;
 	activity?(): string | undefined;
 	history?(): readonly AgentMessage[];
 	context?(): Context | undefined;
@@ -364,6 +371,7 @@ interface SentView {
 export interface CompanionOptions {
 	port: number;
 	token: string;
+	alertDir?: string;
 }
 
 export function companionOptions(token: string | undefined, port: string | undefined): CompanionOptions | undefined {
@@ -375,7 +383,7 @@ export function companionOptions(token: string | undefined, port: string | undef
 	if ((port !== undefined && !/^\d+$/.test(port)) || !Number.isInteger(number) || number < 1 || number > 65535) {
 		throw new Error("OMP_HUB_PORT must be a port number between 1 and 65535.");
 	}
-	return { port: number, token };
+	return { port: number, token, alertDir: Bun.env.OMP_COMPANION_ALERT_DIR };
 }
 
 /** One terminal-owned live session. Frames sent on a lost connection are never queued or replayed. */
@@ -392,6 +400,7 @@ export class CompanionBridge {
 	#goalRequest?: { controller: AbortController; sessionId: string; branch: string };
 	#turnLeaf: string | null | undefined;
 	#controls?: ControlState;
+	#queuePreview?: { sessionId: string; revision: string; targets: readonly string[] };
 	#inputRun?: object;
 	#output?: {
 		id: string;
@@ -405,7 +414,7 @@ export class CompanionBridge {
 	#starting = false;
 	#incarnation = crypto.randomUUID();
 	#generation = 0;
-	#alerts = new CompanionAlerts(message => this.notice(message));
+	readonly #alerts: CompanionAlerts;
 	#dialogs = new Set<Dialog>();
 	#overlay: ActiveOverlay | undefined;
 	#notice: { sessionId: string; text: string; key?: string; compactionNotice?: string } | undefined;
@@ -442,7 +451,9 @@ export class CompanionBridge {
 	constructor(
 		private readonly options: CompanionOptions,
 		private readonly host: CompanionHost,
-	) {}
+	) {
+		this.#alerts = new CompanionAlerts(message => this.notice(message), options.alertDir);
+	}
 
 	start(starting = false): void {
 		this.#starting = starting;
@@ -499,6 +510,7 @@ export class CompanionBridge {
 		clearInterval(this.#pollTimer);
 		const socket = this.#socket;
 		this.#socket = undefined;
+		this.#queuePreview = undefined;
 		socket?.close(1000);
 	}
 
@@ -817,6 +829,7 @@ export class CompanionBridge {
 			clearInterval(this.#pollTimer);
 			this.#flushTimer = undefined;
 			this.#socket = undefined;
+			this.#queuePreview = undefined;
 			this.#goalRequest?.controller.abort();
 			this.#lostInstallation();
 			this.#scheduleReconnect();
@@ -962,14 +975,22 @@ export class CompanionBridge {
 		// frame gets its text from a new snapshot of what is still pending.
 		let cached = next;
 		if (next?.queueTargets) {
+			let withheld: Set<string> | undefined;
+			const queueTargets = next.queueTargets.map(target => {
+				if (target?.text !== undefined && this.#masked(target.text) !== target.text) {
+					(withheld ??= new Set()).add(target.id);
+					return { id: target.id };
+				}
+				return target?.attachments
+					? { ...target, attachments: target.attachments.map(label => this.#text(label, 128) || "Attachment") }
+					: target;
+			});
 			next = {
 				...next,
-				queueTargets: next.queueTargets.map(target => {
-					if (target?.text !== undefined && this.#masked(target.text) !== target.text) return { id: target.id };
-					return target?.attachments
-						? { ...target, attachments: target.attachments.map(label => this.#text(label, 128) || "Attachment") }
-						: target;
-				}),
+				queueTargets,
+				queueOrder: withheld
+					? next.queueOrder?.map(id => (id !== null && withheld?.has(id) ? null : id))
+					: next.queueOrder,
 			};
 			cached = {
 				...next,
@@ -995,6 +1016,7 @@ export class CompanionBridge {
 				next?.steering !== this.#controls?.steering ||
 				!Bun.deepEquals(next?.queue, this.#controls?.queue) ||
 				!Bun.deepEquals(cached?.queueTargets, this.#controls?.queueTargets) ||
+				!Bun.deepEquals(next?.queueOrder, this.#controls?.queueOrder) ||
 				!Bun.deepEquals(next?.agents, this.#controls?.agents) ||
 				!Bun.deepEquals(policy, this.#policy)
 			)
@@ -1036,7 +1058,7 @@ export class CompanionBridge {
 			(this.#starting && !(view.managed && command.type === "control" && command.action.op === "dialog"))
 		)
 			throw new Error("Session controls are not ready.");
-		this.#observeControls(view);
+		const observed = this.#observeControls(view);
 		const verify = () => {
 			const current = this.host.view();
 			if (
@@ -1161,13 +1183,14 @@ export class CompanionBridge {
 		}
 		const immediate = action.op === "immediate";
 		const input = immediate || attached || action.op === "steer" || action.op === "followUp";
+		const queueRange = action.op === "recallQueued" || action.op === "previewQueued";
 		const queueAction =
 			action.op === "cancelQueued" || action.op === "editQueued" || action.op === "editQueuedAttached";
-		if ((input || queueAction || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
+		if ((input || queueAction || queueRange || action.op === "reply") && (this.#dialogs.size || view.terminalOnly))
 			throw new Error(TERMINAL_DIALOG_NOTICE);
 		if (
 			this.#controlling ||
-			((queueAction || immediate || attached) && this.#submitting) ||
+			((queueAction || queueRange || immediate || attached) && this.#submitting) ||
 			(immediate && this.#goalRequest)
 		)
 			throw new Error("Another control action is pending.");
@@ -1185,7 +1208,53 @@ export class CompanionBridge {
 		}
 		// Stop is not an answer to the goal dialog. Cancel it without taking a choice, then stop the run.
 		if (action.op === "interrupt" && this.#controls?.running) this.#goalRequest?.controller.abort();
-		if (queueAction) {
+		if (queueRange) {
+			const published = this.#last;
+			if (
+				published?.id !== view.id ||
+				published.revision !== command.revision ||
+				!matchesQueueSuffix(published.controls?.queueOrder, action.targets) ||
+				!matchesQueueSuffix(observed?.queueOrder, action.targets)
+			)
+				throw new Error("The queued range changed or cannot be restored in Companion.");
+			const selected = new Set(action.targets);
+			let attachmentCount = 0;
+			for (const target of observed?.queueTargets ?? []) {
+				if (target && selected.has(target.id)) attachmentCount += target.attachments?.length ?? 0;
+			}
+			if (action.op === "previewQueued") {
+				const preview = await controls.execute(action, verify);
+				const current = verify();
+				this.#observeControls(current);
+				if (command.revision !== this.#revision(current) || this.#dialogs.size || current.terminalOnly)
+					throw new Error("The queued range changed or cannot be restored in Companion.");
+				if (!preview || preview.images.length + preview.files.length !== attachmentCount)
+					throw new Error("The queued attachments are no longer available.");
+				const sent = this.#send(socket, {
+					type: "queuepreview",
+					id: view.id,
+					request: command.request,
+					images: preview.images.map(({ mimeType, data }) => ({ mimeType, data })),
+					files: preview.files.map(({ name, data }) => ({
+						name: this.#text(name, SUBMIT_FILE_NAME_BYTES) || "file",
+						data,
+					})),
+				});
+				if (sent && attachmentCount)
+					this.#queuePreview = { sessionId: view.id, revision: command.revision, targets: action.targets };
+				return true;
+			}
+			if (attachmentCount) {
+				const preview = this.#queuePreview;
+				if (
+					preview?.sessionId !== view.id ||
+					preview.revision !== command.revision ||
+					!Bun.deepEquals(preview.targets, action.targets)
+				)
+					throw new Error("Recover the queued attachments before recalling this range.");
+				this.#queuePreview = undefined;
+			}
+		} else if (queueAction) {
 			const target = this.#last?.controls?.queueTargets?.find(item => item?.id === action.target);
 			const attachmentCount = target?.attachments?.length ?? 0;
 			if (
@@ -1235,13 +1304,13 @@ export class CompanionBridge {
 			} else if (input) {
 				admission?.admit();
 				this.#notice = undefined;
-				await this.#dispatchInput(socket, view, () =>
-					controls.execute(action, () => {
+				await this.#dispatchInput(socket, view, async () => {
+					await controls.execute(action, () => {
 						const current = verify();
 						if ((immediate || attached) && (this.#dialogs.size || current.terminalOnly))
 							throw new Error(TERMINAL_DIALOG_NOTICE);
-					}),
-				);
+					});
+				});
 			} else if (action.op === "model") {
 				await controls.execute(action, () => {
 					const current = verify();
@@ -1337,7 +1406,7 @@ export class CompanionBridge {
 			!view.transitioning &&
 			!view.journalPending &&
 			!this.#starting &&
-			!!this.host.journalRevision
+			!!this.host.checkpoint
 		);
 	}
 
@@ -1346,29 +1415,34 @@ export class CompanionBridge {
 		{ id, request, revision, branch, command }: Extract<Action, { type: "checkpoint" }>,
 		view: SessionView,
 	): Promise<void> {
-		const { sessionFile, journalHead, project, title } = view;
-		const matches = (state: SessionView) =>
+		const { sessionFile, project } = view;
+		const attached = (state: SessionView) =>
 			socket === this.#socket &&
 			socket.readyState === WebSocket.OPEN &&
+			!state.transitioning &&
+			state.id === id &&
+			state.sessionFile === sessionFile &&
+			state.project === project &&
+			this.#branch(state) === branch;
+
+		let journalRevision: string | undefined;
+		if (
+			command === undefined &&
+			this.#checkpointSocket !== socket &&
 			this.#last?.cloneCheckpoint === true &&
 			this.#last.id === id &&
 			this.#last.revision === revision &&
 			this.#last.branch === branch &&
-			state.id === id &&
-			this.#revision(state) === revision &&
-			this.#branch(state) === branch &&
-			state.sessionFile === sessionFile &&
-			state.journalHead === journalHead &&
-			state.project === project &&
-			state.title === title &&
-			this.#canCheckpoint(state);
-
-		let journalRevision: string | undefined;
-		if (command === undefined && this.#checkpointSocket !== socket && matches(view)) {
+			this.#revision(view) === revision &&
+			this.#canCheckpoint(view) &&
+			attached(view)
+		) {
 			this.#checkpointSocket = socket;
 			try {
-				const stamp = await this.host.journalRevision?.();
-				if (stamp && matches(this.host.view())) journalRevision = stamp;
+				// Pin before yielding. Ordinary journal appends and run completion
+				// do not change the requested prefix or its source branch.
+				const stamp = await this.host.checkpoint?.();
+				if (stamp && attached(this.host.view())) journalRevision = stamp;
 			} catch {
 				// Persistence or verification failed. Leave the live turn alone.
 			} finally {
@@ -2553,7 +2627,7 @@ class TranscriptProjection {
 		const positions: Cursor[] = [];
 		const first = Math.max(0, end - MAX_MESSAGES);
 		let remaining = CHAT_PAGE_BYTES;
-		let imageBytes = ATTACHMENT_BYTES;
+		let imageBytes = COMPANION_ATTACHMENT_BYTES;
 		let before: Cursor = [first, 0];
 		// A provider attempt is not yet a turn failure while retries can replace it.
 		// Earlier turns, and failures already recorded at settle, stay visible.
@@ -3106,7 +3180,7 @@ function parseSubmitAttachments(imageField: unknown, fileField: unknown, token: 
 
 	const images: ImageContent[] = [];
 	const files: CompanionFile[] = [];
-	let remaining = ATTACHMENT_BYTES;
+	let remaining = COMPANION_ATTACHMENT_BYTES;
 	for (const item of imageItems) {
 		const data = isRecord(item) ? item.data : undefined;
 		if (typeof data === "string" && Math.ceil(data.length / 4) * 4 > remaining)
@@ -3239,6 +3313,19 @@ function parseFields(value: Record<string, unknown>, id: string, request: string
 			case "recall":
 			case "shutdown":
 				return { type, id, request, revision, action: { op } };
+			case "previewQueued":
+			case "recallQueued": {
+				const { targets } = value.action;
+				if (
+					Array.isArray(targets) &&
+					targets.length > 0 &&
+					targets.length <= QUEUE_TARGET_LIMIT &&
+					targets.every(id => typeof id === "string" && id.length > 0 && Buffer.byteLength(id) <= 128) &&
+					new Set(targets).size === targets.length
+				)
+					return { type, id, request, revision, action: { op, targets } };
+				break;
+			}
 			case "cancelQueued":
 			case "editQueued":
 			case "editQueuedAttached": {

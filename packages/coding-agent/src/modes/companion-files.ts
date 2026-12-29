@@ -6,6 +6,7 @@ import { truncateHeadBytes } from "../tools/streaming-output";
 import type { MediaFileSession } from "../utils/media-file";
 
 export const COMPANION_MAX_ATTACHMENTS = 4;
+export const COMPANION_ATTACHMENT_BYTES = 6 * 1024 * 1024;
 export const COMPANION_FILE_HEADING = "Attached files:";
 
 export interface CompanionFile {

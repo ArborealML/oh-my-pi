@@ -5,7 +5,14 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import {
+	type Agent,
+	AgentBusyError,
+	type AgentMessage,
+	agentPauseGate,
+	markQueuedMessageOrder,
+	ThinkingLevel,
+} from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -166,6 +173,7 @@ import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
 import { type SessionContext } from "../session/session-context";
+import { companionCheckpoint } from "../session/companion-checkpoint";
 import { companionJournalRevision } from "../session/companion-lifecycle";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
@@ -1015,7 +1023,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#display.expandThinkingBlocks.set(on);
 	}
 	compactionQueuedMessages: CompactionQueuedMessage[] = [];
-	yieldCompaction: YieldCompaction | undefined = undefined;
+	#yieldCompaction: YieldCompaction | undefined;
+
+	get yieldCompaction(): YieldCompaction | undefined {
+		return this.#yieldCompaction;
+	}
+
+	set yieldCompaction(value: YieldCompaction | undefined) {
+		if (value) markQueuedMessageOrder(value);
+		this.#yieldCompaction = value;
+	}
 	compactionQueueOrigin: ConversationPosition | undefined = undefined;
 	pendingTools = new Map<string, PendingTool>();
 	transcriptBlocks = new WeakMap<AgentMessage, TranscriptBlock>();
@@ -6634,6 +6651,11 @@ export class InteractiveMode implements InteractiveModeContext {
 					if (this.session !== session || this.sessionManager !== sessionManager) return;
 					return companionJournalRevision(sessionManager);
 				},
+				checkpoint: async () => {
+					const { session, sessionManager } = this;
+					const stamp = await companionCheckpoint(sessionManager);
+					if (this.session === session && this.sessionManager === sessionManager) return stamp;
+				},
 				activity: () => {
 					if (this.session.isAborting) return "Stopping";
 					if (this.session.isCompacting) return "Compacting context";
@@ -6782,6 +6804,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					submitImmediate: (text, id, input) =>
 						submit(text, id, undefined, undefined, undefined, undefined, input),
 					isCompactionDispatching: item => this.#uiHelpers.isCompactionDispatching(item),
+					compactionDispatching: () => this.#uiHelpers.compactionDispatching(),
 					terminalOnly: () =>
 						this.editorAreaDialogOpen() ||
 						this.shell.overlays.open() ||

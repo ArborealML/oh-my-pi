@@ -26,16 +26,17 @@ function schemaErrors(config: unknown): string[] {
 }
 
 describe("validateProviderConfiguration (models-config auth)", () => {
-	test("requires apiKey for custom models unless auth is none or oauth", () => {
+	test("accepts a key from outside custom models config when auth is explicit", () => {
 		const models = [{ id: "grok-4", api: "openai-completions" as const }];
 		const accepted: ProviderValidationConfig[] = [
 			{ baseUrl, auth: "oauth", models },
 			{ baseUrl, auth: "none", models },
-			{ baseUrl, auth: "apiKey", apiKey: "sk-test", models },
+			{ baseUrl, auth: "apiKey", models },
+			{ baseUrl, apiKey: "sk-test", models },
 		];
 		for (const config of accepted) validateProviderConfiguration("custom", config, "models-config");
 		expect(() => validateProviderConfiguration("custom", { baseUrl, models }, "models-config")).toThrow(
-			'Provider custom: "apiKey" is required when defining custom models unless auth is "none" or "oauth".',
+			'Provider custom: set "apiKey" or explicitly choose "auth" when defining custom models.',
 		);
 	});
 });

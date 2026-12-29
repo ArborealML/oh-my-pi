@@ -107,7 +107,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: async ({ args }, runtime) => {
 			const { ctx } = runtime;
 			clearSubmittedText(runtime);
-			const alerts = new CompanionAlerts(message => ctx.showError(message));
+			const alerts = new CompanionAlerts(message => ctx.showError(message), Bun.env.OMP_COMPANION_ALERT_DIR);
 			const fail = (message: string) => {
 				if (runtime.source === "companion") throw new Error(message);
 				ctx.showError(message);

@@ -377,6 +377,29 @@ describe("queued message preparation", () => {
 		expect(sent(mock).at(-1)).toEqual(["ordinary", "duplicate", "edited", "tail"]);
 	});
 
+	it("withdraws from both pending queues without disturbing an in-flight claim", async () => {
+		const { mock, agent } = setup();
+		const [claimed, steer, followUp, keep] = [user("claimed"), user("steer"), user("follow up"), user("keep")];
+		const preparation = blockingPreparation(agent);
+		agent.steer(claimed);
+		const running = agent.prompt("ordinary");
+		const signal = await preparation.started;
+		try {
+			agent.steer(steer);
+			agent.followUp(keep);
+			agent.followUp(followUp);
+			expect(agent.removePendingMessages(new Set([claimed]), new Set([followUp]), () => {})).toBe(false);
+			expect(agent.peekFollowUpQueue()).toEqual([keep, followUp]);
+			expect(agent.removePendingMessages(new Set([steer]), new Set([followUp]), () => {})).toBe(true);
+			expect(agent.peekSteeringQueue()).toEqual([claimed]);
+			expect(signal.aborted).toBe(false);
+		} finally {
+			preparation.release();
+			await running;
+		}
+		expect(sent(mock).at(-1)).toEqual(["ordinary", "claimed", "keep"]);
+	});
+
 	it("restores a live claim on preparation failure and preserves it for the next run", async () => {
 		const { mock, agent } = setup({ steeringMode: "all" });
 		const [original, later] = [user("retry me"), user("later")];

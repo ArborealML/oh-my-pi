@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage, markQueuedMessageOrder } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -398,10 +398,14 @@ export class UiHelpers {
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
 
-	readonly #compactionDispatches = new WeakMap<CompactionQueuedMessage | AgentMessage, number>();
+	readonly #compactionDispatches = new Map<CompactionQueuedMessage | AgentMessage, number>();
 
 	isCompactionDispatching(item: CompactionQueuedMessage | AgentMessage): boolean {
 		return this.#compactionDispatches.has(item);
+	}
+
+	*compactionDispatching(): Iterable<CompactionQueuedMessage> {
+		for (const item of this.#compactionDispatches.keys()) if (!("role" in item)) yield item;
 	}
 
 	constructor(private ctx: InteractiveModeContext) {}
@@ -1645,12 +1649,14 @@ export class UiHelpers {
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
-		this.ctx.compactionQueuedMessages.push({
+		const entry = {
 			text: richText === undefined ? text : richTextToPlainCopy(richText),
 			mode,
 			images: queuedImages,
 			...(richText === undefined ? {} : { richText }),
-		});
+		};
+		markQueuedMessageOrder(entry);
+		this.ctx.compactionQueuedMessages.push(entry);
 		this.ctx.composer.addToHistory(text, richText);
 		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
 		this.ctx.updatePendingMessagesDisplay();
@@ -1671,8 +1677,13 @@ export class UiHelpers {
 	/** Deliver one compaction-queued message; `onQueued` receives what it pushes onto the session queues. */
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
-		onQueued: (queued: readonly AgentMessage[]) => void,
+		holdQueued: (queued: readonly AgentMessage[]) => void,
 	): Promise<void> {
+		const onQueued = (queued: readonly AgentMessage[]) => {
+			const last = queued.at(-1);
+			if (last) markQueuedMessageOrder(last, message);
+			holdQueued(queued);
+		};
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const builtin = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
@@ -1851,6 +1862,8 @@ export class UiHelpers {
 			}
 
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
+				const last = queued.at(-1);
+				if (last) markQueuedMessageOrder(last, first);
 				hold(queued);
 				firstQueued = queued;
 			};

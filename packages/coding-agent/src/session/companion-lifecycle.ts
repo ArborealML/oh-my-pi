@@ -1,5 +1,7 @@
+import { Console } from "node:console";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Writable } from "node:stream";
 import {
 	getActiveProfile,
 	getAgentDir,
@@ -12,13 +14,20 @@ import {
 	setProfile,
 	setProjectDir,
 } from "@oh-my-pi/pi-utils/dirs";
+import { bindStartupDotenvReader } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { isExecutable } from "@oh-my-pi/pi-utils/executable";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { peekFileEnds, peekFileSync } from "@oh-my-pi/pi-utils/peek-file";
 import { ConcatSink, readJsonl } from "@oh-my-pi/pi-utils/stream";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
+import { CompanionSettingsFiles } from "../config/companion-settings-files";
 import { LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
+import { type JournalIdentity, journalEntryMatches, journalHeaderMatches } from "./companion-checkpoint";
 import { ownerBusy, ownershipRoot } from "./companion-ownership";
+import type { ProviderScope } from "./companion-provider-actions";
+import { ProviderError, serveCompanionProviders } from "./companion-providers";
 import {
 	type FileEntry,
 	SESSION_TITLE_SLOT_BYTES,
@@ -41,7 +50,11 @@ const MAX_START_PROMPT_BYTES = 65_536;
 const MAX_START_REQUEST_BYTES = MAX_START_PROMPT_BYTES * 6 + 1024;
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const REVISION = /^\d+:\d+:\d+:-?\d+:-?\d+$/;
+const SNAPSHOT_REVISION = /^snapshot:(\d+):(\d+):(\d+):([0-9a-f]{64})$/;
+const JOURNAL_COPY_CHUNK = 64 * 1024;
+const SAVED_SESSION_CHANGED = "The saved session changed; refresh before retrying";
 const OWNER_DIR = ".companion-owners";
+const PROVIDER_PRIVATE_ENV = ["OMP_BRIDGE_TOKEN", "OMP_HUB_TOKEN", "PI_BRIDGE_TOKEN", "PI_HUB_TOKEN"];
 
 type CopyOperation = "fork" | "clone";
 type Request =
@@ -83,6 +96,7 @@ interface SelectionContext {
 
 interface Context extends BoundConfig, SelectionContext {
 	source?: SelectionContext;
+	launchDir?: string;
 }
 
 class LifecycleRefused extends Error {}
@@ -119,8 +133,6 @@ function privateDirectory(dir: string): string {
 function fileRevision(stat: fs.BigIntStats): string {
 	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
-
-type JournalIdentity = Pick<SessionHeader, "id" | "cwd" | "timestamp">;
 
 interface JournalProof extends JournalIdentity {
 	revision: string;
@@ -159,33 +171,11 @@ async function journalBranchMatches(
 		for await (const record of readJsonl<FileEntry>(Bun.file(file).slice(start, size).stream())) {
 			if (!isCurrent()) return false;
 			if (index === -1) {
-				if (
-					record?.type !== "session" ||
-					record.version === undefined ||
-					!Number.isInteger(record.version) ||
-					record.version < 2 || // Older journals acquire new IDs and parents on reopen.
-					record.id !== live.id ||
-					record.cwd !== live.cwd ||
-					record.timestamp !== live.timestamp
-				) {
-					return false;
-				}
+				if (!journalHeaderMatches(record, live)) return false;
 				index = 0;
 				continue;
 			}
-			const expected = entries[index++];
-			if (
-				index > count ||
-				!expected?.id ||
-				!record ||
-				record.type === "session" ||
-				record.type !== expected.type ||
-				record.id !== expected.id ||
-				record.parentId !== expected.parentId ||
-				record.activeLeafId !== expected.activeLeafId
-			) {
-				return false;
-			}
+			if (index >= count || !journalEntryMatches(record, entries[index++])) return false;
 		}
 	} catch (error) {
 		if (error instanceof SyntaxError) return false;
@@ -368,6 +358,22 @@ function isCopy(op: string | undefined): op is CopyOperation {
 	return op === "fork" || op === "clone";
 }
 
+interface JournalSnapshot {
+	dev: bigint;
+	ino: bigint;
+	size: number;
+	hash: string;
+}
+
+function parseSnapshotRevision(revision: string): JournalSnapshot | undefined {
+	if (revision.length > 160) return;
+	const match = SNAPSHOT_REVISION.exec(revision);
+	if (!match || match[0] !== revision) return;
+	const size = Number(match[3]);
+	if (!Number.isSafeInteger(size) || size === 0) return;
+	return { dev: BigInt(match[1]!), ino: BigInt(match[2]!), size, hash: match[4]! };
+}
+
 function parseRequest(op: string | undefined, id: string | undefined, revision: string | undefined): Request {
 	if (id === "" && revision === "") {
 		if (op === "new") return { op };
@@ -379,7 +385,7 @@ function parseRequest(op: string | undefined, id: string | undefined, revision: 
 		ID.test(id) &&
 		revision &&
 		revision.length <= 160 &&
-		REVISION.test(revision)
+		(REVISION.test(revision) || (op === "clone" && parseSnapshotRevision(revision)))
 	) {
 		return { op, id, revision };
 	}
@@ -452,37 +458,83 @@ interface Target {
 	header: SessionHeader;
 }
 
-function savedRevision(ctx: SelectionContext, file: string): string {
+function savedFile(ctx: SelectionContext, file: string): fs.BigIntStats {
 	const stat =
 		path.dirname(file) === ctx.bucket ? fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }) : undefined;
 	if (!stat?.isFile() || stat.nlink !== 1n || fs.realpathSync(file) !== file) {
-		throw new LifecycleRefused("The saved session changed; refresh before retrying");
+		throw new LifecycleRefused(SAVED_SESSION_CHANGED);
 	}
-	return fileRevision(stat);
+	return stat;
 }
 
 function requireRevision(ctx: SelectionContext, req: { revision: string }, file: string): void {
-	if (savedRevision(ctx, file) !== req.revision) {
-		throw new LifecycleRefused("The saved session changed; refresh before retrying");
+	if (fileRevision(savedFile(ctx, file)) !== req.revision) throw new LifecycleRefused(SAVED_SESSION_CHANGED);
+}
+
+function requireSnapshotFile(stat: fs.BigIntStats, snapshot: JournalSnapshot): void {
+	if (
+		!stat.isFile() ||
+		stat.nlink !== 1n ||
+		stat.dev !== snapshot.dev ||
+		stat.ino !== snapshot.ino ||
+		stat.size < snapshot.size
+	) {
+		throw new LifecycleRefused(SAVED_SESSION_CHANGED);
 	}
+}
+
+async function copyJournalSnapshot(file: string, destination: string, snapshot: JournalSnapshot): Promise<void> {
+	await using input = await fs.promises.open(
+		file,
+		fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+	);
+	requireSnapshotFile(await input.stat({ bigint: true }), snapshot);
+	await using output = await fs.promises.open(destination, "wx", 0o600);
+	const hash = new Bun.CryptoHasher("sha256");
+	const buffer = Buffer.allocUnsafe(Math.min(JOURNAL_COPY_CHUNK, snapshot.size));
+	let remaining = snapshot.size;
+	while (remaining > 0) {
+		const { bytesRead } = await input.read(buffer, 0, Math.min(buffer.length, remaining), null);
+		if (bytesRead === 0 || (bytesRead === remaining && buffer[bytesRead - 1] !== 0x0a)) {
+			throw new LifecycleRefused(SAVED_SESSION_CHANGED);
+		}
+		hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+		for (let offset = 0; offset < bytesRead; ) {
+			const { bytesWritten } = await output.write(buffer, offset, bytesRead - offset, null);
+			if (bytesWritten === 0) throw new Error("Could not write the clone snapshot");
+			offset += bytesWritten;
+		}
+		remaining -= bytesRead;
+	}
+	if (hash.digest("hex") !== snapshot.hash) throw new LifecycleRefused(SAVED_SESSION_CHANGED);
+	requireSnapshotFile(await input.stat({ bigint: true }), snapshot);
+}
+
+function matchesApprovedHeader(ctx: SelectionContext, id: string, header: SessionHeader | undefined): boolean {
+	return (
+		header?.id === id &&
+		header.cwd === ctx.cwd &&
+		(header.additionalDirectories === undefined ||
+			(Array.isArray(header.additionalDirectories) && header.additionalDirectories.length === 0))
+	);
 }
 
 function requireRestartHeader(ctx: SelectionContext, req: RestartRequest, header: SessionHeader | undefined): void {
 	if (
-		!header ||
 		!ID.test(req.id) ||
 		!req.file.endsWith(".jsonl") ||
-		header.id !== req.id ||
-		header.timestamp !== req.timestamp ||
-		header.cwd !== ctx.cwd ||
-		(header.additionalDirectories !== undefined &&
-			(!Array.isArray(header.additionalDirectories) || header.additionalDirectories.length !== 0))
+		!matchesApprovedHeader(ctx, req.id, header) ||
+		header?.timestamp !== req.timestamp
 	) {
 		throw new LifecycleRefused("The saved managed session identity changed");
 	}
 }
 
-async function resolveTarget(ctx: SelectionContext, req: Extract<Request, { id: string }>): Promise<Target> {
+async function resolveTarget(
+	ctx: SelectionContext,
+	req: Extract<Request, { id: string }>,
+	snapshot?: JournalSnapshot,
+): Promise<Target> {
 	// Load only once the approved profile is active.
 	const [{ readSessionHeaderPrefix }, { parseSessionFileName }] = await Promise.all([
 		import("./session-header-id"),
@@ -512,13 +564,7 @@ async function resolveTarget(ctx: SelectionContext, req: Extract<Request, { id: 
 			target = { file, header };
 		}
 	}
-	if (
-		!target ||
-		path.dirname(target.file) !== ctx.bucket ||
-		target.header.cwd !== ctx.cwd ||
-		(target.header.additionalDirectories !== undefined &&
-			(!Array.isArray(target.header.additionalDirectories) || target.header.additionalDirectories.length !== 0))
-	) {
+	if (!target || path.dirname(target.file) !== ctx.bucket || !matchesApprovedHeader(ctx, req.id, target.header)) {
 		throw new LifecycleRefused("The saved session is outside the approved project or no longer exists");
 	}
 	// Ordinary resume can follow a winning child. Remote selection is stricter:
@@ -531,7 +577,8 @@ async function resolveTarget(ctx: SelectionContext, req: Extract<Request, { id: 
 	if ((req.op === "archive" || req.op === "delete") && target.header.continuationOf) {
 		throw new LifecycleRefused("The session is part of a continuation chain; manage it from the host instead");
 	}
-	requireRevision(ctx, req, target.file);
+	if (snapshot) requireSnapshotFile(savedFile(ctx, target.file), snapshot);
+	else requireRevision(ctx, req, target.file);
 	return target;
 }
 
@@ -692,10 +739,12 @@ export async function prepareCompanionLaunch(
 
 	const source = isCopy(req.op) ? (ctx.source ?? ctx) : ctx;
 	const readOnlySource = req.op === "clone" || source !== ctx;
-	const file = req.op === "restart" ? req.file : (await resolveTarget(source, req)).file;
+	// Live terminals can also be in the approved read-only source store.
+	const snapshot = req.op === "clone" ? parseSnapshotRevision(req.revision) : undefined;
+	const file = req.op === "restart" ? req.file : (await resolveTarget(source, req, snapshot)).file;
 	// Shutdown may append or atomically rewrite the journal. Pin its new revision
 	// only in the replacement terminal, after the supervisor reaped the old one.
-	const revision = req.op === "restart" ? savedRevision(ctx, file) : req.revision;
+	const revision = req.op === "restart" ? fileRevision(savedFile(ctx, file)) : req.revision;
 	const claim = () =>
 		storage.claimSession(req.id, file, { draftCwd: ctx.cwd, draftDirectories: [], requireExisting: true });
 	let release = readOnlySource ? undefined : claim();
@@ -718,8 +767,8 @@ export async function prepareCompanionLaunch(
 			const { readSessionHeaderPrefix } = await import("./session-header-id");
 			requireRevision(ctx, { revision }, file);
 			requireRestartHeader(ctx, req, (await readSessionHeaderPrefix(file))?.header);
-		} else if ((await resolveTarget(source, req)).file !== file) {
-			throw new LifecycleRefused("The saved session changed; refresh before retrying");
+		} else if ((await resolveTarget(source, req, snapshot)).file !== file) {
+			throw new LifecycleRefused(SAVED_SESSION_CHANGED);
 		}
 		// Transfer imports session settings, which must see the bound profile.
 		const { appendTransferNotice, lastSessionTransfer } = await import("./session-transfer");
@@ -766,8 +815,26 @@ export async function prepareCompanionLaunch(
 				throw new Error("The fork destination already exists");
 			}
 			try {
-				requireRevision(source, req, file);
-				const manager = await SessionManager.forkFrom(file, ctx.cwd, ctx.bucket, storage, {
+				const requireSource = () => {
+					if (snapshot) requireSnapshotFile(savedFile(source, file), snapshot);
+					else requireRevision(source, req, file);
+				};
+				requireSource();
+				// Keep the staged journal outside the store's lookup buckets. The
+				// supervisor also removes the launch directory if it stops this terminal.
+				await using staging = snapshot
+					? await TempDir.create(path.join(ctx.launchDir ?? ctx.owners, "clone-snapshot-"))
+					: undefined;
+				const forkSource = staging?.join("source.jsonl") ?? file;
+				if (snapshot) {
+					await copyJournalSnapshot(file, forkSource, snapshot);
+					// The header reader can load the profile's environment; defer it until profile binding.
+					const { readSessionHeaderPrefix } = await import("./session-header-id");
+					if (!matchesApprovedHeader(source, req.id, (await readSessionHeaderPrefix(forkSource))?.header)) {
+						throw new LifecycleRefused("The saved managed session identity changed");
+					}
+				}
+				const manager = await SessionManager.forkFrom(forkSource, ctx.cwd, ctx.bucket, storage, {
 					copyArtifacts: false,
 					sessionFile: forkFile,
 					sessionId: id,
@@ -776,9 +843,9 @@ export async function prepareCompanionLaunch(
 					resetScheduledPrompts: true,
 					verifySource: history => {
 						validateContext(ctx);
-						requireRevision(source, req, file);
+						requireSource();
 						copyArtifacts(file, forkFile, history);
-						requireRevision(source, req, file);
+						requireSource();
 					},
 				});
 				try {
@@ -875,7 +942,7 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 			import("./session-header-id"),
 		]);
 		storage = new FileSessionStorage(ctx.root);
-		prepared = await prepareCompanionLaunch(ctx, request, storage);
+		prepared = await prepareCompanionLaunch({ ...ctx, launchDir: dir }, request, storage);
 		const { manager } = prepared;
 		const sessionId = manager.getSessionId();
 		const sessionFile = manager.getSessionFile();
@@ -954,7 +1021,7 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 						upgrade: upgrade === undefined ? undefined : verifyCompanionUpgrade(config.launcher, upgrade),
 						restore,
 					};
-					const revision = savedRevision(ctx, sessionFile);
+					const revision = fileRevision(savedFile(ctx, sessionFile));
 					const header = peekFileSync(sessionFile, 1024 * 1024, sessionHeaderFromPrefix)?.header;
 					requireRestartHeader(ctx, restart, header);
 					requireRevision(ctx, { revision }, sessionFile);
@@ -1292,56 +1359,103 @@ async function launch(ctx: Context, request: LaunchRequest): Promise<LaunchResul
 	}
 }
 
+function bindCompanionProfile(workspace?: boolean): ProviderScope & { context: string } {
+	const profile = process.env.OMP_COMPANION_MANAGED_PROFILE ?? "";
+	const cwd = process.env.OMP_COMPANION_MANAGED_CWD ?? "";
+	const context = process.env.OMP_COMPANION_MANAGED_CONTEXT ?? "";
+	if (
+		!process.getuid ||
+		!process.getgid ||
+		!path.isAbsolute(profile) ||
+		!path.isAbsolute(cwd) ||
+		(workspace !== undefined && workspace !== (profile !== cwd)) ||
+		process.env.PI_CODING_AGENT_DIR !== profile
+	) {
+		throw new Error("Invalid managed settings scope");
+	}
+	const uid = BigInt(process.getuid());
+	const gid = BigInt(process.getgid());
+	const verifyDirectories = () => {
+		const profileStat = canonicalDirectory(profile);
+		const cwdStat = cwd !== profile ? canonicalDirectory(cwd) : profileStat;
+		const identity = `${profileStat.dev}:${profileStat.ino}:${cwdStat.dev}:${cwdStat.ino}`;
+		if (
+			process.cwd() !== cwd ||
+			profileStat.uid !== uid ||
+			(profileStat.mode & 0o022n) !== 0n ||
+			cwdStat.uid !== uid ||
+			(cwdStat.mode & 0o002n) !== 0n ||
+			((cwdStat.mode & 0o020n) !== 0n && cwdStat.gid !== gid) ||
+			context !== identity
+		) {
+			throw new Error("Invalid managed settings scope");
+		}
+	};
+	verifyDirectories();
+	const profileName = profileOwningPath(profile);
+	if (profileName) setProfile(profileName);
+	else setAgentDir(profile);
+	setProjectDir(cwd);
+	const verify = () => {
+		verifyDirectories();
+		if (getAgentDir() !== profile || process.env.PI_CODING_AGENT_DIR !== profile) {
+			throw new Error("Invalid managed settings profile");
+		}
+	};
+	verify();
+	return { profile, cwd, uid, gid, context, verify };
+}
+
 /** Private built-CLI entry. Only the host supplies executable, profile, cwd and credentials. */
 export async function runCompanionLifecycle(args: string[], bootstrap: () => Promise<void>): Promise<void> {
 	if (args.length === 1 && args[0] === "settings") {
-		// The settings branch never imports or boots the session runtime.
 		const { runCompanionSettings } = await import("./companion-settings");
-		return runCompanionSettings(workspace => {
-			const profile = process.env.OMP_COMPANION_MANAGED_PROFILE ?? "";
-			const cwd = process.env.OMP_COMPANION_MANAGED_CWD ?? "";
-			const context = process.env.OMP_COMPANION_MANAGED_CONTEXT ?? "";
-			if (
-				!process.getuid ||
-				!process.getgid ||
-				!path.isAbsolute(profile) ||
-				!path.isAbsolute(cwd) ||
-				(workspace ? profile === cwd : profile !== cwd) ||
-				process.env.PI_CODING_AGENT_DIR !== profile
-			) {
-				throw new Error("Invalid managed settings scope");
+		return runCompanionSettings(bindCompanionProfile);
+	}
+	if (args.length === 1 && args[0] === "providers") {
+		const write = process.stdout.write.bind(process.stdout);
+		return serveCompanionProviders(Bun.stdin.stream(), write, async (action, interaction) => {
+			let scope: ProviderScope;
+			try {
+				scope = bindCompanionProfile();
+			} catch {
+				throw new ProviderError("The host's approved provider profile is unavailable.");
 			}
-			const uid = BigInt(process.getuid());
-			const gid = BigInt(process.getgid());
-			const verifyDirectories = () => {
-				const profileStat = canonicalDirectory(profile);
-				const cwdStat = workspace ? canonicalDirectory(cwd) : profileStat;
-				const identity = `${profileStat.dev}:${profileStat.ino}:${cwdStat.dev}:${cwdStat.ino}`;
-				if (
-					process.cwd() !== cwd ||
-					profileStat.uid !== uid ||
-					(profileStat.mode & 0o022n) !== 0n ||
-					cwdStat.uid !== uid ||
-					(cwdStat.mode & 0o002n) !== 0n ||
-					((cwdStat.mode & 0o020n) !== 0n && cwdStat.gid !== gid) ||
-					context !== identity
-				) {
-					throw new Error("Invalid managed settings scope");
-				}
-			};
-			verifyDirectories();
-			const profileName = profileOwningPath(profile);
-			if (profileName) setProfile(profileName);
-			else setAgentDir(profile);
-			setProjectDir(cwd);
-			const verify = () => {
-				verifyDirectories();
-				if (getAgentDir() !== profile || process.env.PI_CODING_AGENT_DIR !== profile) {
-					throw new Error("Invalid managed settings profile");
-				}
-			};
-			verify();
-			return { profile, cwd, uid, gid, context, verify };
+			// This one-shot process must not print or log raw provider or extension errors.
+			// The protocol keeps the original stdout writer, not the discarded diagnostic streams.
+			const discard = new Writable({
+				write(_chunk, _encoding, done) {
+					done();
+				},
+			});
+			process.stdout.write = discard.write.bind(discard);
+			process.stderr.write = discard.write.bind(discard);
+			globalThis.console = Object.assign(new Console({ stdout: discard, stderr: discard }), {
+				// Bun also exposes a raw console.write that bypasses Console.log.
+				write: () => 0,
+			});
+			logger.setTransports({ file: false, console: false });
+			const dotenv = new CompanionSettingsFiles(scope.uid, scope.gid);
+			bindStartupDotenvReader(file => dotenv.text(file));
+			for (const key of PROVIDER_PRIVATE_ENV) delete process.env[key];
+			process.env.OMP_AUTH_NO_BORROW = "1";
+			process.env.PI_AUTH_NO_BORROW = "1";
+			// The backend imports profile-sensitive settings and dotenv modules. A
+			// compatibility probe or refused identity must never initialize them.
+			const { runProviderAction } = await import("./companion-provider-actions");
+			for (const key of PROVIDER_PRIVATE_ENV) delete process.env[key];
+			return runProviderAction(
+				{
+					...scope,
+					verify() {
+						scope.verify();
+						if (!dotenv.unchanged())
+							throw new ProviderError("The host's provider environment changed. Retry the request.");
+					},
+				},
+				action,
+				interaction,
+			);
 		});
 	}
 	if (args.length === 2 && args[1]) {

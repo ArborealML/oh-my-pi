@@ -409,6 +409,24 @@ interface QueuedMessageClaim {
 	controller: AbortController;
 }
 
+let nextQueuedMessageOrder = 0;
+const queuedMessageOrders = new WeakMap<object, number>();
+
+/** A shared send sequence for the agent queues and UI queues that can feed them. */
+export function markQueuedMessageOrder(item: object, replaces?: object): void {
+	if (replaces) {
+		const original = queuedMessageOrders.get(replaces);
+		if (original === undefined) queuedMessageOrders.delete(item);
+		else queuedMessageOrders.set(item, original);
+	} else if (!queuedMessageOrders.has(item)) {
+		queuedMessageOrders.set(item, ++nextQueuedMessageOrder);
+	}
+}
+
+export function getQueuedMessageOrder(item: object): number | undefined {
+	return queuedMessageOrders.get(item);
+}
+
 export class Agent {
 	#state: AgentState = {
 		systemPrompt: [],
@@ -1620,6 +1638,35 @@ export class Agent {
 		return queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
 	}
 
+	/** Remove from both unclaimed queues as one transition, leaving claims and deliveries alone. */
+	removePendingMessages(
+		steering: ReadonlySet<AgentMessage>,
+		followUp: ReadonlySet<AgentMessage>,
+		beforeNotify: () => void,
+	): boolean {
+		const matches = (queue: readonly AgentMessage[], selected: ReadonlySet<AgentMessage>) => {
+			if (!selected.size) return true;
+			let count = 0;
+			for (const message of queue) if (selected.has(message)) count++;
+			if (count !== selected.size) return false;
+			for (const message of selected) if (!queue.includes(message)) return false;
+			return true;
+		};
+		if (!matches(this.#steeringQueue, steering) || !matches(this.#followUpQueue, followUp)) return false;
+		const remove = (queue: AgentMessage[], selected: ReadonlySet<AgentMessage>) => {
+			if (!selected.size) return;
+			let keep = 0;
+			for (const message of queue) if (!selected.has(message)) queue[keep++] = message;
+			queue.length = keep;
+		};
+		remove(this.#steeringQueue, steering);
+		remove(this.#followUpQueue, followUp);
+		beforeNotify();
+		if (steering.size) this.#notifySteeringWaiters();
+		if (steering.size || followUp.size) this.#emitQueueChanged();
+		return true;
+	}
+
 	/** Replace or remove an exact pending group without disturbing claims or in-flight deliveries. */
 	splicePendingQueue(
 		queue: QueuedMessageQueue,
@@ -1630,8 +1677,10 @@ export class Agent {
 		const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
 		const start = pending.indexOf(expected[0]);
 		if (start < 0 || !expected.every((message, offset) => pending[start + offset] === message)) return false;
-		if (replacement) pending.splice(start, expected.length, replacement);
-		else pending.splice(start, expected.length);
+		if (replacement) {
+			markQueuedMessageOrder(replacement, expected[expected.length - 1]);
+			pending.splice(start, expected.length, replacement);
+		} else pending.splice(start, expected.length);
 		if (queue === "steering") this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 		return true;
@@ -1713,6 +1762,7 @@ export class Agent {
 	 * Delivered after current tool execution, skips remaining tools.
 	 */
 	steer(m: AgentMessage) {
+		markQueuedMessageOrder(m);
 		this.#steeringQueue.push(m);
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
@@ -1737,6 +1787,7 @@ export class Agent {
 	 * Delivered only when agent has no more tool calls or steering messages.
 	 */
 	followUp(m: AgentMessage) {
+		markQueuedMessageOrder(m);
 		this.#followUpQueue.push(m);
 		this.#emitQueueChanged();
 	}

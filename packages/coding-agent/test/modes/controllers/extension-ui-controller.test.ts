@@ -16,6 +16,7 @@ import type {
 	ExtensionUISearchSource,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
+import type { CompanionBridge, CompanionDialog } from "../../../src/modes/companion-bridge";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
@@ -33,7 +34,7 @@ import { attachTerminal, createInteractiveModeContext } from "../../helpers/inte
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
 
-function makeHarness(settings?: Settings) {
+function makeHarness(settings?: Settings, companion?: () => CompanionBridge) {
 	let uiContext: ExtensionUIContext | undefined;
 	// A real agent-core queue: approvals track and reorder its steering messages.
 	const agent = new Agent();
@@ -57,7 +58,7 @@ function makeHarness(settings?: Settings) {
 		addAutocompleteProvider: vi.fn(),
 	});
 	const term = attachTerminal(ctx);
-	const controller = new ExtensionUiController(ctx);
+	const controller = new ExtensionUiController(ctx, companion);
 	const composer = ctx.composer;
 	const steer = (text: string) => agent.steer({ role: "user", content: text, timestamp: Date.now() });
 	return {
@@ -116,6 +117,42 @@ describe("ExtensionUiController form dialog", () => {
 		h.press("down", "space", "tab", "enter");
 		expect(await pending).toEqual({ data: { db: "postgres" } });
 		expect(h.askSlot()).toBe(false);
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("settles a form without an answer when Companion cancels the published dialog", async () => {
+		const remote: { current?: CompanionDialog } = {};
+		const companion = {
+			presentDialog(dialog?: CompanionDialog) {
+				remote.current = dialog;
+				return Object.assign(
+					() => {
+						remote.current = undefined;
+					},
+					{
+						update(next?: CompanionDialog) {
+							remote.current = next;
+						},
+					},
+				);
+			},
+		} as CompanionBridge;
+		const h = makeHarness(undefined, () => companion);
+		const ui = await h.init();
+
+		const answered = ui.formDialog!(formHtml);
+		const question = remote.current;
+		const submit = question?.options.indexOf("Submit") ?? -1;
+		expect(submit).toBeGreaterThanOrEqual(0);
+		question?.answer(submit);
+		expect(await answered).toEqual({ data: { db: "sqlite" } });
+
+		const feedback = ui.formDialog!('<form><label>Note <textarea name="note"></textarea></label></form>');
+		const optional = remote.current;
+		expect(optional).toBeDefined();
+		optional?.answer(null);
+		expect(await feedback).toBeUndefined();
+		expect(remote.current).toBeUndefined();
 		expect(h.composerFocused()).toBe(true);
 	});
 

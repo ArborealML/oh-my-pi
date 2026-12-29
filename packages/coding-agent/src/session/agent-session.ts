@@ -14231,9 +14231,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Listed queue records and, for unclaimed user input, the identity Companion can change. */
 	getCompanionQueue() {
 		const rows = (queue: QueuedMessageQueue, delivering: AgentMessage[]) => {
-			const result: { text: string; pending?: AgentMessage; editText?: string; attachments?: string[] }[] = [];
+			const result: {
+				text: string;
+				item: AgentMessage;
+				unclaimed?: boolean;
+				pending?: AgentMessage;
+				editText?: string;
+				attachments?: string[];
+				recallImages?: number;
+			}[] = [];
 			for (const message of delivering) {
-				if (isUserAuthoredQueuedMessage(message)) result.push({ text: companionQueuePreview(message) });
+				if (isUserAuthoredQueuedMessage(message))
+					result.push({ text: companionQueuePreview(message), item: message });
 			}
 			const active = result.length;
 			const all = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
@@ -14241,7 +14250,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (let i = 0; i < all.length; i++) {
 				const message = all[i];
 				if (!isUserAuthoredQueuedMessage(message)) continue;
-				const row: (typeof result)[number] = { text: companionQueuePreview(message) };
+				const row: (typeof result)[number] = {
+					text: companionQueuePreview(message),
+					item: message,
+					unclaimed: i >= claimed,
+				};
 				if (
 					result.length < 128 &&
 					isUserWrittenPrompt(message) &&
@@ -14254,6 +14267,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (edit) {
 							row.editText = edit.draft.text;
 							row.attachments = companionQueuedAttachmentLabels(edit.draft, edit.images, edit.canRemoveImages);
+							if (start === i && !edit.hasAudio) {
+								if (row.attachments) row.recallImages = edit.images;
+								else if (
+									!edit.images &&
+									!edit.draft.files &&
+									!edit.draft.richText?.some(part => typeof part !== "string") &&
+									edit.draft.text.trim()
+								)
+									row.recallImages = 0;
+							}
 						}
 					}
 				}
@@ -14340,30 +14363,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { draft, images, hasAudio, canRemoveImages };
 	}
 
+	/** Withdraw exact, unclaimed drafts, including any UI-only part of the same transition. */
+	recallCompanionQueue(
+		steering: ReadonlySet<AgentMessage>,
+		followUp: ReadonlySet<AgentMessage>,
+		removeCompaction: () => void,
+	): boolean {
+		if (!this.agent.removePendingMessages(steering, followUp, removeCompaction)) return false;
+		if (steering.size || followUp.size) this.#reconcileQueuedMessageDrain();
+		return true;
+	}
+
 	/** Change one still-pending user message by identity without restoring drafts or requeuing a claim. */
 	changeCompanionQueuedMessage(
 		queue: QueuedMessageQueue,
 		message: AgentMessage,
 		text?: string,
 		remove?: readonly number[],
-	): boolean {
-		if (!isUserWrittenPrompt(message) || (message.role === "user" && message.parentIrc)) return false;
+	): AgentMessage | undefined {
+		if (!isUserWrittenPrompt(message) || (message.role === "user" && message.parentIrc)) return undefined;
 		const all = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
 		const index = all.indexOf(message);
 		const claimed = all.length - this.agent.peekPendingQueue(queue).length;
-		if (index < claimed || all.lastIndexOf(message) !== index) return false;
+		if (index < claimed || all.lastIndexOf(message) !== index) return undefined;
 		const start = this.#queuedUserGroupStart(all, index);
-		if (start < claimed) return false;
+		if (start < claimed) return undefined;
 		if (text === undefined) {
-			if (!this.agent.splicePendingQueue(queue, all.slice(start, index + 1))) return false;
+			if (!this.agent.splicePendingQueue(queue, all.slice(start, index + 1))) return undefined;
 			this.#reconcileQueuedMessageDrain();
-			return true;
+			return message;
 		}
 		const edit = this.#companionQueueDraft(all, start, index);
-		if (message.role !== "user" || !edit || !this.isPlainQueueEdit(text)) return false;
-		if (remove && !companionQueuedAttachmentLabels(edit.draft, edit.images, edit.canRemoveImages)) return false;
+		if (message.role !== "user" || !edit || !this.isPlainQueueEdit(text)) return undefined;
+		if (remove && !companionQueuedAttachmentLabels(edit.draft, edit.images, edit.canRemoveImages)) return undefined;
 		const revised = replaceCompanionQueuedDraft(edit.draft, text, edit.images, edit.hasAudio, remove);
-		if (!revised) return false;
+		if (!revised) return undefined;
 		const { richText, removed } = revised;
 		const display = richText ? richTextToPlainCopy(richText) : text;
 		let content: typeof message.content = display;
@@ -14382,7 +14416,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				group.includes(message) ? group.map(part => (part === message ? replacement : part)) : group,
 			);
 		}
-		return this.agent.splicePendingQueue(queue, [message], replacement);
+		if (this.agent.splicePendingQueue(queue, [message], replacement)) return replacement;
 	}
 
 	/** Chip texts for the queue display. Input the agent already took stays listed, first in its

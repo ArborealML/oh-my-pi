@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { richTextToLlmText } from "@oh-my-pi/pi-coding-agent/atoms";
@@ -23,6 +23,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { flattenRichText } from "@oh-my-pi/pi-wire";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 function input(...chunks: Uint8Array[]): ReadableStream<Uint8Array> {
 	return new ReadableStream({
@@ -157,6 +158,167 @@ describe.skipIf(!process.getuid)("Companion copy isolation", () => {
 		return { ctx, storage, source };
 	}
 
+	function snapshotRevision(file: string, prefix: Uint8Array): string {
+		const { dev, ino } = fs.lstatSync(file, { bigint: true });
+		const hash = new Bun.CryptoHasher("sha256").update(prefix).digest("hex");
+		return `snapshot:${dev}:${ino}:${prefix.byteLength}:${hash}`;
+	}
+
+	function ownerDirectories(owners: string): string[] {
+		return fs
+			.readdirSync(owners, { withFileTypes: true })
+			.filter(entry => entry.isDirectory())
+			.map(entry => entry.name)
+			.sort();
+	}
+
+	// Make a real concurrent writer change the journal after the copier has read
+	// its first chunk, without sleeps or a race against the test runner.
+	function afterFirstSnapshotRead(file: string, mutate: () => void | Promise<void>) {
+		const open = fs.promises.open;
+		return spyOn(fs.promises, "open").mockImplementation(async (name, flags, mode) => {
+			const handle = await open(name, flags, mode);
+			if (name === file && typeof flags === "number" && (flags & fs.constants.O_NOFOLLOW)) {
+				const read = handle.read.bind(handle);
+				handle.read = (async (buffer: Buffer, offset: number, length: number, position: number | null) => {
+					handle.read = read;
+					const result = await read(buffer, offset, length, position);
+					await mutate();
+					return result;
+				}) as typeof handle.read;
+			}
+			return handle;
+		});
+	}
+
+	it("clones the checkpoint during a source append and repairs the unfinished call without copying its live result", async () => {
+		const { ctx, storage, source } = await openSource();
+		const file = source.getSessionFile()!;
+		const id = source.getSessionId();
+		try {
+			source.appendMessage({ role: "user", content: "x".repeat(96 * 1024), timestamp: 1 });
+			await source.setSessionName("Title at checkpoint", "user");
+			const toolCallId = "still-running";
+			source.appendMessage({
+				...makeAssistantMessage(),
+				content: [{ type: "toolCall", id: toolCallId, name: "bash", arguments: { command: "echo result" } }],
+				stopReason: "toolUse",
+			});
+			await source.flush();
+			const { dev, ino, size, mtimeNs, ctimeNs } = fs.lstatSync(file, { bigint: true });
+			const legacyRevision = `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+			const revision = snapshotRevision(file, fs.readFileSync(file));
+			const before = ownerDirectories(ctx.owners);
+			const open = afterFirstSnapshotRead(file, async () => {
+				source.appendMessage({
+					role: "toolResult",
+					toolName: "bash",
+					toolCallId,
+					content: [{ type: "text", text: "result appeared only on the source" }],
+					isError: false,
+					timestamp: 2,
+				});
+				await source.flush();
+			});
+			try {
+				const { manager } = await prepareCompanionLaunch(ctx, { op: "clone", id, revision }, storage);
+				try {
+					expect(manager.getHeader()?.parentSession).toBe(id);
+					expect(manager.getSessionName()).toBe("Title at checkpoint");
+					const result = manager
+						.getBranch()
+						.find(entry => entry.type === "message" && entry.message.role === "toolResult");
+					expect(result).toMatchObject({
+						message: {
+							toolCallId,
+							isError: true,
+							content: [{ type: "text", text: expect.stringContaining("may still be running this tool") }],
+						},
+					});
+					expect(await Bun.file(file).text()).toContain("result appeared only on the source");
+					expect(await Bun.file(manager.getSessionFile()!).text()).not.toContain("result appeared only on the source");
+				} finally {
+					await manager.close();
+				}
+			} finally {
+				open.mockRestore();
+			}
+			expect(ownerDirectories(ctx.owners)).toEqual(before);
+			await expect(
+				prepareCompanionLaunch(ctx, { op: "clone", id, revision: legacyRevision }, storage).then(({ manager }) =>
+					manager.close(),
+				),
+			).rejects.toThrow(/saved session changed/i);
+		} finally {
+			await source.close();
+		}
+	});
+
+	it.each(["replacement", "truncation"] as const)(
+		"refuses source %s during the snapshot copy and removes temporary data",
+		async change => {
+			const { ctx, storage, source } = await openSource();
+			const file = source.getSessionFile()!;
+			try {
+				source.appendMessage({ role: "user", content: "x".repeat(96 * 1024), timestamp: 1 });
+				await source.flush();
+				const prefix = fs.readFileSync(file);
+				const revision = snapshotRevision(file, prefix);
+				const before = ownerDirectories(ctx.owners);
+				const open = afterFirstSnapshotRead(file, () => {
+					if (change === "replacement") {
+						// Keep the opened inode intact while installing identical bytes at the approved path.
+						fs.renameSync(file, `${file}.original`);
+						fs.writeFileSync(file, prefix);
+					} else {
+						fs.truncateSync(file, 32 * 1024);
+					}
+				});
+				try {
+					await expect(
+						prepareCompanionLaunch(ctx, { op: "clone", id: source.getSessionId(), revision }, storage).then(
+							({ manager }) => manager.close(),
+						),
+					).rejects.toThrow(/saved session changed/i);
+				} finally {
+					open.mockRestore();
+				}
+				expect(fs.readdirSync(ctx.bucket).filter(name => name.endsWith(".jsonl"))).toEqual([path.basename(file)]);
+				expect(ownerDirectories(ctx.owners)).toEqual(before);
+			} finally {
+				await source.close();
+			}
+		},
+	);
+
+	it.each(["bad digest", "missing final LF", "linked source", "fork", "resume"] as const)(
+		"refuses a snapshot with %s without publishing a session or leaving its journal behind",
+		async invalid => {
+			const { ctx, storage, source } = await openSource();
+			const file = source.getSessionFile()!;
+			try {
+				source.appendMessage({ role: "user", content: "Saved work", timestamp: 1 });
+				await source.flush();
+				const contents = fs.readFileSync(file);
+				const prefix = invalid === "missing final LF" ? contents.subarray(0, -1) : contents;
+				let revision = snapshotRevision(file, prefix);
+				if (invalid === "bad digest") revision = revision.replace(/[0-9a-f]{64}$/, "0".repeat(64));
+				if (invalid === "linked source") fs.linkSync(file, `${file}.link`);
+				const op = invalid === "fork" || invalid === "resume" ? invalid : "clone";
+				const before = ownerDirectories(ctx.owners);
+				await expect(
+					prepareCompanionLaunch(ctx, { op, id: source.getSessionId(), revision }, storage).then(({ manager }) =>
+						manager.close(),
+					),
+				).rejects.toThrow(/saved session changed/i);
+				expect(fs.readdirSync(ctx.bucket).filter(name => name.endsWith(".jsonl"))).toEqual([path.basename(file)]);
+				expect(ownerDirectories(ctx.owners)).toEqual(before);
+			} finally {
+				await source.close();
+			}
+		},
+	);
+
 	it.each(["clone", "fork"] as const)("leaves scheduled work on the source of a Companion %s", async op => {
 		const { ctx, storage, source } = await openSource();
 		const id = source.getSessionId();
@@ -203,7 +365,12 @@ describe.skipIf(!process.getuid)("Companion copy isolation", () => {
 			const relative = (url: string) => url.slice("local://".length);
 			const richText = flattenRichText([`${COMPANION_FILE_HEADING}\n`, kept]);
 			source.appendMessage({ role: "user", content: richTextToLlmText(richText), richText, timestamp: 1 });
-			const revision = (await companionJournalRevision(source))!;
+			await source.flush();
+			const sourceFile = source.getSessionFile()!;
+			const revision =
+				op === "clone"
+					? snapshotRevision(sourceFile, fs.readFileSync(sourceFile))
+					: (await companionJournalRevision(source))!;
 			const originalRoot = resolveLocalRoot(source);
 			const ordinary = "upload-tool-results/result.txt";
 			await Bun.write(path.join(originalRoot, ordinary), "ordinary local artifact");
@@ -212,7 +379,12 @@ describe.skipIf(!process.getuid)("Companion copy isolation", () => {
 			if (op === "fork") {
 				await source.close();
 				closed = true;
+			} else {
+				const richText = flattenRichText([`${COMPANION_FILE_HEADING}\n`, waiting]);
+				source.appendMessage({ role: "user", content: richTextToLlmText(richText), richText, timestamp: 2 });
+				await source.flush();
 			}
+			const sourceBeforeCopy = fs.readFileSync(sourceFile);
 			const { manager: clone } = await prepareCompanionLaunch(ctx, { op, id, revision }, storage);
 			try {
 				const cloneRoot = resolveLocalRoot(clone);
@@ -222,7 +394,7 @@ describe.skipIf(!process.getuid)("Companion copy isolation", () => {
 				expect(fs.existsSync(path.join(cloneRoot, path.dirname(relative(waiting.url))))).toBe(false);
 				expect(await Bun.file(path.join(originalRoot, relative(dropped.url))).text()).toBe(removed);
 				expect(await Bun.file(path.join(originalRoot, relative(waiting.url))).text()).toBe(queued);
-				if (!closed) expect(await companionJournalRevision(source)).toBe(revision);
+				expect(fs.readFileSync(sourceFile)).toEqual(sourceBeforeCopy);
 			} finally {
 				await clone.close();
 			}
@@ -239,12 +411,17 @@ describe.skipIf(!process.getuid)("Companion copy isolation", () => {
 			if (!waiting) throw new Error("Expected a local upload reference");
 			const uploaded = path.join(resolveLocalRoot(source), waiting.url.slice("local://".length));
 			fs.symlinkSync(uploaded, path.join(path.dirname(uploaded), "linked.txt"));
-			const revision = (await companionJournalRevision(source))!;
+			await source.flush();
+			const file = source.getSessionFile()!;
+			const revision = snapshotRevision(file, fs.readFileSync(file));
+			const before = ownerDirectories(ctx.owners);
 			await expect(
 				prepareCompanionLaunch(ctx, { op: "clone", id: source.getSessionId(), revision }, storage).then(
 					({ manager }) => manager.close(),
 				),
 			).rejects.toThrow(/artifacts include a link or special file/i);
+			expect(ownerDirectories(ctx.owners)).toEqual(before);
+			expect(fs.readdirSync(ctx.bucket).filter(name => name.endsWith(".jsonl"))).toEqual([path.basename(file)]);
 		} finally {
 			await source.close();
 		}

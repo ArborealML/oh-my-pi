@@ -1,6 +1,6 @@
 import { afterEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
-import { Agent, type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, markQueuedMessageOrder, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -11,6 +11,7 @@ import { trackStartupFailures } from "../src/extensibility/extensions/load-error
 import { InternalUrlRouter, sessionLocalProtocolOptions } from "../src/internal-urls";
 import { CompanionAgentChat } from "../src/modes/companion-bridge";
 import { type CompanionControls, createCompanionControls } from "../src/modes/companion-controls";
+import { COMPANION_ATTACHMENT_BYTES } from "../src/modes/companion-files";
 import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveMode } from "../src/modes/interactive-mode";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "../src/modes/types";
@@ -401,7 +402,7 @@ it.each(attachedSendCases)(
 		const original = session.prompt("First");
 		await first.promise;
 		const startedAt = session.runStartedAt;
-		let upload: Promise<void> | undefined;
+		let upload: Promise<unknown> | undefined;
 		try {
 			await session.followUp("Second");
 			upload = controls.execute({
@@ -1041,6 +1042,92 @@ it("separates live and compaction steering from subsequent queued follow-ups", (
 	expect(queue[recall!]).toBe("Steer next");
 });
 
+it("recalls the chronological suffix across queues without changing earlier targets", async () => {
+	const { session, sessionManager, agent } = harness.create();
+	const compaction: CompactionQueuedMessage = { mode: "steer", text: "Steer after compaction" };
+	const mode = {
+		session,
+		sessionManager,
+		compactionQueuedMessages: [compaction],
+		updatePendingMessagesDisplay: () => {},
+	};
+	const controls = createCompanionControls(mode as unknown as InteractiveMode, { terminalOnly: () => false });
+	controlsToDispose.push(controls);
+	const earlier = userMessage("Earlier follow-up");
+	const steer = userMessage("Start recall");
+	const followUp = userMessage("Later follow-up");
+	agent.followUp(earlier);
+	agent.steer(steer);
+	agent.followUp(followUp);
+	markQueuedMessageOrder(compaction);
+
+	const initial = controls.snapshot();
+	expect(initial.queue).toEqual(["Start recall", compaction.text, "Earlier follow-up", "Later follow-up"]);
+	const [oldStart, compact, keep, later] = initial.queueTargets!.map(target => target!.id);
+	expect(initial.queueOrder).toEqual([keep, oldStart, later, compact]);
+	await controls.execute({ op: "editQueued", target: oldStart, text: "New text, same send order" });
+	const start = controls.snapshot().queueTargets![0]!.id;
+	expect(controls.snapshot().queueOrder).toEqual([keep, start, later, compact]);
+	await expect(controls.execute({ op: "recallQueued", targets: [oldStart, later, compact] })).rejects.toThrow(
+		/cannot be restored/,
+	);
+	await expect(controls.execute({ op: "recallQueued", targets: [start, compact, later] })).rejects.toThrow(
+		/cannot be restored/,
+	);
+	await expect(controls.execute({ op: "recallQueued", targets: [later, compact] })).rejects.toThrow(/pending steer/);
+
+	const observed: unknown[] = [];
+	const unsubscribe = agent.onQueueChange(() => {
+		observed.push([
+			agent.peekSteeringQueue().slice(),
+			agent.peekFollowUpQueue().slice(),
+			mode.compactionQueuedMessages.slice(),
+		]);
+	});
+	try {
+		await controls.execute({ op: "recallQueued", targets: [start, later, compact] });
+		expect(observed).toEqual([[[], [earlier], []]]);
+		expect(controls.snapshot().queueOrder).toEqual([keep]);
+	} finally {
+		unsubscribe();
+	}
+});
+
+it("does not cross a masked or omitted draft to recall visible messages", async () => {
+	const { session, sessionManager, agent } = harness.create();
+	const secret = "QueueBarrierSecret01234567890123456789";
+	const controls = createCompanionControls(
+		{ session, sessionManager, compactionQueuedMessages: [] } as unknown as InteractiveMode,
+		{ terminalOnly: () => false, bridgeToken: secret },
+	);
+	controlsToDispose.push(controls);
+	const prior = userMessage("Before the secret");
+	const hidden = userMessage(secret);
+	const later = userMessage("After the secret");
+	agent.steer(prior);
+	agent.followUp(hidden);
+	agent.steer(later);
+	const state = controls.snapshot();
+	const [before, after] = state.queueTargets!.map(target => target!.id);
+	expect(state.queueOrder).toEqual([before, null, after]);
+	await expect(controls.execute({ op: "recallQueued", targets: [before, after] })).rejects.toThrow(
+		/cannot be restored/,
+	);
+	await controls.execute({ op: "recallQueued", targets: [after] });
+	expect(agent.peekSteeringQueue()).toEqual([prior]);
+	expect(agent.peekFollowUpQueue()).toEqual([hidden]);
+
+	for (let i = 0; i < 128; i++) agent.followUp(userMessage(`Follow-up ${i}`));
+	const capped = controls.snapshot();
+	expect(capped.queueOrder?.at(-1)).toBeNull();
+	const apparentlyVisible = capped.queueTargets!.flatMap(target => (target?.text !== undefined ? [target.id] : []));
+	await expect(controls.execute({ op: "recallQueued", targets: apparentlyVisible })).rejects.toThrow(
+		/cannot be restored/,
+	);
+	expect(agent.peekSteeringQueue()).toEqual([prior]);
+	expect(agent.peekFollowUpQueue()).toHaveLength(129);
+});
+
 it("keeps uploaded input in its selected queue and removes only the chosen original attachments", async () => {
 	using dir = TempDir.createSync("omp-companion-running-uploads-");
 	const { entered, response } = interruptibleResponse();
@@ -1122,12 +1209,57 @@ it("keeps uploaded input in its selected queue and removes only the chosen origi
 		});
 		expect(await Bun.file(localPath!).text()).toBe("hello");
 		expect(agent.peekSteeringQueue()).toEqual([steered]);
+		const targets = [steer!.id, retained.id];
+		expect(controls.snapshot().queueOrder).toEqual(targets);
+		expect(await controls.execute({ op: "previewQueued", targets })).toEqual({ images: [image], files: [notes] });
+		expect(agent.peekFollowUpQueue()).toEqual([queued]);
+		await controls.execute({ op: "recallQueued", targets });
+		expect(agent.peekSteeringQueue()).toEqual([]);
+		expect(agent.peekFollowUpQueue()).toEqual([]);
 		expect(ctx.composer.text()).toBe("Terminal draft");
 	} finally {
 		await session.abort({ deliverQueuedMessages: false });
 		await running;
 	}
 });
+
+it.each(["count", "encoded size"] as const)(
+	"allows individual edits when the combined queued uploads exceed the recall %s limit",
+	async limit => {
+		using dir = TempDir.createSync("omp-companion-recall-budget-");
+		const { entered, response } = interruptibleResponse();
+		const { controls, session, sessionManager, agent } = submissionFixture({ mock: { responses: [response] } });
+		spyOn(sessionManager, "getArtifactsDir").mockReturnValue(dir.path());
+		const running = session.prompt("First prompt");
+		await entered;
+		try {
+			const small = { name: "test.txt", data: "aGVsbG8=" };
+			const steerFiles = limit === "count" ? [small, small, small] : [small];
+			const followFiles =
+				limit === "count"
+					? [small, small]
+					: [{ name: "large.txt", data: "aGVs".repeat(COMPANION_ATTACHMENT_BYTES / 4) }];
+			await controls.execute({ op: "steerAttached", text: "Steer", files: steerFiles });
+			await controls.execute({ op: "followUpAttached", text: "Follow up", files: followFiles });
+			const before = controls.snapshot();
+			const [steer, followUp] = before.queueTargets!;
+			expect(before.queueOrder).toEqual([null, followUp!.id]);
+			const targets = [steer!.id, followUp!.id];
+			await expect(controls.execute({ op: "previewQueued", targets })).rejects.toThrow(/cannot be restored/);
+			await expect(controls.execute({ op: "recallQueued", targets })).rejects.toThrow(/cannot be restored/);
+
+			const followUpMessage = agent.peekFollowUpQueue()[0]!;
+			await controls.execute({ op: "editQueued", target: steer!.id, text: "Edited steer" });
+			const after = controls.snapshot();
+			expect(after.queue).toEqual(["Edited steer", "Follow up"]);
+			expect(after.queueTargets![0]!.attachments).toEqual(steerFiles.map(file => file.name));
+			expect(agent.peekFollowUpQueue()).toEqual([followUpMessage]);
+		} finally {
+			await session.abort({ deliverQueuedMessages: false });
+			await running;
+		}
+	},
+);
 
 it("changes only the chosen duplicate and never removes the other message's attachments or hidden context", async () => {
 	const { session, sessionManager, agent } = harness.create();

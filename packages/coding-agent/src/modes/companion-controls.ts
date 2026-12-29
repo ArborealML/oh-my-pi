@@ -1,4 +1,10 @@
-import { type AgentMessage, isSyntheticToolResultMessage, type QueuedMessageQueue } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentMessage,
+	getQueuedMessageOrder,
+	isSyntheticToolResultMessage,
+	markQueuedMessageOrder,
+	type QueuedMessageQueue,
+} from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -46,7 +52,7 @@ import { truncateHeadBytes } from "../tools/streaming-output";
 import { getLatestTodoPhasesFromEntries, isTodoPhase } from "../tools/todo";
 import type { CommandOutput } from "./command-output";
 import type { AgentChatDetails, AgentChatTranscript, RemoteAgentChatTranscript } from "./companion-bridge";
-import type { CompanionFile } from "./companion-files";
+import { COMPANION_ATTACHMENT_BYTES, COMPANION_MAX_ATTACHMENTS, type CompanionFile } from "./companion-files";
 import type { TodoAgentLookup } from "./companion-todos";
 import type { InteractiveMode } from "./interactive-mode";
 import type { CompactionQueuedMessage } from "./types";
@@ -70,6 +76,8 @@ export interface ControlState {
 	output?: CommandOutput;
 	queue: string[];
 	queueTargets?: (null | { id: string; text?: string; attachments?: string[] })[];
+	/** Send order, independent of delivery order. A null blocks recall across that position. */
+	queueOrder?: (string | null)[];
 	steering?: number;
 	recall?: number;
 	agents: AgentControl[];
@@ -99,7 +107,8 @@ export type ControlAction =
 			images?: ImageContent[];
 			files?: readonly CompanionFile[];
 	  }
-	| { op: "editQueuedAttached"; target: string; text: string; remove: readonly number[] };
+	| { op: "editQueuedAttached"; target: string; text: string; remove: readonly number[] }
+	| { op: "recallQueued" | "previewQueued"; targets: readonly string[] };
 
 interface GeneralControlAction {
 	op:
@@ -139,13 +148,24 @@ export interface CompanionControls {
 	/** Host-only identity and journal access. Neither raw value is a wire field. */
 	todoBranch?(): readonly SessionEntry[] | undefined;
 	todoAgentIdentity?: TodoAgentLookup;
-	execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void>;
+	execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void | QueuePreview>;
 	dispose(): void;
+}
+
+interface QueuePreview {
+	images: ImageContent[];
+	files: CompanionFile[];
+}
+
+interface QueueUpload {
+	images?: readonly ImageContent[];
+	files?: readonly CompanionFile[];
 }
 
 export interface RunningInput {
 	behavior: "steer" | "followUp";
 	verify(): void;
+	onQueued?(message: AgentMessage): void;
 }
 
 export interface ImmediateInput {
@@ -171,6 +191,7 @@ interface ControlOptions {
 	) => Promise<void>;
 	submitImmediate?: (text: string, id: string, input: ImmediateInput) => Promise<void>;
 	isCompactionDispatching?: (item: CompactionQueuedMessage | AgentMessage) => boolean;
+	compactionDispatching?: () => Iterable<CompactionQueuedMessage>;
 }
 
 interface ScopeKey {
@@ -194,6 +215,8 @@ interface Scope extends ScopeKey {
 	todoSpawnReads: number;
 	queueIdentities: WeakMap<AgentMessage | CompactionQueuedMessage, QueueTarget>;
 	queueTargets: Map<string, { target: QueueTarget; editable: boolean; attachments?: number }>;
+	/** Original Companion uploads, keyed by queue object, never projected into state. */
+	queueUploads: Map<AgentMessage, QueueUpload>;
 	goalTarget?: { token: string; id?: string; status?: GoalStatus; budget?: number };
 	goalText?: { raw: string; maskKey?: object; text: string };
 	inputRun?: object;
@@ -247,6 +270,7 @@ type QueueTarget = { id: string } & (
 );
 
 export const QUEUE_EDIT_BYTES = 65_536;
+export const QUEUE_TARGET_LIMIT = 128;
 // Bound the aggregate as well so escaping editable text cannot overflow a state frame.
 const QUEUE_EDIT_BUDGET = 512 * 1024;
 
@@ -325,6 +349,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			todoSpawnReads: 0,
 			queueIdentities: new WeakMap(),
 			queueTargets: new Map(),
+			queueUploads: new Map(),
 			unsubscribe: () => {
 				unsubscribeRegistry();
 				if (unsubscribeEvents) unsubscribeEvents();
@@ -455,7 +480,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					options.fileInput && !current.guest && current.session.model?.input.includes("text") ? true : undefined,
 				...(current.guest
 					? { queue: [] }
-					: queueDisplay(current, mode, canWrite && !current.session.isAborting, options.isCompactionDispatching)),
+					: queueDisplay(current, mode, canWrite && !current.session.isAborting, options)),
 				agents,
 				inspection: current.inspection,
 			};
@@ -567,7 +592,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			for (const [id, window] of identifiers) if (window !== undefined) yield [id, window];
 		},
 
-		async execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void> {
+		async execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void | QueuePreview> {
 			if (disposed) throw new Error("The Companion link is closed.");
 			const current = currentScope();
 			const verifyScope = () => {
@@ -783,6 +808,9 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 								{
 									behavior: action.op === "steer" || action.op === "steerAttached" ? "steer" : "followUp",
 									verify: verifyRun,
+									onQueued: attached
+										? message => current.queueUploads.set(message, { images, files })
+										: undefined,
 								},
 								images,
 								files,
@@ -851,24 +879,82 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 							if (!revised) throw new Error("Those queued attachments are no longer available.");
 							const { richText, removed } = revised;
 							const kept = removed ? entry.images?.filter((_, i) => !removed.has(i)) : entry.images;
-							queue[index] = {
+							const replacement = {
 								...entry,
 								text: richText ? richTextToPlainCopy(richText) : text,
 								richText,
 								images: kept?.length ? kept : undefined,
 							};
+							markQueuedMessageOrder(replacement, entry);
+							queue[index] = replacement;
 						}
 						mode.updatePendingMessagesDisplay();
 					} else {
 						const item = target.item.deref();
-						if (
-							!item ||
-							options.isCompactionDispatching?.(item) ||
-							!session.changeCompanionQueuedMessage(target.queue, item, text, remove)
-						)
+						if (!item || options.isCompactionDispatching?.(item))
 							throw new Error("That queued message is no longer available.");
+						const upload = current.queueUploads.get(item);
+						const replacement = session.changeCompanionQueuedMessage(target.queue, item, text, remove);
+						if (!replacement) throw new Error("That queued message is no longer available.");
+						current.queueUploads.delete(item);
+						if (upload && replacement !== item) {
+							const imageCount = upload.images?.length ?? 0;
+							const kept = remove
+								? {
+										images: upload.images?.filter((_, i) => !remove.includes(i)),
+										files: upload.files?.filter((_, i) => !remove.includes(imageCount + i)),
+									}
+								: upload;
+							if (kept.images?.length || kept.files?.length) current.queueUploads.set(replacement, kept);
+						}
 					}
 					current.queueTargets.delete(target.id);
+					return;
+				}
+				case "previewQueued":
+				case "recallQueued": {
+					const { queueOrder } = queueDisplay(current, mode, !session.isAborting, options);
+					if (!matchesQueueSuffix(queueOrder, action.targets))
+						throw new Error("The queued range changed or cannot be restored in Companion.");
+					const steering = new Set<AgentMessage>();
+					const followUp = new Set<AgentMessage>();
+					const compaction = new Set<CompactionQueuedMessage>();
+					const preview: QueuePreview | undefined =
+						action.op === "previewQueued" ? { images: [], files: [] } : undefined;
+					for (const [index, id] of action.targets.entries()) {
+						const target = current.queueTargets.get(id)?.target;
+						if (!target) throw new Error("The queued range changed.");
+						const needsSteer = index === 0;
+						if (target.queue === "compaction") {
+							const item = target.item.deref();
+							if (!item || (needsSteer && item.mode !== "steer"))
+								throw new Error("Choose a pending steer to start the recall.");
+							compaction.add(item);
+						} else {
+							const item = target.item.deref();
+							if (!item || (needsSteer && target.queue !== "steering"))
+								throw new Error("Choose a pending steer to start the recall.");
+							(target.queue === "steering" ? steering : followUp).add(item);
+							if (preview) {
+								const upload = current.queueUploads.get(item);
+								if (upload?.images) preview.images.push(...upload.images);
+								if (upload?.files) preview.files.push(...upload.files);
+							}
+						}
+					}
+					if (preview) return preview;
+					const queue = mode.compactionQueuedMessages;
+					if (
+						!session.recallCompanionQueue(steering, followUp, () => {
+							if (!compaction.size) return;
+							for (let i = queue.length - 1; i >= 0; i--) if (compaction.has(queue[i])) queue.splice(i, 1);
+						})
+					)
+						throw new Error("The queued range changed.");
+					for (const id of action.targets) current.queueTargets.delete(id);
+					for (const item of steering) current.queueUploads.delete(item);
+					for (const item of followUp) current.queueUploads.delete(item);
+					if (compaction.size) mode.updatePendingMessagesDisplay();
 					return;
 				}
 				case "recall": {
@@ -1070,6 +1156,7 @@ function chatIdentity(scope: Scope, ref: AgentRef): ChatIdentity {
 function closeScope(scope: Scope): void {
 	scope.unsubscribe();
 	scope.transcripts.clear();
+	scope.queueUploads.clear();
 }
 
 function trackTranscript(scope: Scope, target: Target): AgentTranscript {
@@ -1488,20 +1575,37 @@ function compactionQueueCurrent(mode: InteractiveMode): boolean {
 	return !origin || continuesConversation(mode.sessionManager, origin);
 }
 
+export function matchesQueueSuffix(order: readonly (string | null)[] | undefined, targets: readonly string[]): boolean {
+	if (!order || !targets.length || targets.length > order.length) return false;
+	const start = order.length - targets.length;
+	return targets.every((id, i) => id === order[start + i]);
+}
+
 function queueDisplay(
 	scope: Scope,
 	mode: InteractiveMode,
 	canWrite: boolean,
-	isCompactionDispatching: ControlOptions["isCompactionDispatching"],
-): Pick<ControlState, "queue" | "queueTargets" | "steering" | "recall"> {
+	options: ControlOptions,
+): Pick<ControlState, "queue" | "queueTargets" | "queueOrder" | "steering" | "recall"> {
 	const queued = scope.session.getCompanionQueue();
 	const result: string[] = [];
 	const targets: NonNullable<ControlState["queueTargets"]> = [];
+	const order: { position: number; id: string; upload?: QueueUpload }[] = [];
+	// Only the last barrier matters to a suffix; keep it even when its row
+	// was omitted by the display limit or is owned by an in-progress dispatch.
+	let barrier = -1;
+	const noteOrder = (item: object, id?: string, upload?: QueueUpload) => {
+		if (!canWrite) return;
+		const position = getQueuedMessageOrder(item);
+		if (id && position !== undefined) order.push({ position, id, upload });
+		else barrier = Math.max(barrier, position ?? Number.POSITIVE_INFINITY);
+	};
+	const staleUploads = scope.queueUploads.size ? new Set(scope.queueUploads.keys()) : undefined;
 	let remaining = QUEUE_EDIT_BUDGET;
 	scope.queueTargets.clear();
 	const add = (text: string, target?: QueueTarget, editText?: string, attachments?: string[]) => {
-		if (result.length >= 128) {
-			if (result.length === 128) {
+		if (result.length >= QUEUE_TARGET_LIMIT) {
+			if (result.length === QUEUE_TARGET_LIMIT) {
 				result.push("More queued messages omitted.");
 				targets.push(null);
 			}
@@ -1522,26 +1626,37 @@ function queueDisplay(
 		scope.queueTargets.set(target.id, { target, editable, attachments: labels?.length });
 		targets.push(editable ? { id: target.id, text: editText, attachments: labels } : { id: target.id });
 		if (editable) remaining -= bytes;
+		return editable;
 	};
 	type QueueRow = (typeof queued.steering)[number];
 	const addSession = (row: QueueRow, queue: QueuedMessageQueue) => {
 		const item = row.pending;
+		staleUploads?.delete(row.item);
 		let target: QueueTarget | undefined;
-		if (canWrite && item && result.length < 128 && !isCompactionDispatching?.(item)) {
+		if (canWrite && item && result.length < QUEUE_TARGET_LIMIT && !options.isCompactionDispatching?.(item)) {
 			target = scope.queueIdentities.get(item);
 			if (target?.queue !== queue) {
 				target = { id: crypto.randomUUID(), item: new WeakRef(item), queue };
 				scope.queueIdentities.set(item, target);
 			}
 		}
-		add(row.text, target, row.editText, row.attachments);
+		const editable = add(row.text, target, row.editText, row.attachments);
+		if (row.unclaimed) {
+			const upload = item && scope.queueUploads.get(item);
+			const images = upload?.images?.length ?? 0;
+			const files = upload?.files?.length ?? 0;
+			const restorable =
+				editable && images === row.recallImages && images + files === (row.attachments?.length ?? 0);
+			noteOrder(row.item, restorable ? target?.id : undefined, upload);
+		}
 	};
 	const canWriteCompaction = canWrite && compactionQueueCurrent(mode);
 	const addCompaction = (entry: CompactionQueuedMessage) => {
 		let target: QueueTarget | undefined;
 		let editText: string | undefined;
 		let attachments: string[] | undefined;
-		if (canWriteCompaction && result.length < 128 && !isCompactionDispatching?.(entry)) {
+		let plain = false;
+		if (canWriteCompaction && result.length < QUEUE_TARGET_LIMIT && !options.isCompactionDispatching?.(entry)) {
 			target = scope.queueIdentities.get(entry);
 			if (!target) {
 				target = { id: crypto.randomUUID(), queue: "compaction", item: new WeakRef(entry) };
@@ -1551,16 +1666,68 @@ function queueDisplay(
 			if (draft && scope.session.isPlainQueueEdit(draft.text)) {
 				editText = draft.text;
 				attachments = companionQueuedAttachmentLabels(draft, entry.images?.length ?? 0, true);
+				plain =
+					!entry.images?.length &&
+					!draft.files &&
+					!draft.richText?.some(part => typeof part !== "string") &&
+					Boolean(draft.text.trim());
 			}
 		}
-		add(entry.text, target, editText, attachments);
+		const editable = add(entry.text, target, editText, attachments);
+		noteOrder(entry, editable && plain ? target?.id : undefined);
 	};
 	for (const row of queued.steering) addSession(row, "steering");
 	for (const entry of mode.compactionQueuedMessages) if (entry.mode === "steer") addCompaction(entry);
 	const followStart = result.length;
 	for (const row of queued.followUp) addSession(row, "followUp");
-	if (mode.yieldCompaction) add(mode.yieldCompaction.text);
+	if (mode.yieldCompaction) {
+		add(mode.yieldCompaction.text);
+		noteOrder(mode.yieldCompaction);
+	}
 	for (const entry of mode.compactionQueuedMessages) if (entry.mode === "followUp") addCompaction(entry);
+	const held = scope.session.heldQueuedMessages;
+	if (held) {
+		for (const item of held) {
+			staleUploads?.delete(item);
+			if (isUserAuthoredQueuedMessage(item)) noteOrder(item);
+		}
+	}
+	if (staleUploads) for (const item of staleUploads) scope.queueUploads.delete(item);
+	const dispatching = options.compactionDispatching?.();
+	if (dispatching) for (const entry of dispatching) noteOrder(entry);
+	let queueOrder: ControlState["queueOrder"];
+	if (order.length || barrier >= 0) {
+		order.sort((a, b) => a.position - b.position);
+		queueOrder = [];
+		for (let i = 0; i < order.length; i++) {
+			// Reused identities cannot identify one exact draft, regardless of queue.
+			const { position, id } = order[i];
+			if (order[i + 1]?.position === position || order[i - 1]?.position === position) {
+				barrier = Math.max(barrier, position);
+			} else queueOrder.push(id);
+		}
+		let safe = 0;
+		let count = 0;
+		let bytes = 0;
+		for (let i = order.length - 1; i >= 0 && order[i].position > barrier; i--) {
+			const { upload } = order[i];
+			if (upload) {
+				count += (upload.images?.length ?? 0) + (upload.files?.length ?? 0);
+				if (count > COMPANION_MAX_ATTACHMENTS) break;
+				bytes += upload.images?.reduce((sum, image) => sum + image.data.length, 0) ?? 0;
+				bytes += upload.files?.reduce((sum, file) => sum + file.data.length, 0) ?? 0;
+				if (bytes > COMPANION_ATTACHMENT_BYTES) break;
+			}
+			safe++;
+		}
+		const start = queueOrder.length - safe;
+		if (count > COMPANION_MAX_ATTACHMENTS || bytes > COMPANION_ATTACHMENT_BYTES) {
+			// This row still has an edit target, but a recall that includes it will not fit.
+			queueOrder[start - 1] = null;
+		} else if (barrier >= 0) {
+			queueOrder.splice(start, 0, null);
+		}
+	}
 	// Match InputController's Alt+Up order. The leading live/delivering messages
 	// are still displayed, but the model has already taken them.
 	let recall: number | undefined;
@@ -1577,8 +1744,9 @@ function queueDisplay(
 	return {
 		queue: result,
 		queueTargets: scope.queueTargets.size ? targets : undefined,
+		queueOrder,
 		steering: followStart,
-		recall: !mode.focusedAgentId && recall !== undefined && recall < 128 ? recall : undefined,
+		recall: !mode.focusedAgentId && recall !== undefined && recall < QUEUE_TARGET_LIMIT ? recall : undefined,
 	};
 }
 

@@ -1,6 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, markQueuedMessageOrder, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
@@ -695,6 +695,12 @@ export class InputController {
 							? { streamingBehavior: "steer" as const }
 							: { notifyOnDrop: false, throwOnDrop: true }),
 						...(run && { streamingBehavior: run.behavior, verifyQueueAdmission: run.verify }),
+						...(run?.onQueued && {
+							onPromptQueued: (queued: readonly AgentMessage[]) => {
+								const message = queued.at(-1);
+								if (message) run.onQueued?.(message);
+							},
+						}),
 					}),
 				{ imageCount: images?.length ?? 0, richText },
 			);
@@ -1781,7 +1787,7 @@ export class InputController {
 			const dispatchRun =
 				run && (hasFiles || uploadedImages?.length)
 					? {
-							behavior: run.behavior,
+							...run,
 							verify: () => {
 								verifyDestination();
 								verifyAttachmentPrompt();
@@ -3092,7 +3098,11 @@ export class InputController {
 		this.releaseStaleYieldCompaction();
 		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
 			if (remote) throw new Error("The session is compacting.");
-			for (const message of messages) this.ctx.compactionQueuedMessages.push({ ...message, mode: "followUp" });
+			for (const message of messages) {
+				const entry = { ...message, mode: "followUp" as const };
+				markQueuedMessageOrder(entry);
+				this.ctx.compactionQueuedMessages.push(entry);
+			}
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showStatus(
 				messages.length === 1

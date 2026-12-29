@@ -5,6 +5,7 @@
 ### Added
 
 - Display provider activity without executing it as a local tool or sending it back in model history.
+- Track the order of pending steers and follow-ups across edits. A client can recall a range without removing messages already in delivery.
 
 - Inspect or change pending steering and follow-up messages with `Agent.peekPendingQueue()` and `Agent.splicePendingQueue()`. Messages already in delivery are not included.
 
