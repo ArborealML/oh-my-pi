@@ -23,7 +23,7 @@
 - Jump from a Companion to-do to the point where it was added, started or completed. The model can record when it resumes work and link a delegated item to its subagent chat.
 - Use slash commands from OMP Companion while a turn runs. OMP applies the same command handlers and input hooks as the terminal. Ask a side question with `/btw` or `?` and read the answer separately.
 - Read side answers as they stream and follow up in OMP Companion without sending the question to the main agent.
-- Clone an idle OMP conversation into a separate Companion pane without stopping the original session.
+- Clone an idle or running OMP conversation into a separate Companion pane without stopping the original or restarting its work. Scheduled prompts stay with the original when you clone or fork in Companion.
 - OMP Companion now confirms uploads when the agent starts the turn, without waiting for the reply.
 - With a compatible hub, OMP records Companion submissions before dispatch. A device can check delivery after a disconnect without repeating the command.
 - Check each model’s context limit in OMP Companion and change the active session’s model without changing your default.
@@ -42,7 +42,7 @@
 - Complete slash command arguments in Companion, including model names and suggestions from extensions, even during a turn.
 - Check advisor status and configure advisors from Companion without returning to the terminal.
 - Use Send Immediate in Companion to interrupt the active turn and send a new prompt.
-- Change reasoning effort in Companion. The selector lists the levels available for the session model.
+- Change the session model and reasoning effort in Companion while OMP works. The next model request uses your selection. The current reply continues uninterrupted.
 - Attach images and files to a steer or queued follow-up in Companion. Edit the text or remove individual attachments before delivery.
 
 ### Fixed

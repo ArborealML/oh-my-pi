@@ -1,5 +1,6 @@
 import { expect, it, spyOn } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { CompanionAlerts } from "../src/modes/companion-alerts";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -21,8 +22,11 @@ import { CompanionReceipts } from "../src/modes/companion-receipts";
 import type { CompanionTurns } from "../src/modes/companion-turns";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
+import { companionJournalRevision } from "../src/session/companion-lifecycle";
+import { PromptScheduler, SCHEDULED_PROMPTS_CUSTOM_TYPE, type SchedulerClock } from "../src/session/scheduled-prompts";
 import { CURRENT_SESSION_VERSION, type SessionEntry } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
+import { FileSessionStorage } from "../src/session/session-storage";
 import { SHAKE_DELTA_TYPE } from "../src/session/shake-delta";
 import type { TodoPhase } from "../src/tools/details/todo";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../src/tools/todo";
@@ -41,6 +45,7 @@ interface StateFrame {
 		turns?: boolean;
 		branch: string;
 		journalRevision?: string;
+		cloneCheckpoint?: true;
 		history: { before: [number, number]; positions: [number, number][] };
 		decision?: {
 			id: string;
@@ -86,6 +91,7 @@ interface StateFrame {
 
 type Frame =
 	| StateFrame
+	| { type: "checkpoint"; id: string; request: string; journalRevision?: string }
 	| { type: "receipt"; id: string; request: string; command: string; status: string }
 	| { type: "history"; messages: StateFrame["state"]["messages"]; history: StateFrame["state"]["history"] }
 	| { type: "explorer"; request: string; reply: { kind: string; truncated?: boolean } }
@@ -182,6 +188,7 @@ function link(
 		sessionFile: undefined as string | undefined,
 		journalHead: undefined as object | undefined,
 		journalPending: false,
+		cloneCheckpoint: false,
 		project: "/test",
 		title: "First session",
 		managed: false,
@@ -348,6 +355,318 @@ it("publishes a clone revision only for the still-idle branch whose journal was 
 		connection.bridge.changed();
 		expect((await connection.next("state", f => f.state.session.busy)).state.journalRevision).toBeUndefined();
 	} finally {
+		connection.close();
+	}
+});
+
+it("checks the saved journal on demand while submit is running and repairs unfinished calls only in the copy", async () => {
+	using dir = TempDir.createSync("companion-checkpoint-");
+	const cwd = fs.realpathSync(dir.path());
+	const storage = new FileSessionStorage(cwd);
+	const source = path.join(cwd, "source.jsonl");
+	const saved = Bun.file(source);
+	const timestamp = new Date(0).toISOString();
+	const user = { role: "user", content: "Run the tool", timestamp: 0 };
+	const assistant = {
+		...assistantMessage([{ type: "toolCall", id: "pending", name: "bash", arguments: { command: "echo example" } }]),
+		stopReason: "toolUse",
+	};
+	await Bun.write(
+		source,
+		[
+			{ type: "session", version: CURRENT_SESSION_VERSION, id: "first", cwd, timestamp },
+			{ type: "message", id: "user", parentId: null, timestamp, message: user },
+			{ type: "message", id: "assistant", parentId: "user", timestamp, message: assistant },
+		]
+			.map(entry => `${JSON.stringify(entry)}\n`)
+			.join(""),
+	);
+	const manager = await SessionManager.open(source, cwd, storage, { suppressBreadcrumb: true });
+	const finish = Promise.withResolvers<void>();
+	let checks = 0;
+	const connection = link(
+		async () => {
+			connection.session.busy = true;
+			connection.session.sessionFile = source;
+			connection.session.journalHead = manager.getEntriesView().at(-1);
+			connection.session.cloneCheckpoint = manager.canVerifyLocalJournal();
+			await finish.promise;
+		},
+		{
+			journalRevision: () => {
+				checks++;
+				return companionJournalRevision(manager);
+			},
+		},
+	);
+	try {
+		const before = await saved.text();
+		const { state: idle } = await connection.next("state");
+		expect(idle.cloneCheckpoint).toBeUndefined();
+		connection.send({
+			type: "submit",
+			id: idle.session.id,
+			request: "submit",
+			text: user.content,
+			revision: idle.revision,
+		});
+		const { state: active } = await connection.next("state", frame => frame.state.session.busy);
+		expect(active.cloneCheckpoint).toBe(true);
+		expect(active.journalRevision).toBeUndefined();
+		const partial = assistantMessage([{ type: "text", text: "Still working" }]);
+		connection.update({ type: "text_delta", contentIndex: 0, delta: "Still working", partial });
+		await connection.next("stream", frame => frame.stream === "Still working");
+		expect(checks).toBe(0);
+
+		connection.send({
+			type: "checkpoint",
+			id: active.session.id,
+			request: "copy",
+			revision: active.revision,
+			branch: active.branch,
+		});
+		const { dev, ino, size, mtimeNs, ctimeNs } = fs.statSync(source, { bigint: true });
+		expect(await connection.next("checkpoint")).toEqual({
+			type: "checkpoint",
+			id: active.session.id,
+			request: "copy",
+			journalRevision: `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`,
+		});
+		expect(checks).toBe(1);
+		expect(connection.received.some(frame => frame.type === "result" && frame.request === "submit")).toBe(false);
+
+		connection.bridge.notice("Still active");
+		const { state: refreshed } = await connection.next("state", frame => frame.state.notice === "Still active");
+		expect(refreshed.revision).toBe(active.revision);
+		expect(refreshed.journalRevision).toBeUndefined();
+
+		const clone = await SessionManager.forkFrom(source, cwd, cwd, storage, {
+			suppressBreadcrumb: true,
+			copyArtifacts: false,
+			repairInterruptedTail: true,
+		});
+		try {
+			expect(clone.getBranch().at(-1)).toMatchObject({
+				type: "message",
+				message: {
+					role: "toolResult",
+					toolCallId: "pending",
+					isError: true,
+					content: [{ type: "text", text: expect.stringContaining("outcome is unknown") }],
+				},
+			});
+		} finally {
+			await clone.close();
+		}
+		expect(await saved.text()).toBe(before);
+		finish.resolve();
+		expect((await connection.next("result", frame => frame.request === "submit")).error).toBeUndefined();
+	} finally {
+		finish.resolve();
+		connection.close();
+		await manager.close();
+	}
+});
+
+it("delivers a pending scheduled prompt only on the original, not on a reopened Companion copy", async () => {
+	using dir = TempDir.createSync("companion-schedule-");
+	const cwd = fs.realpathSync(dir.path());
+	const storage = new FileSessionStorage(cwd);
+	const source = path.join(cwd, "source.jsonl");
+	const destination = path.join(cwd, "copy.jsonl");
+	const original = await SessionManager.open(source, cwd, storage, { initialCwd: cwd, suppressBreadcrumb: true });
+	let now = 0;
+	const timers = new Set<{ at: number; fire: () => void }>();
+	const clock: SchedulerClock = {
+		now: () => now,
+		setTimer(fire, delayMs) {
+			const timer = { at: now + delayMs, fire };
+			timers.add(timer);
+			return () => timers.delete(timer);
+		},
+	};
+	const delivered: Array<{ session: string; text: string }> = [];
+	const schedulerFor = (manager: SessionManager) =>
+		new PromptScheduler({
+			clock,
+			entries: () => manager.getEntriesView(),
+			persist: data => manager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data),
+			deliver: async ({ text }) => {
+				delivered.push({ session: manager.getSessionId(), text });
+				return "done";
+			},
+		});
+
+	const scheduled = schedulerFor(original);
+	try {
+		original.appendMessage({ role: "user", content: "Keep this conversation", timestamp: now });
+		scheduled.add("Send only from the original", 1000);
+		const leaf = original.appendMessage({ role: "user", content: "Fork through here", timestamp: now });
+		scheduled.start();
+		await original.ensureOnDisk();
+		const saved = Bun.file(source);
+		const before = await saved.text();
+		const clone = await SessionManager.forkFrom(source, cwd, cwd, storage, {
+			sessionFile: destination,
+			copyArtifacts: false,
+			suppressBreadcrumb: true,
+			repairInterruptedTail: true,
+			resetScheduledPrompts: true,
+		});
+		await clone.close();
+		expect(await saved.text()).toBe(before);
+
+		const reopened = await SessionManager.open(destination, cwd, storage, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		const copiedSchedule = schedulerFor(reopened);
+		try {
+			copiedSchedule.start();
+			expect(copiedSchedule.prompts).toEqual([]);
+			reopened.createBranchedSession(leaf);
+			copiedSchedule.reload();
+			now = 1000;
+			for (const timer of timers) {
+				if (timer.at <= now && timers.delete(timer)) timer.fire();
+			}
+			expect(delivered).toEqual([{ session: original.getSessionId(), text: "Send only from the original" }]);
+		} finally {
+			copiedSchedule.stop();
+			await reopened.close();
+		}
+	} finally {
+		scheduled.stop();
+		await original.close();
+	}
+});
+
+it("refuses checkpoints for missing, changed or unverified journals without a stamp", async () => {
+	let result = Promise.withResolvers<string | undefined>();
+	let started = Promise.withResolvers<void>();
+	let checks = 0;
+	const connection = link(async () => {}, {
+		journalRevision: () => {
+			checks++;
+			started.resolve();
+			return result.promise;
+		},
+	});
+	try {
+		connection.session.busy = true;
+		connection.session.cloneCheckpoint = true;
+		const { state: unsaved } = await connection.next("state");
+		expect(unsaved.cloneCheckpoint).toBeUndefined();
+		const send = (request: string, revision: string, branch: string) =>
+			connection.send({ type: "checkpoint", id: "first", request, revision, branch });
+		send("unsaved", unsaved.revision, unsaved.branch);
+		expect(await connection.next("checkpoint")).toEqual({ type: "checkpoint", id: "first", request: "unsaved" });
+
+		connection.session.sessionFile = "/test/live.jsonl";
+		connection.bridge.changed();
+		const {
+			state: { revision, branch },
+		} = await connection.next("state", frame => frame.state.cloneCheckpoint === true);
+		for (const [request, r, b] of [
+			["stale revision", "old", branch],
+			["stale branch", revision, "old"],
+		]) {
+			send(request, r, b);
+			expect(await connection.next("checkpoint")).toEqual({ type: "checkpoint", id: "first", request });
+		}
+		connection.session.transitioning = true;
+		send("transition", revision, branch);
+		expect(await connection.next("checkpoint")).toEqual({ type: "checkpoint", id: "first", request: "transition" });
+		connection.session.transitioning = false;
+		expect(checks).toBe(0);
+
+		send("changed journal", revision, branch);
+		await started.promise;
+		connection.session.journalHead = {};
+		result.resolve("1:2:3:4:5");
+		expect(await connection.next("checkpoint")).toEqual({
+			type: "checkpoint",
+			id: "first",
+			request: "changed journal",
+		});
+
+		result = Promise.withResolvers<string | undefined>();
+		started = Promise.withResolvers<void>();
+		send("changed revision", revision, branch);
+		await started.promise;
+		connection.bridge.beginRun();
+		result.resolve("1:2:3:4:5");
+		expect(await connection.next("checkpoint")).toEqual({
+			type: "checkpoint",
+			id: "first",
+			request: "changed revision",
+		});
+
+		result = Promise.withResolvers<string | undefined>();
+		started = Promise.withResolvers<void>();
+		connection.bridge.changed();
+		const { state: current } = await connection.next("state", frame => frame.state.revision !== revision);
+		send("unverified", current.revision, current.branch);
+		await started.promise;
+		result.reject(new Error("private persistence failure"));
+		expect(await connection.next("checkpoint")).toEqual({
+			type: "checkpoint",
+			id: "first",
+			request: "unverified",
+		});
+	} finally {
+		result.resolve(undefined);
+		connection.close();
+	}
+});
+
+it("does not send a late checkpoint result to a replacement socket", async () => {
+	const started = Promise.withResolvers<void>();
+	const oldProof = Promise.withResolvers<string>();
+	let checks = 0;
+	const connection = link(async () => {}, {
+		journalRevision: async () => {
+			if (++checks === 1) {
+				started.resolve();
+				return oldProof.promise;
+			}
+			return "1:2:3:4:6";
+		},
+	});
+	try {
+		connection.session.busy = true;
+		connection.session.cloneCheckpoint = true;
+		connection.session.sessionFile = "/test/live.jsonl";
+		const { state } = await connection.next("state");
+		connection.send({
+			type: "checkpoint",
+			id: "first",
+			request: "old",
+			revision: state.revision,
+			branch: state.branch,
+		});
+		await started.promise;
+		connection.reconnect();
+		const { state: current } = await connection.next("state");
+		connection.send({
+			type: "checkpoint",
+			id: "first",
+			request: "new",
+			revision: current.revision,
+			branch: current.branch,
+		});
+		expect(await connection.next("checkpoint")).toEqual({
+			type: "checkpoint",
+			id: "first",
+			request: "new",
+			journalRevision: "1:2:3:4:6",
+		});
+		oldProof.resolve("1:2:3:4:5");
+		connection.bridge.notice("Reconnected");
+		await connection.next("state", frame => frame.state.notice === "Reconnected");
+		expect(connection.received.some(frame => frame.type === "checkpoint" && frame.request === "old")).toBe(false);
+	} finally {
+		oldProof.resolve("1:2:3:4:5");
 		connection.close();
 	}
 });
@@ -1261,6 +1580,59 @@ it("returns only safe, bounded model identifiers on demand", async () => {
 			windows: expected.map((_, index) => 32000 + index),
 		});
 	} finally {
+		connection.close();
+	}
+});
+
+it("allows next-turn selection only after a pending submission starts running", async () => {
+	const finish = Promise.withResolvers<void>();
+	const state: ControlState = {
+		running: false,
+		runningModel: true,
+		model: "test/first",
+		effort: { current: "low", levels: ["low", "high"] },
+		queue: [],
+		agents: [],
+	};
+	const connection = link(() => finish.promise, {
+		controls: {
+			snapshot: () => ({ ...state }),
+			models: () => [["test/second", 32000]] as const,
+			execute: async (action, verify) => {
+				verify?.();
+				if (action.op === "model") state.model = action.target;
+				if (action.op === "effort") state.effort = { current: action.target, levels: ["low", "high"] };
+			},
+			dispose: () => {},
+		},
+	});
+	try {
+		const { state: idle } = await connection.next("state");
+		const id = idle.session.id;
+		connection.send({ type: "submit", id, revision: idle.revision, request: "submit", text: "Keep working" });
+		const { state: starting } = await connection.next("state", f => f.state.session.busy);
+		connection.send({ type: "models", id, revision: starting.revision, request: "early" });
+		expect((await connection.next("result", f => f.request === "early")).error).toMatch(/busy/i);
+
+		connection.session.busy = true;
+		state.running = true;
+		connection.bridge.changed();
+		const { state: active } = await connection.next("state", f => !!f.state.controls?.running);
+		connection.send({ type: "models", id, revision: active.revision, request: "list" });
+		expect((await connection.next("completions")).items).toEqual(["test/second"]);
+		const select = async (revision: string, op: "model" | "effort", target: string) => {
+			connection.send({ type: "control", id, revision, request: op, action: { op, target } });
+			expect((await connection.next("result", f => f.request === op)).error).toBeUndefined();
+		};
+		await select(active.revision, "model", "test/second");
+		const { state: changed } = await connection.next("state", f => f.state.controls?.model === "test/second");
+		await select(changed.revision, "effort", "high");
+		expect(
+			(await connection.next("state", f => f.state.controls?.effort?.current === "high")).state.session.busy,
+		).toBe(true);
+		expect(connection.received.some(f => f.type === "result" && f.request === "submit")).toBe(false);
+	} finally {
+		finish.resolve();
 		connection.close();
 	}
 });
@@ -3769,7 +4141,7 @@ it("persists only final errors and qualifying completions, including time before
 	using dir = TempDir.createSync("companion-alerts-");
 	const errors: string[] = [];
 	const alerts = new CompanionAlerts(message => errors.push(message), dir.path());
-	const records = () => readdirSync(dir.path()).map(file => JSON.parse(readFileSync(dir.join(file), "utf8")));
+	const records = () => fs.readdirSync(dir.path()).map(file => JSON.parse(fs.readFileSync(dir.join(file), "utf8")));
 	const end = (stopReason: AssistantMessage["stopReason"], at: number) =>
 		alerts.onEvent("main", { type: "agent_end", messages: [{ ...assistantMessage([]), stopReason }] }, at);
 	alerts.begin("main", 0);

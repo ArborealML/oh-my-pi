@@ -151,6 +151,7 @@ interface SessionView {
 	sessionFile?: string;
 	journalHead?: object;
 	journalPending?: boolean;
+	cloneCheckpoint?: boolean;
 	title: string;
 	project: string;
 	managed?: boolean;
@@ -201,6 +202,7 @@ type InputAttachments = { images?: ImageContent[]; files?: CompanionFile[] };
 type Action = { id: string; request: string; command?: string } & (
 	| { type: "receipt"; command: string }
 	| { type: "history"; branch: string; before: Cursor }
+	| { type: "checkpoint"; revision: string; branch: string }
 	| { type: "explorer"; branch: string; project: string; path?: string; record?: string }
 	| { type: "agentchat"; target?: string; query?: AgentChatQuery }
 	| { type: "turns"; revision: string; before?: string }
@@ -333,6 +335,7 @@ interface SentView {
 	activity?: string;
 	branch: string;
 	journalRevision?: string;
+	cloneCheckpoint?: true;
 	history: History;
 	controls?: ControlState;
 	policy?: CompanionAlertPolicy;
@@ -429,6 +432,7 @@ export class CompanionBridge {
 	#providerPlan?: readonly unknown[];
 	#todoHistory?: CompanionTodoHistory;
 	#todoJournalTail?: SessionEntry;
+	#checkpointSocket?: WebSocket;
 	#readingChanges = false;
 	#proposals?: { id: string; project: string; release(): void };
 	#launch?: { request: string; id: string; finish: NonNullable<CompanionDialog["onLaunch"]> };
@@ -980,6 +984,7 @@ export class CompanionBridge {
 			// must not invalidate every click, but a different generation must.
 			if (
 				next?.running !== this.#controls?.running ||
+				next?.runningModel !== this.#controls?.runningModel ||
 				next?.model !== this.#controls?.model ||
 				!Bun.deepEquals(next?.effort, this.#controls?.effort) ||
 				next?.images !== this.#controls?.images ||
@@ -1000,9 +1005,12 @@ export class CompanionBridge {
 		return next;
 	}
 
-	#verifyModelIdle(view: SessionView): void {
+	#verifyModelSelection(view: SessionView): void {
 		if (this.#dialogs.size || view.terminalOnly) throw new Error(TERMINAL_DIALOG_NOTICE);
-		if (view.busy || this.#submitting) throw new Error("The session is busy.");
+		// A submit can stay pending for the whole run. Only the running host can
+		// distinguish that from an input that hasn't started yet.
+		if ((this.#submitting || view.busy) && !(this.#controls?.running && this.#controls.runningModel))
+			throw new Error("The session is busy.");
 	}
 
 	#hasPendingManagedWork(controls: ControlState | undefined): boolean {
@@ -1045,7 +1053,7 @@ export class CompanionBridge {
 		if (command.revision !== this.#revision(view))
 			throw new Error("The session changed. Review it before trying again.");
 		if (command.type === "models") {
-			this.#verifyModelIdle(verify());
+			this.#verifyModelSelection(verify());
 			if (this.#controlling) throw new Error("Another control action is pending.");
 			if (!controls.models) throw new Error("Model selection is not available for this session.");
 			const items: string[] = [];
@@ -1140,8 +1148,9 @@ export class CompanionBridge {
 			const current = verify();
 			if (!current.managed || !this.#last?.managed || !this.host.shutdown)
 				throw new Error("This session was not started by Companion.");
-			this.#verifyModelIdle(current);
-			if (this.#hasPendingManagedWork(this.#controls)) throw new Error("The session is busy.");
+			if (this.#dialogs.size || current.terminalOnly) throw new Error(TERMINAL_DIALOG_NOTICE);
+			if (current.busy || this.#submitting || this.#hasPendingManagedWork(this.#controls))
+				throw new Error("The session is busy.");
 			this.host.shutdown(() => {
 				if (!this.#send(socket, { type: "result", request: command.request, id: view.id })) return false;
 				this.#generation++;
@@ -1188,12 +1197,12 @@ export class CompanionBridge {
 			}
 		}
 		if (action.op === "effort") {
-			this.#verifyModelIdle(verify());
+			this.#verifyModelSelection(verify());
 			if (!action.target || !this.#controls?.effort?.levels.includes(action.target))
 				throw new Error("That effort level is not available for this session.");
 		}
 		if (action.op === "model") {
-			this.#verifyModelIdle(verify());
+			this.#verifyModelSelection(verify());
 			if (!controls.models || !action.target || !this.#safeModelId(action.target)) {
 				throw new Error("That model is not available for this session.");
 			}
@@ -1236,7 +1245,7 @@ export class CompanionBridge {
 			} else if (action.op === "model") {
 				await controls.execute(action, () => {
 					const current = verify();
-					this.#verifyModelIdle(current);
+					this.#verifyModelSelection(current);
 					this.#observeControls(current);
 					if (generation !== this.#generation) {
 						throw new Error("The session changed. Review it before trying again.");
@@ -1320,10 +1329,60 @@ export class CompanionBridge {
 		return true;
 	}
 
+	#canCheckpoint(view: SessionView): boolean {
+		return (
+			view.busy &&
+			!!view.cloneCheckpoint &&
+			!!view.sessionFile &&
+			!view.transitioning &&
+			!view.journalPending &&
+			!this.#starting &&
+			!!this.host.journalRevision
+		);
+	}
+
+	async #receiveCheckpoint(
+		socket: WebSocket,
+		{ id, request, revision, branch, command }: Extract<Action, { type: "checkpoint" }>,
+		view: SessionView,
+	): Promise<void> {
+		const { sessionFile, journalHead, project, title } = view;
+		const matches = (state: SessionView) =>
+			socket === this.#socket &&
+			socket.readyState === WebSocket.OPEN &&
+			this.#last?.cloneCheckpoint === true &&
+			this.#last.id === id &&
+			this.#last.revision === revision &&
+			this.#last.branch === branch &&
+			state.id === id &&
+			this.#revision(state) === revision &&
+			this.#branch(state) === branch &&
+			state.sessionFile === sessionFile &&
+			state.journalHead === journalHead &&
+			state.project === project &&
+			state.title === title &&
+			this.#canCheckpoint(state);
+
+		let journalRevision: string | undefined;
+		if (command === undefined && this.#checkpointSocket !== socket && matches(view)) {
+			this.#checkpointSocket = socket;
+			try {
+				const stamp = await this.host.journalRevision?.();
+				if (stamp && matches(this.host.view())) journalRevision = stamp;
+			} catch {
+				// Persistence or verification failed. Leave the live turn alone.
+			} finally {
+				if (this.#checkpointSocket === socket) this.#checkpointSocket = undefined;
+			}
+		}
+		this.#send(socket, { type: "checkpoint", id, request, journalRevision });
+	}
+
 	async #receive(socket: WebSocket, action: Action): Promise<void> {
 		let error: string | undefined;
 		const view = this.host.view();
 		const { id, request, command } = action;
+		if (action.type === "checkpoint") return this.#receiveCheckpoint(socket, action, view);
 		const receipts = this.host.receipts;
 		if (action.type === "installation") {
 			if (id !== view.id || view.transitioning) return;
@@ -1782,6 +1841,7 @@ export class CompanionBridge {
 			!!decision ||
 			!!dialog ||
 			(view.managed === true && pending);
+		const cloneCheckpoint = this.#canCheckpoint(view) ? true : undefined;
 		let revision = this.#revision(view);
 		const journalRevision = this.#observeJournal(
 			view,
@@ -1801,6 +1861,7 @@ export class CompanionBridge {
 			revision,
 			branch,
 			journalRevision,
+			cloneCheckpoint,
 			controls: this.#controls,
 			policy: this.#policy,
 			id: view.id,
@@ -1829,6 +1890,7 @@ export class CompanionBridge {
 			previous?.id !== next.id ||
 			previous.revision !== next.revision ||
 			previous.journalRevision !== journalRevision ||
+			previous.cloneCheckpoint !== cloneCheckpoint ||
 			previous.controls !== next.controls ||
 			(previous.activity !== undefined && activity === undefined) ||
 			previous.policy !== next.policy ||
@@ -1855,6 +1917,7 @@ export class CompanionBridge {
 					revision: next.revision,
 					branch: next.branch,
 					journalRevision,
+					cloneCheckpoint,
 					receipts: this.host.receipts?.scope,
 					installation: true,
 					controls: activity ? { ...controls, activity } : controls,
@@ -3148,6 +3211,9 @@ function parseFields(value: Record<string, unknown>, id: string, request: string
 			return { type: "turnControl", id, request, revision, action: { op, target } };
 		if (op === "editTurn" || op === "rewind" || op === "forkTurn")
 			return { type: "turnControl", id, request, revision };
+	}
+	if (type === "checkpoint" && typeof revision === "string" && typeof value.branch === "string") {
+		return { type, id, request, revision, branch: value.branch };
 	}
 	if (type === "explorer" && typeof value.branch === "string" && typeof value.project === "string") {
 		const { query } = value;

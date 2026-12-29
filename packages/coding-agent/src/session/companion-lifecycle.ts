@@ -17,6 +17,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { peekFileEnds, peekFileSync } from "@oh-my-pi/pi-utils/peek-file";
 import { ConcatSink, readJsonl } from "@oh-my-pi/pi-utils/stream";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
+import { LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
 import { ownerBusy, ownershipRoot } from "./companion-ownership";
 import {
 	type FileEntry,
@@ -534,28 +535,80 @@ async function resolveTarget(ctx: SelectionContext, req: Extract<Request, { id: 
 	return target;
 }
 
-function copyArtifacts(from: string, to: string, readOnlySource = false): void {
+// Companion puts each upload batch in a flat local/upload-<mkdtemp suffix> directory.
+const UPLOAD_BATCH = /^upload-[A-Za-z0-9]{6}$/u;
+
+function journaledUploadPaths(history: readonly SessionEntry[]): ReadonlySet<string> {
+	const paths = new Set<string>();
+	for (const entry of history) {
+		const richText =
+			entry.type === "message" && entry.message.role === "user"
+				? entry.message.richText
+				: entry.type === "custom_message" && entry.attribution === "user" && isRecord(entry.details)
+					? entry.details.richText
+					: undefined;
+		if (!Array.isArray(richText)) continue;
+		for (const part of richText) {
+			if (!isRecord(part) || part.type !== "mention" || part.category !== "local" || typeof part.url !== "string") {
+				continue;
+			}
+			const match = /^local:\/\/([^/]+)\/([1-9]\d*-[^/\\]+)$/u.exec(part.url);
+			if (match && UPLOAD_BATCH.test(match[1])) {
+				paths.add(match[1]);
+				paths.add(path.join(match[1], match[2]));
+			}
+		}
+	}
+	return paths;
+}
+
+function requirePlainArtifact(file: string): fs.Stats {
+	const entry = fs.lstatSync(file);
+	if (
+		(!entry.isFile() && !entry.isDirectory()) ||
+		(entry.isFile() && entry.nlink !== 1) ||
+		fs.realpathSync(file) !== file
+	) {
+		throw new LifecycleRefused("The original session artifacts include a link or special file.");
+	}
+	return entry;
+}
+
+function verifySkippedArtifacts(dir: string): void {
+	for (const name of fs.readdirSync(dir)) {
+		const file = path.join(dir, name);
+		if (requirePlainArtifact(file).isDirectory()) verifySkippedArtifacts(file);
+	}
+}
+
+function copyArtifacts(from: string, to: string, history?: readonly SessionEntry[]): void {
 	const source = from.slice(0, -6);
 	const stat = fs.lstatSync(source, { throwIfNoEntry: false });
 	if (!stat) return;
 	if (!stat.isDirectory() || fs.realpathSync(source) !== source)
 		throw new Error("The session artifact directory changed");
+	const local = history ? path.join(source, LOCAL_ROOT_DIR) + path.sep : "";
+	const uploadPrefix = `${local}upload-`;
+	let committedUploads: ReadonlySet<string> | undefined;
 	fs.cpSync(source, to.slice(0, -6), {
 		recursive: true,
 		force: false,
 		errorOnExist: true,
 		verbatimSymlinks: true,
-		filter: readOnlySource
+		filter: history
 			? file => {
-					const entry = fs.lstatSync(file);
-					if (
-						(!entry.isFile() && !entry.isDirectory()) ||
-						(entry.isFile() && entry.nlink !== 1) ||
-						fs.realpathSync(file) !== file
-					) {
-						throw new LifecycleRefused("The original session artifacts include a link or special file.");
-					}
-					return true;
+					const entry = requirePlainArtifact(file);
+					if (!file.startsWith(uploadPrefix)) return true;
+					const relative = file.slice(local.length);
+					const separator = relative.indexOf(path.sep);
+					if (separator < 0 && !entry.isDirectory()) return true;
+					const batch = separator < 0 ? relative : relative.slice(0, separator);
+					if (!UPLOAD_BATCH.test(batch)) return true;
+					committedUploads ??= journaledUploadPaths(history);
+					if (committedUploads.has(relative)) return true;
+					// Skipping a batch must not bypass the read-only copy's link refusal.
+					if (entry.isDirectory()) verifySkippedArtifacts(file);
+					return false;
 				}
 			: undefined,
 	});
@@ -714,16 +767,17 @@ export async function prepareCompanionLaunch(
 			}
 			try {
 				requireRevision(source, req, file);
-				copyArtifacts(file, forkFile, readOnlySource);
-				requireRevision(source, req, file);
 				const manager = await SessionManager.forkFrom(file, ctx.cwd, ctx.bucket, storage, {
 					copyArtifacts: false,
 					sessionFile: forkFile,
 					sessionId: id,
 					suppressBreadcrumb: true,
 					repairInterruptedTail: true,
-					verifySource: () => {
+					resetScheduledPrompts: true,
+					verifySource: history => {
 						validateContext(ctx);
+						requireRevision(source, req, file);
+						copyArtifacts(file, forkFile, history);
 						requireRevision(source, req, file);
 					},
 				});

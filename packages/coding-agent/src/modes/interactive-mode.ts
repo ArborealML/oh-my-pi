@@ -6649,6 +6649,14 @@ export class InteractiveMode implements InteractiveModeContext {
 						sessionFile: sessionManager.getSessionFile() ?? undefined,
 						journalHead: sessionManager.getEntriesView().at(-1),
 						journalPending: session.isGeneratingTitle,
+						cloneCheckpoint:
+							session.isRunActive &&
+							!this.#isShuttingDown &&
+							!this.collabGuest &&
+							!session.isDisposed &&
+							!session.isAborting &&
+							!session.isCompacting &&
+							sessionManager.canVerifyLocalJournal(),
 						title: sessionManager.getSessionName() ?? "Untitled session",
 						project: sessionManager.getCwd(),
 						managed: managed?.(),

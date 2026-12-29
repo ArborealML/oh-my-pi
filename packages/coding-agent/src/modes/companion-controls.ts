@@ -64,6 +64,7 @@ export interface ControlState {
 	runningInput?: true;
 	runningAttachments?: true;
 	runningCompletion?: true;
+	runningModel?: true;
 	immediate?: true;
 	goal?: GoalControlState;
 	output?: CommandOutput;
@@ -350,16 +351,16 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 		options.terminalOnly?.() ??
 		(mode.editorAreaDialogOpen() || mode.shell.overlays.open() || mode.approvalOwnsComposer);
 
-	const verifyModelIdle = (current: Scope): void => {
+	const verifyModelSelection = (current: Scope): void => {
 		const { session } = current;
 		if (current.guest) throw new Error("Use the Collab host terminal to change this session.");
 		if (terminalOnly()) throw new Error("Finish the open dialog in the terminal first.");
 		if (
 			mode.isShuttingDown ||
-			mode.hasPendingSubmission() ||
+			mode.hasPendingSubmission({ unstartedOnly: true }) ||
 			session.isSessionTransitioning ||
-			running(current) ||
-			session.hasAdmittedSubmission ||
+			session.isAborting ||
+			(!session.isRunActive && (session.isStreaming || session.hasAdmittedSubmission)) ||
 			session.isCompacting ||
 			session.isBashRunning ||
 			session.isEvalRunning
@@ -442,6 +443,8 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 				runningInput: options.submitRunning && !current.guest ? true : undefined,
 				runningAttachments: runningAttachments && !current.guest ? true : undefined,
 				runningCompletion: options.submitRunning && !current.guest ? true : undefined,
+				// Like the terminal picker, configure the next dispatch, not the open provider stream.
+				runningModel: model && current.session.isRunActive ? true : undefined,
 				immediate: options.submitImmediate && !current.guest ? true : undefined,
 				goal: goal !== undefined ? goalDisplay(current, goal) : undefined,
 				images:
@@ -553,7 +556,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 		*models(): IterableIterator<[string, number]> {
 			if (disposed) throw new Error("The Companion link is closed.");
 			const current = currentScope();
-			verifyModelIdle(current);
+			verifyModelSelection(current);
 			const identifiers = new Map<string, number | undefined>();
 			for (const model of current.session.getAvailableModels()) {
 				if (model.provider.includes("/")) continue;
@@ -627,14 +630,14 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					return;
 				}
 				case "effort": {
-					verifyModelIdle(current);
+					verifyModelSelection(current);
 					const resolved = resolveThinkingArgument(session, action.target ?? "");
 					if ("error" in resolved) throw new Error(resolved.error);
 					session.setThinkingLevel(resolved.level);
 					return;
 				}
 				case "model": {
-					verifyModelIdle(current);
+					verifyModelSelection(current);
 					const target = action.target;
 					const separator = target?.indexOf("/") ?? -1;
 					if (!target || separator < 1 || separator === target.length - 1) {
@@ -659,7 +662,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 						preserveSelectorSuppression: true,
 						verifyModelAdmission: () => {
 							verifyScope();
-							verifyModelIdle(current);
+							verifyModelSelection(current);
 							if (!routedModelsAreEqual(find(), model)) {
 								throw new Error("That model is not available for this session.");
 							}

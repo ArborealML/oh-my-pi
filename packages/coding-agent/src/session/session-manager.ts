@@ -70,6 +70,11 @@ import {
 } from "./session-context";
 import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
+import {
+	readScheduledPrompts,
+	SCHEDULED_PROMPTS_CUSTOM_TYPE,
+	type ScheduledPromptsEntryData,
+} from "./scheduled-prompts";
 import { COMPANION_TURN_FAILURE } from "./transcript/companion-turn-failure";
 import {
 	type AssistantCacheStatistics,
@@ -4456,6 +4461,24 @@ export class SessionManager {
 		return !storage.defersSyncPublish && storage.existsSync(sessionFile);
 	}
 
+	/** In-memory preflight for read-only journal verification. No disk work on live state updates. */
+	canVerifyLocalJournal(): boolean {
+		const last = this.#entries.at(-1);
+		return (
+			!!this.#sessionFile &&
+			this.#expectedDiskSize !== null &&
+			this.#fileIsCurrent &&
+			!this.#released &&
+			!this.#rewriteRequired &&
+			!this.#diskFailure &&
+			!this.#sessionFileRelocating &&
+			!this.#atomicEntryBatch &&
+			this.#additionalDirectories.length === 0 &&
+			customSessionStorage(this.#storage) === undefined &&
+			(last ? sessionEntryLeafId(last) : null) === this.#index.leafId()
+		);
+	}
+
 	/**
 	 * Whether another live omp process owns this session, so this process's
 	 * next write would move it to a sibling (`"open-elsewhere"`) instead of
@@ -5700,8 +5723,10 @@ export class SessionManager {
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
+			/** Leave the source's pending scheduled prompts behind. */
+			resetScheduledPrompts?: boolean;
 			/** Verify a read-only source after reading its transcript but before publishing the copy. */
-			verifySource?: () => void;
+			verifySource?: (history: readonly SessionEntry[]) => void;
 			/** Id of the fork in place of a minted one (see {@link NewSessionOptions.sessionId}). */
 			sessionId?: string;
 		},
@@ -5727,6 +5752,16 @@ export class SessionManager {
 		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
 		const repairedUsage = normalizeLoadedUsage(history);
 		if (options?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(history);
+		// A later fork can keep any prefix of any branch. Empty each inherited
+		// snapshot in place so no such prefix can rearm work from the source.
+		let reset: ScheduledPromptsEntryData | undefined;
+		if (options?.resetScheduledPrompts) {
+			for (const entry of history) {
+				if (entry.type !== "custom" || entry.customType !== SCHEDULED_PROMPTS_CUSTOM_TYPE) continue;
+				reset ??= { nextId: readScheduledPrompts(history).nextId, prompts: [] };
+				entry.data = reset;
+			}
+		}
 		// The copy loads as the source does when nothing here changed what the source's lines hold:
 		// publish those lines instead of serializing the history again. A transfer re-persists its
 		// staged entries so their blobs land in this store.
@@ -5739,6 +5774,7 @@ export class SessionManager {
 			!migrated &&
 			loaded.malformedRecords === 0 &&
 			repairedUsage === 0 &&
+			!reset &&
 			!options?.resetInheritedCost &&
 			options?.trigger !== "transfer"
 		) {
@@ -5750,7 +5786,7 @@ export class SessionManager {
 				verbatimBody = undefined;
 			}
 		}
-		options?.verifySource?.();
+		options?.verifySource?.(history);
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,

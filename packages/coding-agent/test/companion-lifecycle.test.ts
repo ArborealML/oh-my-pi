@@ -1,14 +1,28 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { richTextToLlmText } from "@oh-my-pi/pi-coding-agent/atoms";
+import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-root";
+import { COMPANION_FILE_HEADING, persistCompanionFiles } from "@oh-my-pi/pi-coding-agent/modes/companion-files";
 import {
+	companionJournalRevision,
 	companionRestartExecutable,
+	prepareCompanionLaunch,
 	readCompanionStartPrompt,
 	verifyCompanionUpgrade,
 	waitForCompanionAdmission,
 	waitForCompanionStartAcceptance,
 } from "@oh-my-pi/pi-coding-agent/session/companion-lifecycle";
+import {
+	readScheduledPrompts,
+	SCHEDULED_PROMPTS_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { flattenRichText } from "@oh-my-pi/pi-wire";
+import { useTempAgentDir } from "./helpers/session-dirs-3";
 
 function input(...chunks: Uint8Array[]): ReadableStream<Uint8Array> {
 	return new ReadableStream({
@@ -113,6 +127,127 @@ describe.skipIf(!process.getuid)("approved start receipts", () => {
 		await expect(waitForCompanionAdmission(temp.path(), "new-session", { exited }, 0)).resolves.toEqual({
 			uncertain: true,
 		});
+	});
+});
+
+describe.skipIf(!process.getuid)("Companion copy isolation", () => {
+	const dirs = useTempAgentDir("omp-companion-clone-uploads-");
+
+	async function openSource() {
+		const root = getSessionsDir();
+		const owners = path.join(root, ".companion-owners");
+		fs.mkdirSync(owners, { recursive: true, mode: 0o700 });
+		const storage = new FileSessionStorage(root);
+		const ctx = {
+			omp: fs.realpathSync(process.execPath),
+			profile: dirs.dir,
+			profileName: undefined,
+			cwd: dirs.cwd,
+			root,
+			owners,
+			bucket: SessionManager.getDefaultSessionDir(dirs.cwd, undefined, storage),
+			context: [dirs.dir, dirs.cwd, root, owners]
+				.map(dir => {
+					const stat = fs.lstatSync(dir, { bigint: true });
+					return `${stat.dev}:${stat.ino}`;
+				})
+				.join(":"),
+		};
+		const { manager: source } = await prepareCompanionLaunch(ctx, { op: "new" }, storage);
+		return { ctx, storage, source };
+	}
+
+	it.each(["clone", "fork"] as const)("leaves scheduled work on the source of a Companion %s", async op => {
+		const { ctx, storage, source } = await openSource();
+		const id = source.getSessionId();
+		const prompt = { id: 1, text: "Original only", dueAt: 2000, createdAt: 1000 };
+		let closed = false;
+		try {
+			source.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, { nextId: 2, prompts: [prompt] });
+			const leaf = source.appendMessage({ role: "user", content: "Saved work", timestamp: 1200 });
+			const revision = (await companionJournalRevision(source))!;
+			if (op === "fork") {
+				await source.close();
+				closed = true;
+			}
+			const { manager } = await prepareCompanionLaunch(ctx, { op, id, revision }, storage);
+			try {
+				expect(readScheduledPrompts(manager.getEntriesView()).prompts).toEqual([]);
+				expect(readScheduledPrompts(manager.getBranch(leaf)).prompts).toEqual([]);
+				expect(readScheduledPrompts(source.getEntriesView()).prompts).toEqual([prompt]);
+			} finally {
+				await manager.close();
+			}
+		} finally {
+			if (!closed) await source.close();
+		}
+	});
+
+	it.each(["clone", "fork"] as const)("copies only journaled uploads in a Companion %s", async op => {
+		const { ctx, storage, source } = await openSource();
+		let closed = false;
+		try {
+			const committed = "journaled-upload-canary";
+			const removed = "removed-from-queue-canary";
+			const queued = "never-journaled-upload-canary";
+			const file = (name: string, text: string) => ({ name, data: Buffer.from(text).toString("base64") });
+			const batch = await persistCompanionFiles(
+				[file("café.txt", committed), file("removed.txt", removed)],
+				source,
+				name => name,
+			);
+			const pending = await persistCompanionFiles([file("pending.txt", queued)], source, name => name);
+			const [kept, dropped] = batch.references.filter(part => typeof part !== "string" && part.type === "mention");
+			const [waiting] = pending.references.filter(part => typeof part !== "string" && part.type === "mention");
+			if (!kept || !dropped || !waiting) throw new Error("Expected local upload references");
+			const relative = (url: string) => url.slice("local://".length);
+			const richText = flattenRichText([`${COMPANION_FILE_HEADING}\n`, kept]);
+			source.appendMessage({ role: "user", content: richTextToLlmText(richText), richText, timestamp: 1 });
+			const revision = (await companionJournalRevision(source))!;
+			const originalRoot = resolveLocalRoot(source);
+			const ordinary = "upload-tool-results/result.txt";
+			await Bun.write(path.join(originalRoot, ordinary), "ordinary local artifact");
+
+			const id = source.getSessionId();
+			if (op === "fork") {
+				await source.close();
+				closed = true;
+			}
+			const { manager: clone } = await prepareCompanionLaunch(ctx, { op, id, revision }, storage);
+			try {
+				const cloneRoot = resolveLocalRoot(clone);
+				expect(await Bun.file(path.join(cloneRoot, relative(kept.url))).text()).toBe(committed);
+				expect(await Bun.file(path.join(cloneRoot, ordinary)).text()).toBe("ordinary local artifact");
+				expect(await Bun.file(path.join(cloneRoot, relative(dropped.url))).exists()).toBe(false);
+				expect(fs.existsSync(path.join(cloneRoot, path.dirname(relative(waiting.url))))).toBe(false);
+				expect(await Bun.file(path.join(originalRoot, relative(dropped.url))).text()).toBe(removed);
+				expect(await Bun.file(path.join(originalRoot, relative(waiting.url))).text()).toBe(queued);
+				if (!closed) expect(await companionJournalRevision(source)).toBe(revision);
+			} finally {
+				await clone.close();
+			}
+		} finally {
+			if (!closed) await source.close();
+		}
+	});
+
+	it("still refuses a link inside a never-journaled upload batch", async () => {
+		const { ctx, storage, source } = await openSource();
+		try {
+			const pending = await persistCompanionFiles([{ name: "pending.txt", data: "cXVldWVk" }], source, name => name);
+			const [waiting] = pending.references.filter(part => typeof part !== "string" && part.type === "mention");
+			if (!waiting) throw new Error("Expected a local upload reference");
+			const uploaded = path.join(resolveLocalRoot(source), waiting.url.slice("local://".length));
+			fs.symlinkSync(uploaded, path.join(path.dirname(uploaded), "linked.txt"));
+			const revision = (await companionJournalRevision(source))!;
+			await expect(
+				prepareCompanionLaunch(ctx, { op: "clone", id: source.getSessionId(), revision }, storage).then(
+					({ manager }) => manager.close(),
+				),
+			).rejects.toThrow(/artifacts include a link or special file/i);
+		} finally {
+			await source.close();
+		}
 	});
 });
 
