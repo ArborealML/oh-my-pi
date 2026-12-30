@@ -5,7 +5,7 @@ import {
 	markQueuedMessageOrder,
 	type QueuedMessageQueue,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
@@ -147,7 +147,7 @@ export interface CompanionControls {
 	snapshot(): ControlState;
 	/** Local identity only: invalidate the wire revision when a run or its active user prompt changes. */
 	inputRun?(): object | undefined;
-	models?(): Iterable<readonly [id: string, contextWindow: number]>;
+	models?(catalog?: true): Iterable<readonly [id: string, contextWindow: number, airResident?: true]>;
 	agentChat?(target: string, verify: () => void): Promise<AgentChatTranscript | RemoteAgentChatTranscript>;
 	/** Host-only identity and journal access. Neither raw value is a wire field. */
 	todoBranch?(): readonly SessionEntry[] | undefined;
@@ -597,19 +597,31 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			};
 		},
 
-		*models(): IterableIterator<[string, number]> {
+		*models(catalog): IterableIterator<[string, number, true?]> {
 			if (disposed) throw new Error("The Companion link is closed.");
 			const current = currentScope();
 			verifyModelSelection(current);
 			const activeAir = residentAirModels(current);
-			const identifiers = new Map<string, number | undefined>();
+			const identifiers = new Map<string, Model | undefined>();
 			for (const model of current.session.getAvailableModels()) {
-				if (model.provider.includes("/") || (model.provider === "air" && !activeAir?.has(model.id))) continue;
+				if (model.provider.includes("/") || (!catalog && model.provider === "air" && !activeAir?.has(model.id)))
+					continue;
 				const id = formatModelString(model);
-				identifiers.set(id, identifiers.has(id) ? undefined : (model.contextWindow ?? 0));
+				identifiers.set(id, identifiers.has(id) ? undefined : model);
 			}
 			// Variants can share provider/id. Do not advertise a choice we cannot resolve exactly.
-			for (const [id, window] of identifiers) if (window !== undefined) yield [id, window];
+			for (const [id, model] of identifiers) {
+				if (!model) continue;
+				if (catalog && model.provider === "air") {
+					if (activeAir?.has(model.id)) yield [id, model.contextWindow ?? 0, true];
+				} else yield [id, model.contextWindow ?? 0];
+			}
+			// Add unloaded AIR models last so they cannot displace existing choices at the wire limit.
+			if (catalog) {
+				for (const [id, model] of identifiers) {
+					if (model?.provider === "air" && !activeAir?.has(model.id)) yield [id, model.contextWindow ?? 0];
+				}
+			}
 		},
 
 		async execute(action: ControlAction, verify?: () => void, signal?: AbortSignal): Promise<void | QueuePreview> {

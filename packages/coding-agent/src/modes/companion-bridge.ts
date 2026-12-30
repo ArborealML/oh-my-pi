@@ -306,7 +306,7 @@ type Action = { id: string; request: string; command?: string } & (
 				| { op: "shutdown" };
 	  }
 	| { type: "complete"; revision: string; text: string }
-	| { type: "models"; revision: string }
+	| { type: "models"; revision: string; catalog?: true }
 	| ImageChunkAction
 );
 
@@ -1268,13 +1268,15 @@ export class CompanionBridge {
 			if (!controls.models) throw new Error("Model selection is not available for this session.");
 			const items: string[] = [];
 			const windows: number[] = [];
-			for (const [item, window] of controls.models()) {
+			const airResident: string[] | undefined = command.catalog ? [] : undefined;
+			for (const [item, window, resident] of controls.models(command.catalog)) {
 				if (!this.#safeModelId(item)) continue;
 				items.push(item);
 				windows.push(Number.isSafeInteger(window) && window > 0 ? window : 0);
+				if (resident) airResident?.push(item);
 				if (items.length === MAX_MODELS) break;
 			}
-			this.#send(socket, { type: "completions", id: view.id, request: command.request, items, windows });
+			this.#send(socket, { type: "completions", id: view.id, request: command.request, items, windows, airResident });
 			return true;
 		}
 		if (command.type === "complete") {
@@ -4063,7 +4065,9 @@ function parseFields(
 					};
 		}
 	}
-	if (type === "models" && typeof revision === "string") return { type, id, request, revision };
+	if (type === "models" && typeof revision === "string") {
+		return { type, id, request, revision, catalog: value.catalog === true ? true : undefined };
+	}
 	if (typeof text === "string" && typeof revision === "string") {
 		if (type === "submit") return { type, id, request, text, revision, images: value.images, files: value.files };
 		if (type === "complete") return { type, id, request, text, revision };

@@ -127,7 +127,7 @@ type Frame =
 	| { type: "queuepreviewstream"; id: string; request: string; attachments: AttachmentOffer[] }
 	| { type: "queuepreviewchunk"; request: string; index: number; offset: number; data: string; error?: string }
 	| { type: "uploadack"; request: string; index: number; offset: number; error?: string }
-	| { type: "completions"; id: string; request: string; items: string[]; windows?: number[] }
+	| { type: "completions"; id: string; request: string; items: string[]; windows?: number[]; airResident?: string[] }
 	| {
 			type: "stream";
 			id: string;
@@ -1676,8 +1676,9 @@ it("publishes an idle turn page on request and publishes the new live state befo
 	}
 });
 
-it("returns only safe, bounded model identifiers on demand", async () => {
-	const expected = ["test/publisher/模型", ...Array.from({ length: 1023 }, (_, n) => `test/model-${n}`)];
+it("returns only safe, bounded model identifiers and includes residency only on opt-in", async () => {
+	const expected = ["air/warm", "test/publisher/模型", ...Array.from({ length: 1021 }, (_, n) => `test/model-${n}`)];
+	const windows = expected.map((_, index) => 32000 + index);
 	let secretId = "";
 	let modelRequests = 0;
 	const connection = link(
@@ -1687,14 +1688,17 @@ it("returns only safe, bounded model identifiers on demand", async () => {
 		{
 			controls: {
 				snapshot: () => ({ running: false, model: secretId, queue: [], agents: [] }),
-				*models(): IterableIterator<[string, number]> {
+				*models(catalog): IterableIterator<[string, number, true?]> {
 					modelRequests++;
-					yield [secretId, 1];
-					yield ["test/private-model", 2];
-					yield ["test/model?key=fixture", 3];
-					yield [`test/${"界".repeat(170)}`, 4];
-					for (const [index, id] of expected.entries()) yield [id, 32000 + index];
-					yield ["test/beyond-limit", 5];
+					yield [secretId, 1, true];
+					yield ["air/private-model", 2, true];
+					yield ["air/model?key=fixture", 3, true];
+					yield [`air/${"界".repeat(170)}`, 4, true];
+					yield ["air/warm", windows[0], true];
+					for (let index = 1; index < expected.length; index++) yield [expected[index], windows[index]];
+					if (catalog) yield ["air/cold", Number.NaN];
+					else yield ["test/last", 5];
+					yield ["air/beyond-limit", 6, true];
 				},
 				execute: async () => {
 					throw new Error("Model listing must not execute a control action.");
@@ -1704,20 +1708,23 @@ it("returns only safe, bounded model identifiers on demand", async () => {
 			mask: text => text.replaceAll("private-model", "[masked]"),
 		},
 	);
-	secretId = `test/${connection.token}`;
+	secretId = `air/${connection.token}`;
 	try {
 		const { state } = await connection.next("state");
 		expect(state.controls?.model).toBeUndefined();
 		expect(modelRequests).toBe(0);
-		connection.send({ type: "models", id: "first", revision: state.revision, request: "catalog" });
-		const roster = await connection.next("completions");
-		expect(roster).toEqual({
-			type: "completions",
-			id: "first",
-			request: "catalog",
-			items: expected,
-			windows: expected.map((_, index) => 32000 + index),
-		});
+		for (const catalog of [undefined, false, "true", true]) {
+			const request = `${typeof catalog}:${catalog}`;
+			connection.send({ type: "models", id: "first", revision: state.revision, request, catalog });
+			expect(await connection.next("completions")).toEqual({
+				type: "completions",
+				id: "first",
+				request,
+				items: [...expected, catalog === true ? "air/cold" : "test/last"],
+				windows: [...windows, catalog === true ? 0 : 5],
+				...(catalog === true ? { airResident: ["air/warm"] } : {}),
+			});
+		}
 	} finally {
 		connection.close();
 	}
@@ -1750,15 +1757,15 @@ it("allows next-turn selection only after a pending submission starts running", 
 		const id = idle.session.id;
 		connection.send({ type: "submit", id, revision: idle.revision, request: "submit", text: "Keep working" });
 		const { state: starting } = await connection.next("state", f => f.state.session.busy);
-		connection.send({ type: "models", id, revision: starting.revision, request: "early" });
+		connection.send({ type: "models", id, revision: starting.revision, request: "early", catalog: true });
 		expect((await connection.next("result", f => f.request === "early")).error).toMatch(/busy/i);
 
 		connection.session.busy = true;
 		state.running = true;
 		connection.bridge.changed();
 		const { state: active } = await connection.next("state", f => !!f.state.controls?.running);
-		connection.send({ type: "models", id, revision: active.revision, request: "list" });
-		expect((await connection.next("completions")).items).toEqual(["test/second"]);
+		connection.send({ type: "models", id, revision: active.revision, request: "list", catalog: true });
+		expect(await connection.next("completions")).toMatchObject({ items: ["test/second"], airResident: [] });
 		const select = async (revision: string, op: "model" | "effort", target: string) => {
 			connection.send({ type: "control", id, revision, request: op, action: { op, target } });
 			expect((await connection.next("result", f => f.request === op)).error).toBeUndefined();

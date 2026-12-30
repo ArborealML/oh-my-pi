@@ -199,7 +199,7 @@ it("keeps startup failures with the original session and workspace", () => {
 it("does not expose or change models from a Collab guest", async () => {
 	const { controls } = fixture({ guest: {} as CollabGuestLink });
 	expect(controls.snapshot().model).toBeUndefined();
-	expect(() => [...controls.models!()]).toThrow("Collab host");
+	expect(() => [...controls.models!(true)]).toThrow("Collab host");
 	await expect(controls.execute({ op: "model", target: "test/default" })).rejects.toThrow("Collab host");
 });
 
@@ -259,12 +259,18 @@ it("selects only an exact, unambiguous session model without changing the defaul
 	expect(session.messages).toEqual([]);
 });
 
-it("lists and admits only AIR choices reported active for this session", async () => {
+it("lists eligible unloaded AIR models on opt-in but requires fresh residency to select them", async () => {
 	const ordinary = testModel({ id: "ordinary" });
-	const { session, sessionManager } = harness.create({ model: ordinary });
 	const warm = testModel({ provider: "air", id: "warm" });
-	const other = testModel({ provider: "air", id: "other" });
-	spyOn(session, "getAvailableModels").mockReturnValue([ordinary, warm, other]);
+	const other = testModel({ provider: "air", id: "publisher/other", contextWindow: 32768 });
+	const restricted = testModel({ provider: "air", id: "restricted" });
+	const ambiguous = testModel({ provider: "air", id: "publisher/ambiguous" });
+	const variant = { ...ambiguous, baseUrl: "https://variant.invalid/v1" };
+	const { session, sessionManager } = harness.create({
+		model: ordinary,
+		settings: { enabledModels: ["test/ordinary", "air/warm", "air/publisher/*"] },
+	});
+	spyOn(session.modelRegistry, "getAvailable").mockReturnValue([ordinary, other, warm, restricted]);
 	spyOn(session.modelRegistry, "hasConfiguredAuth").mockReturnValue(true);
 	const eventBus = new EventBus();
 	const mode = { session, sessionManager, eventBus, hasPendingSubmission: () => false, compactionQueuedMessages: [] };
@@ -272,20 +278,28 @@ it("lists and admits only AIR choices reported active for this session", async (
 	controlsToDispose.push(controls);
 
 	const select = { op: "model", target: "air/warm" } as const;
-	const denied = { op: "model", target: "air/other" } as const;
-	expect([...controls.models!()]).toEqual([["test/ordinary", ordinary.contextWindow ?? 0]]);
+	const denied = { op: "model", target: "air/publisher/other" } as const;
+	const ordinaryRow = ["test/ordinary", ordinary.contextWindow ?? 0] as const;
+	const warmRow = ["air/warm", warm.contextWindow ?? 0] as const;
+	const otherRow = ["air/publisher/other", 32768] as const;
+	expect([...controls.models!()]).toEqual([ordinaryRow]);
+	expect([...controls.models!(true)]).toEqual([ordinaryRow, otherRow, warmRow]);
 	await expect(controls.execute(select)).rejects.toThrow("not available");
+	// enabledModels deduplicates IDs. Exercise a session that still offers two
+	// distinct routes with the same spelling at the controls boundary.
+	const routes = spyOn(session, "getAvailableModels").mockReturnValue([ordinary, other, warm, ambiguous, variant]);
+	expect([...controls.models!(true)]).toEqual([ordinaryRow, otherRow, warmRow]);
+	routes.mockRestore();
 
-	let active = new Set([warm.id]);
+	let active = new Set([warm.id, restricted.id]);
 	eventBus.on("air:resident-models:v1", data => {
 		const query = data as { sessionId: string; accept(ids: ReadonlySet<string>): void };
 		if (query.sessionId === sessionManager.getSessionId()) query.accept(active);
 	});
-	expect([...controls.models!()]).toEqual([
-		["test/ordinary", ordinary.contextWindow ?? 0],
-		["air/warm", warm.contextWindow ?? 0],
-	]);
+	expect([...controls.models!()]).toEqual([ordinaryRow, warmRow]);
+	expect([...controls.models!(true)]).toEqual([ordinaryRow, [...warmRow, true], otherRow]);
 	await expect(controls.execute(denied)).rejects.toThrow("not available");
+	await expect(controls.execute({ op: "model", target: "air/restricted" })).rejects.toThrow("not available");
 
 	const metadata = Promise.withResolvers<void>();
 	const probing = Promise.withResolvers<void>();
@@ -301,8 +315,9 @@ it("lists and admits only AIR choices reported active for this session", async (
 	metadata.resolve();
 	await expect(waiting).rejects.toThrow("not available");
 	expect(session.model).toBe(before);
+	expect([...controls.models!(true)]).toEqual([ordinaryRow, [...otherRow, true], warmRow]);
 	await controls.execute(denied);
-	expect(controls.snapshot().model).toBe("air/other");
+	expect(controls.snapshot().model).toBe("air/publisher/other");
 });
 
 it.each(["steer", "followUp"] as const)("refuses stale %s after preparing the text", async op => {
