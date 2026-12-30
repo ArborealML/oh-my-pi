@@ -111,6 +111,7 @@ import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { ExtensionAgentAccess } from "./agent-run";
+import type { ExtensionAgentToolAccess } from "./agent-tools";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compaction";
 import type { CustomMessagePayload } from "../../session/messages";
@@ -709,6 +710,8 @@ export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 export interface ExtensionAsyncJobAccess {
 	getSnapshot(): AsyncJobSnapshot | null;
 	cancel(id: string): boolean;
+	/** Tools bound to the real session and its conversation when the context is made. */
+	agentTools?(): ExtensionAgentToolAccess | undefined;
 	/** The session's job manager; without it `ctx.startAsyncJob` and `ctx.startAgent` are absent. */
 	manager?: AsyncJobManagerApi;
 	/** Agent registry, bus and output naming `ctx.startAgent` uses; without it `ctx.startAgent` is absent. */
@@ -779,8 +782,18 @@ export interface ExtensionAgentIncomingMessage {
 	broadcast?: true;
 }
 
+/** Native agent operations, scoped to this context's sender and todo list. */
+export interface ExtensionAgentTools {
+	/** Run a native todo operation; rejects when unavailable, invalid, or not committed. */
+	todo?(args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
+	/** Deliver an IRC message to an agent id or `agent://` address; rejects on delivery failure. */
+	send?(to: string, message: string, signal?: AbortSignal): Promise<string>;
+}
+
 /** What an agent's run started by {@link ExtensionContext.startAgent} receives. */
 export interface ExtensionAgentRunContext {
+	/** These operations end with the turn. Todos belong to this agent, including on later turns. */
+	agentTools?: ExtensionAgentTools;
 	/** Its registry id: `agent://<id>`, `history://<id>`, the roster. */
 	id: string;
 	/** Id of the `task` job that tracks its run. */
@@ -1110,6 +1123,8 @@ export interface ExtensionContext {
 	 * execution) in every session kind, so security gates may rely on `agent.kind`.
 	 */
 	agent: ExtensionAgentIdentity;
+	/** Native operations for this session's agent; unavailable to other agents sharing its runner. */
+	agentTools?: ExtensionAgentTools;
 	/**
 	 * Whether the current project/workspace is trusted. OMP performs no
 	 * project-trust gating — project-level settings and extensions load

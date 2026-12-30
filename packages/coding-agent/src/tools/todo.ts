@@ -803,13 +803,17 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 	readonly lenientArgValidation = true;
 
 	readonly loadMode = "discoverable";
-	constructor(private readonly session: ToolSession) {
+	constructor(
+		private readonly session:
+			| ToolSession
+			| Pick<ToolSession, "getSessionFile" | "getTodoPhases" | "setTodoPhases" | "applyTodoChange">,
+	) {
 		this.description = prompt.render(todoDescription);
 	}
 
 	async execute(
 		_toolCallId: string,
-		params: TodoParams,
+		params: unknown,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<TodoToolDetails>,
 		context?: AgentToolContext,

@@ -4,6 +4,7 @@
 
 ### Added
 
+- With the updated Antigravity extension, agents can send IRC messages and update their own Arbalest to-do lists.
 - Agents can send work, decisions, reviews, and questions to My Tasks in Arbalest and continue working until they need a reply.
 - Arbalest can show how long a work block took in live chats and subagent history when the messages have recorded times.
 - See active AIR models and live inference speeds in Arbalest with the updated AIR extension. Start a tuning or model acquisition chat with a specific non-AIR advisor. Each command, edit and write requires separate approval.

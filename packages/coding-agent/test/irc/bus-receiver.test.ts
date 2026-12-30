@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { IrcBus } from "../../src/irc/bus";
+import type { AgentLifecycleApi } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
+import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 
 describe("IrcBus receivers", () => {
 	function busWithRemoteAgent(): IrcBus {
@@ -43,6 +45,59 @@ describe("IrcBus receivers", () => {
 		expect(bus.take("Remote")).toBeUndefined();
 		expect(bus.lastMessageAt("@user", "Remote")).toBeUndefined();
 	});
+
+	it.each(["abort", "replacement"] as const)(
+		"refuses a send after sender %s while reviving a recipient",
+		async invalidation => {
+			const registry = new AgentRegistry();
+			const sender = { id: "Sender", displayName: "Sender", kind: "sub" as const, session: null };
+			const { generation } = registry.register(sender);
+			const recipient = registry.register({
+				id: "Recipient",
+				displayName: "Recipient",
+				kind: "sub",
+				status: "parked",
+				session: null,
+			});
+			const reviving = Promise.withResolvers<void>();
+			const revive = Promise.withResolvers<void>();
+			const received: string[] = [];
+			const live = {
+				deliverIrcMessage: async (message: { body: string }) => {
+					received.push(message.body);
+					return "injected";
+				},
+			} as unknown as AgentSessionHandle;
+			const lifecycle = {
+				manages: (candidate: unknown) => candidate === registry,
+				ensureLive: async () => {
+					reviving.resolve();
+					await revive.promise;
+					registry.attachSession(recipient.id, live, null, recipient);
+					return live;
+				},
+			} as unknown as AgentLifecycleApi;
+			const bus = new IrcBus(registry, lifecycle);
+			const controller = new AbortController();
+			const attempt = bus.send(
+				{ from: "Sender", to: "Recipient", body: "stale task", senderGeneration: generation },
+				controller.signal,
+			);
+			await reviving.promise;
+			if (invalidation === "abort") controller.abort(new Error("turn ended"));
+			else registry.register(sender);
+			revive.resolve();
+			if (invalidation === "abort") {
+				await expect(attempt).rejects.toThrow("turn ended");
+			} else {
+				await expect(attempt).resolves.toMatchObject({
+					outcome: "failed",
+					error: expect.stringContaining("no longer active"),
+				});
+			}
+			expect(received).toEqual([]);
+		},
+	);
 
 	it("falls back to session delivery once detached", async () => {
 		const bus = busWithRemoteAgent();

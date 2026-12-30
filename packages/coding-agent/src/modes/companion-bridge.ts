@@ -2653,7 +2653,8 @@ function snapshotTodos(
 	let rows = MAX_TODO_ROWS;
 	let bytes = TODO_BYTES;
 	let linkBytes = TODO_LINK_BYTES;
-	const count = phases.length + (providerPlan?.length ? 1 : 0);
+	// A provider plan only fills in when there are no native todos.
+	const count = phases.length || (providerPlan?.length ? 1 : 0);
 	for (let index = 0; index < count; index++) {
 		if (rows-- <= 0 || bytes <= 0) break;
 		const provider = index === phases.length;

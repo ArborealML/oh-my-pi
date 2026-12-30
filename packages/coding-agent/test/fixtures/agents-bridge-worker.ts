@@ -12,6 +12,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
+import { createSessionAgentToolAccess } from "../../src/extensibility/extensions/agent-tools";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
@@ -103,6 +104,8 @@ export interface AgentsProbe {
 	receive(id: string): Promise<void>;
 	/** Bodies the receiver of `id` took. */
 	received(id: string): Promise<string[]>;
+	/** Send a peer message as a local session's extension tooling would. */
+	sendAs(id: string, to: string, message: string): Promise<string>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -195,6 +198,24 @@ const probe: AgentsProbe = {
 		});
 	},
 	received: async id => receivedBodies.get(id) ?? [],
+	sendAs: async (id, to, message) => {
+		const session = local(id);
+		const registry = AgentRegistry.global();
+		const tools = createSessionAgentToolAccess(
+			{
+				settings: session.settings,
+				agentRegistry: registry,
+				getAgentId: () => id,
+				getSessionFile: () => session.sessionFile ?? null,
+				taskDepth: 1,
+			},
+			session,
+			registry.get(id)!.generation,
+			true,
+			() => false,
+		);
+		return tools.sessionTools!.send!(to, message, new AbortController().signal);
+	},
 	open: async (id, options) => {
 		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();

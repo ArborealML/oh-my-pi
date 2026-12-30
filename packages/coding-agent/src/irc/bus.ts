@@ -81,12 +81,16 @@ export interface UnansweredSend {
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & {
+	localOnly?: boolean;
+	/** Pin an extension send to the issuing registry generation across the worker link and recipient revival. */
+	senderGeneration?: number;
+};
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
-	send(msg: IrcSend): Promise<IrcDeliveryReceipt>;
+	send(msg: IrcSend, signal?: AbortSignal): Promise<IrcDeliveryReceipt>;
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
@@ -129,6 +133,7 @@ export type IrcReceiver = (message: IrcMessage) => void | Promise<void>;
 
 export class IrcBus implements IrcBusApi {
 	static #global: IrcBusApi | undefined;
+	static #byRegistry = new WeakMap<AgentRegistryApi, IrcBus>();
 
 	/** The installed bus; lazily a local {@link IrcBus} unless a worker installed a proxy. */
 	static global(): IrcBusApi {
@@ -136,6 +141,14 @@ export class IrcBus implements IrcBusApi {
 			IrcBus.#global = new IrcBus();
 		}
 		return IrcBus.#global;
+	}
+
+	/** Use the installed bus for the global registry (including workers), and isolate custom registries. */
+	static forRegistry(registry: AgentRegistryApi): IrcBusApi {
+		if (registry === AgentRegistry.global()) return IrcBus.global();
+		let bus = IrcBus.#byRegistry.get(registry);
+		if (!bus) IrcBus.#byRegistry.set(registry, (bus = new IrcBus(registry)));
+		return bus;
 	}
 
 	/** The process-global bus if one exists; never creates it (no bus means no message was ever held). */
@@ -200,12 +213,13 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
+	async send({ localOnly, senderGeneration, ...msg }: IrcSend, signal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+		signal?.throwIfAborted();
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
+		const receipt = await this.#deliver(message, { localOnly, senderGeneration }, signal);
 		if (receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -315,9 +329,24 @@ export class IrcBus implements IrcBusApi {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
+	#senderFailure(message: IrcMessage, generation: number): IrcDeliveryReceipt | undefined {
+		const sender = this.#registry.get(message.from);
+		if (sender?.generation === generation && (sender.status === "running" || sender.status === "idle")) return;
+		return { to: message.to, outcome: "failed", error: "The sending agent is no longer active." };
+	}
+
+	async #deliver(
+		message: IrcMessage,
+		options: Pick<IrcSend, "localOnly" | "senderGeneration">,
+		signal?: AbortSignal,
+	): Promise<IrcDeliveryReceipt> {
+		const { senderGeneration } = options;
+		if (senderGeneration !== undefined) {
+			const failure = this.#senderFailure(message, senderGeneration);
+			if (failure) return failure;
+		}
 		const ref = this.#registry.get(message.to);
-		const mesh = ref || options.localOnly ? undefined : agentMesh();
+		const mesh = ref || options.localOnly || this.#registry !== AgentRegistry.global() ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
 		if (mesh && peer && peer.pid !== process.pid) {
 			// Another omp instance (any project): the mesh forwards it, and the
@@ -370,6 +399,9 @@ export class IrcBus implements IrcBusApi {
 		const priorSession = ref.session;
 		let revived = false;
 		if (needsLifecycleGate) {
+			if (!lifecycleOwnsRegistry) {
+				return { to: message.to, outcome: "failed", error: `Agent "${message.to}" is not running.` };
+			}
 			try {
 				const liveSession = await lifecycle.ensureLive(message.to);
 				// Revival = we did not keep the same live instance (parked start, or
@@ -383,6 +415,15 @@ export class IrcBus implements IrcBusApi {
 					outcome: "failed",
 					error: error instanceof Error ? error.message : String(error),
 				};
+			}
+		}
+
+		// A revival may have waited while the sender was cancelled or replaced.
+		if (needsLifecycleGate) {
+			signal?.throwIfAborted();
+			if (senderGeneration !== undefined) {
+				const failure = this.#senderFailure(message, senderGeneration);
+				if (failure) return failure;
 			}
 		}
 

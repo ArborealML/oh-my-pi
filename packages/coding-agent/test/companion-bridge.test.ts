@@ -4146,8 +4146,9 @@ it("sends coalesced absolute text without private thinking and clears partial te
 
 it("moves provider activity, prose, and completed thoughts through live rows into one settled turn", async () => {
 	const realTodos: TodoPhase[] = [{ name: "OMP work", tasks: [{ content: "Lint", status: "pending" }] }];
+	let phases: TodoPhase[] = [];
 	const connection = link(async () => {}, {
-		todos: () => realTodos,
+		todos: () => phases,
 		mask: text => text.replaceAll("PRIVATE_WORD", "[masked]"),
 	});
 	try {
@@ -4215,7 +4216,6 @@ it("moves provider activity, prose, and completed thoughts through live rows int
 			{ role: "providerApproval", text: "", reasoningText: "[agy approval [masked]]" },
 		]);
 		expect(live.todos).toEqual([
-			...realTodos,
 			{ name: "Provider plan", tasks: [{ content: "Finish [masked]", status: "completed" }] },
 		]);
 
@@ -4231,6 +4231,9 @@ it("moves provider activity, prose, and completed thoughts through live rows int
 		]);
 		expect(settled.todos).toEqual(live.todos);
 
+		// Creating a native list supersedes the provider plan even before the next prompt.
+		phases = realTodos;
+		expect((await connection.next("state")).state.todos).toEqual(realTodos);
 		const user: AgentMessage = { role: "user", content: "Next turn", timestamp: 2 };
 		connection.session.messages.push(user);
 		connection.bridge.onSessionEvent({ type: "message_end", message: user });

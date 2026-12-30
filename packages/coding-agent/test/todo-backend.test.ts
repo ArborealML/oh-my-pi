@@ -24,8 +24,12 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgTodoBackend } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { TodoTool, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { cfgTodoBackend, cfgTodoEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import {
+	getLatestTodoPhasesFromEntries,
+	TodoTool,
+	USER_TODO_EDIT_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/tools/todo";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
@@ -196,6 +200,33 @@ describe("todo backend", () => {
 	}
 
 	const settled = (session: AgentSession) => session.extensionRunner?.todoBackendSettled();
+
+	it("durably commits extension todo operations only when the native backend and availability allow them", async () => {
+		const backend = tracker("tracker", true);
+		const { session } = await open([backend.extension], "tracker");
+		const operation = session.extensionRunner!.createContext().agentTools!.todo!;
+		await expect(operation({ op: "init", items: ["Keep this"] })).resolves.toContain("Keep this");
+
+		backend.refusal = "owner has not approved the work";
+		await expect(operation({ op: "done", task: "Keep this" })).rejects.toThrow(backend.refusal);
+
+		backend.refusal = undefined;
+		const entered = backend.entered();
+		const pendingApproval = Promise.withResolvers<void>();
+		backend.applyHold = pendingApproval.promise;
+		const change = operation({ op: "done", task: "Keep this" });
+		await entered;
+		cfgTodoEnabled.override(session.settings, false);
+		pendingApproval.resolve();
+		await expect(change).rejects.toThrow(/nothing was saved/i);
+		await expect(operation({ op: "view" })).rejects.toThrow(/todo is unavailable/i);
+
+		const phases: TodoPhase[] = [
+			{ name: expect.any(String), tasks: [{ content: "Keep this", status: "in_progress" }] },
+		];
+		expect(session.getTodoPhases()).toEqual(phases);
+		expect(getLatestTodoPhasesFromEntries(session.sessionManager.getBranch())).toEqual(phases);
+	});
 
 	it("gets the whole list after a todo call, an edit outside the tool and /new", async () => {
 		const backend = tracker();

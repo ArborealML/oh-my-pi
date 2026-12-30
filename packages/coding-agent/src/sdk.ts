@@ -156,6 +156,7 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
+import { createSessionAgentToolAccess } from "./extensibility/extensions/agent-tools";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import { formatExtensionLoadNotifications, trackStartupFailures } from "./extensibility/extensions/load-errors";
 import {
@@ -217,7 +218,6 @@ import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
-import { IrcBus } from "./irc/bus";
 import {
 	type AgentKind,
 	type AgentRef,
@@ -4437,10 +4437,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			{
 				getSnapshot: () => (hasSession ? session.getAsyncJobSnapshot() : null),
 				cancel: id => hasSession && session.cancelAsyncJob(id),
+				agentTools: () =>
+					hasSession && registeredAgentRef
+						? createSessionAgentToolAccess(
+								toolSession,
+								session,
+								registeredAgentRef.generation,
+								isSubagentSession,
+								() => extensionRunner.hasNativeTool("todo"),
+							)
+						: undefined,
 				manager: scopedAsyncJobManager,
 				agents: toolSession.agentOutputManager && {
 					registry: agentRegistry,
-					bus: () => IrcBus.global(),
 					// A custom registry is not the one the global lifecycle releases.
 					lifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
 					outputManager: toolSession.agentOutputManager,

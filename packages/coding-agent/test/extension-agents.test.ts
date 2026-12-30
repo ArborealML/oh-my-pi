@@ -17,6 +17,9 @@ import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/i
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { agentRunOf } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { CompanionAgentChat } from "@oh-my-pi/pi-coding-agent/modes/companion-bridge";
+import { createCompanionControls } from "@oh-my-pi/pi-coding-agent/modes/companion-controls";
+import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { handleRpcCancelSubagent, handleRpcSteerSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { sendOperatorMessage } from "@oh-my-pi/pi-coding-agent/registry/agent-chat";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
@@ -25,7 +28,7 @@ import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controll
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, extensionAgentPartial } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncResultEntry } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -38,6 +41,7 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { cfgTaskPeerMessaging } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -136,7 +140,11 @@ describe("ExtensionContext.startAgent", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	async function start(settings = Settings.isolated(), storage?: SessionStorage): Promise<void> {
+	async function start(
+		settings = Settings.isolated(),
+		storage?: SessionStorage,
+		options?: Partial<CreateAgentSessionOptions>,
+	): Promise<void> {
 		const authStorage = createInMemoryAuthStorage();
 		authStorages.push(authStorage);
 		let seen: ExtensionContext | undefined;
@@ -166,6 +174,7 @@ describe("ExtensionContext.startAgent", () => {
 			rules: [],
 			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
+			...options,
 		}));
 		await session!.extensionRunner!.emitBeforeAgentStart("hi", undefined, []);
 		ctx = seen!;
@@ -557,6 +566,155 @@ describe("ExtensionContext.startAgent", () => {
 		const late = await executeSend({ registry, senderId: "Main" }, { to: listener, message: "too late" });
 		expect(late.details?.receipts?.[0]?.outcome).toBe("failed");
 		expect(received.map(message => message.text)).not.toContain("too late");
+	});
+
+	it("sends only peer messages from the registered main agent and propagates delivery failures", async () => {
+		await start();
+		const received: ExtensionAgentIncomingMessage[] = [];
+		const { id } = await ctx.startAgent!(
+			{
+				name: "Listener",
+				onMessage: message => {
+					if (message.text === "refuse") throw new Error("receiver refused");
+					received.push(message);
+				},
+			},
+			gated().run,
+		);
+
+		const send = ctx.agentTools!.send!;
+		await expect(send(`agent://${id.toLowerCase()}?progress`, "working")).resolves.toContain(`Delivered to ${id}`);
+		await expect(send(id, "refuse")).rejects.toThrow("receiver refused");
+		await expect(send("agent://main", "self")).rejects.toThrow(/yourself/i);
+		await expect(send(`agent://${id}/model`, "another-model")).rejects.toThrow(/control or output path/);
+		await expect(send(id, "aborted", AbortSignal.abort(new Error("cancelled before send")))).rejects.toThrow(
+			"cancelled before send",
+		);
+		expect(received).toEqual([{ from: "Main", text: "working" }]);
+
+		await session!.dispose();
+		session = undefined;
+		await expect(send(id, "after disposal")).rejects.toThrow(/no longer active/);
+	});
+
+	it("binds a normal subagent to its own sender and enforces live peer settings", async () => {
+		const settings = Settings.isolated();
+		const registry = new AgentRegistry();
+		registry.register({ id: "Coordinator", displayName: "Coordinator", kind: "main", session: null });
+		AgentRegistry.global().register({ id: "Coordinator", displayName: "Unrelated", kind: "main", session: null });
+		const received: string[] = [];
+		const detach = IrcBus.forRegistry(registry).attachReceiver("Coordinator", message => {
+			received.push(`${message.from}: ${message.body}`);
+		});
+		const unrelated: string[] = [];
+		const detachUnrelated = IrcBus.global().attachReceiver("Coordinator", message => {
+			unrelated.push(message.body);
+		});
+		try {
+			await start(settings, undefined, {
+				agentRegistry: registry,
+				agentId: "Worker",
+				taskDepth: 1,
+				parentAgentId: "Coordinator",
+				parentTaskPrefix: "Worker",
+			});
+			const send = ctx.agentTools!.send!;
+			await expect(send("agent://parent", "done")).resolves.toContain("Delivered to Coordinator");
+			await expect(send("all", "not a broadcast")).rejects.toThrow(/only the main agent/i);
+			cfgTaskPeerMessaging.override(settings, false);
+			await expect(send("Coordinator", "disabled")).rejects.toThrow(/peer messaging is unavailable/i);
+			expect(received).toEqual(["Worker: done"]);
+			expect(unrelated).toEqual([]);
+		} finally {
+			detach();
+			detachUnrelated();
+		}
+	});
+
+	it("keeps external sends and native todos scoped to the live child turn and projects its own todos in Companion", async () => {
+		await start(Settings.isolated(), undefined, { toolNames: ["read", "todo"] });
+		await ctx.agentTools!.todo!({ op: "init", items: ["Parent work"] });
+
+		const received: ExtensionAgentIncomingMessage[] = [];
+		const { id: peer } = await ctx.startAgent!(
+			{ name: "Teammate", onMessage: message => void received.push(message) },
+			gated().run,
+		);
+		const first = Promise.withResolvers<ExtensionAgentRunContext>();
+		const finishFirst = Promise.withResolvers<string>();
+		const follow = Promise.withResolvers<string>();
+		const { id } = await ctx.startAgent!(
+			{
+				name: "External",
+				onFollowUp: async (_message, turn) => {
+					const result = await turn.agentTools!.todo!({ op: "done", task: "Child work" });
+					follow.resolve(result);
+					return "follow-up finished";
+				},
+			},
+			async turn => {
+				first.resolve(turn);
+				return finishFirst.promise;
+			},
+		);
+
+		const turn = await first.promise;
+		turn.append({
+			...assistant("Planning"),
+			providerActivity: [
+				{
+					id: "provider-plan",
+					before: 0,
+					name: "todo",
+					title: "Provider notes",
+					status: "completed",
+					detail: "",
+					tasks: [{ content: "Provider placeholder", status: "pending" }],
+				},
+			],
+		});
+		const todo = turn.agentTools!.todo!;
+		const send = turn.agentTools!.send!;
+		await expect(todo({ op: "init", items: ["Child work"] })).resolves.toContain("Child work");
+		await expect(todo({ op: "done", task: "Parent work" })).rejects.toThrow(/Parent work/);
+		await expect(send(peer, "from child")).resolves.toContain(`Delivered to ${peer}`);
+		await expect(send("agent://all", "not allowed")).rejects.toThrow(/only the main agent/i);
+		expect(received).toEqual([{ from: id, text: "from child" }]);
+
+		const { sessionManager } = session!;
+		const controls = createCompanionControls(
+			{ session, sessionManager, compactionQueuedMessages: [] } as unknown as InteractiveMode,
+			{ terminalOnly: () => false },
+		);
+		const file = AgentRegistry.global().get(id)!.sessionFile!;
+		const readCompanionTodos = async () => {
+			const target = controls.snapshot().agents.find(agent => agent.label === id)!;
+			const source = await controls.agentChat!(target.id, () => {});
+			if (!("messages" in source)) throw new Error("Expected the child's transcript.");
+			return new CompanionAgentChat().read({ version: "" }, source).details?.todos;
+		};
+		try {
+			await untilFileContains(file, "Child work");
+			expect(await readCompanionTodos()).toMatchObject([
+				{ tasks: [{ content: "Child work", status: "in_progress" }] },
+			]);
+			finishFirst.resolve("first finished");
+			await untilStatus(id, "idle");
+			await expect(send(peer, "old turn")).rejects.toThrow(/turn is no longer running/i);
+			await ctx.agentTools!.send!(id, "continue");
+			expect(await follow.promise).toContain("[X] Child work");
+			await untilStatus(id, "idle");
+			await expect(todo({ op: "append", items: ["stale write"] })).rejects.toThrow(/turn is no longer running/i);
+			expect(await readCompanionTodos()).toMatchObject([
+				{ tasks: [{ content: "Child work", status: "completed" }] },
+			]);
+			expect(session!.getTodoPhases()).toMatchObject([
+				{ tasks: [{ content: "Parent work", status: "in_progress" }] },
+			]);
+			expect(received).toEqual([{ from: id, text: "from child" }]);
+		} finally {
+			controls.dispose();
+		}
 	});
 
 	it("leaves nothing behind when the session's running-job limit refuses it", async () => {

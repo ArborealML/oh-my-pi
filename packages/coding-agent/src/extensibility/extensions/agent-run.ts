@@ -15,7 +15,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi, AsyncJobRun } from "../../async/job-manager";
-import type { IrcBusApi, IrcReceiver } from "../../irc/bus";
+import { sendAgentMessage } from "../../internal-urls/agent-protocol";
+import { IrcBus, type IrcReceiver } from "../../irc/bus";
 import { OPERATOR_SENDER_ID } from "../../irc/irc-types";
 import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
@@ -31,7 +32,11 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../../task/session-observer-registry";
 import type { AgentProgress } from "../../task/task-details";
+import { cfgTaskCrossInstance } from "../../task/settings";
+import type { TodoPhase } from "../../tools/details/todo";
 import { enforceInlineByteCap } from "../../tools/streaming-output";
+import { TodoTool, USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
+import { agentToolSignal, executeExtensionTodo, type ExtensionAgentToolAccess } from "./agent-tools";
 import {
 	capExtensionJobError,
 	type ExtensionJobHost,
@@ -50,8 +55,6 @@ import type {
 /** Session services `ctx.startAgent` needs beyond the job manager. */
 export interface ExtensionAgentAccess {
 	registry: AgentRegistryApi;
-	/** The process bus, looked up when an agent starts (a worker installs its proxy at bootstrap). */
-	bus: () => IrcBusApi;
 	/** Releases a killed agent with a tombstone; absent with a custom registry the global lifecycle does not manage. */
 	lifecycle: (() => AgentLifecycleApi) | undefined;
 	/** Names agents like `task` spawns, so ids and transcript files never collide. */
@@ -66,6 +69,7 @@ export interface ExtensionAgentHost extends ExtensionJobHost, ExtensionAgentAcce
 	/** The owner's session: its file places the transcript, its backend stores it, and it saves capped-result artifacts. */
 	sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionFile" | "getStorage">;
 	cwd: string;
+	toolAccess?: ExtensionAgentToolAccess;
 	/** Run `close` when the owner's session shuts down; returns the unregister. */
 	onTeardown(close: () => Promise<void>): () => void;
 }
@@ -95,14 +99,15 @@ export async function startExtensionAgent(
 	spec: ExtensionAgentSpec,
 	run: (agent: ExtensionAgentRunContext) => Promise<string>,
 ): Promise<ExtensionAgentStarted> {
-	const { registry, manager, ownerId } = host;
+	const { registry, manager, ownerId, toolAccess } = host;
+	toolAccess?.assertOwner();
 	const agent = (spec.agent && extensionJobText(spec.agent)) || "external";
 	const description = (spec.description && extensionJobText(spec.description)) || undefined;
 	const model = (spec.model && extensionJobText(spec.model)) || undefined;
 
+	const ownerSessionFile = host.sessionManager.getSessionFile();
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
 	const id = await host.outputManager.allocate(spec.name);
-	const ownerSessionFile = host.sessionManager.getSessionFile();
 	// Where a spawned subagent's transcript goes: the owner's session folder.
 	const sessionFile = ownerSessionFile ? path.join(ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
 	const storage = host.sessionManager.getStorage();
@@ -134,6 +139,12 @@ export async function startExtensionAgent(
 		await transcript.close().catch(() => {});
 		if (sessionFile) await storage.unlink(sessionFile).catch(() => {});
 	};
+	try {
+		toolAccess?.assertOwner();
+	} catch (error) {
+		await discardTranscript();
+		throw error;
+	}
 	const ref = registry.registerIfAvailable(
 		{
 			id,
@@ -324,10 +335,13 @@ export async function startExtensionAgent(
 		void close("aborted").then(() => lifecycleFrame("aborted"));
 	};
 
+	let todoPhases: TodoPhase[] = [];
+	let todo: TodoTool | undefined;
 	const cap = extensionJobResultCap(host);
 	/** Start a turn running `fn` as a `task` job; returns its job id. Throws (phase unchanged) at the job cap. */
 	const startTurn = (fn: (turn: ExtensionAgentRunContext) => Promise<string>, before?: () => void): string => {
 		let turnEnded = false;
+		let sendLifetime: AbortController | undefined;
 		let showingPartial = false;
 		const clearPartial = () => {
 			if (!showingPartial) return;
@@ -340,6 +354,7 @@ export async function startExtensionAgent(
 			ending ??= (async () => {
 				turnEnded = true;
 				phase = "settling";
+				sendLifetime?.abort(new Error("This agent turn is no longer running."));
 				clearPartial();
 				if (turnStartedAt !== undefined) activeMs += Date.now() - turnStartedAt;
 				turnStartedAt = undefined;
@@ -455,10 +470,66 @@ export async function startExtensionAgent(
 			before?.();
 			lifecycleFrame("started");
 			publishProgress();
+			const assertTurnLive = (callSignal?: AbortSignal): void => {
+				callSignal?.throwIfAborted();
+				signal.throwIfAborted();
+				toolAccess?.assertOwner();
+				if (
+					turnEnded ||
+					phase !== "running" ||
+					killed ||
+					sessionEnded ||
+					closedByExtension ||
+					ownRef()?.status !== "running"
+				) {
+					throw new Error("This agent turn is no longer running.");
+				}
+			};
 			const context: ExtensionAgentRunContext = {
 				id,
 				jobId,
 				signal,
+				agentTools: toolAccess && {
+					send: toolAccess.canSendAsChild()
+						? async (to, message, callSignal) => {
+								const assertLive = () => {
+									assertTurnLive(callSignal);
+									if (!toolAccess.canSendAsChild())
+										throw new Error("Peer messaging is unavailable in this session.");
+								};
+								assertLive();
+								return sendAgentMessage(
+									{
+										registry,
+										senderId: id,
+										senderGeneration: ref.generation,
+										sessionFileHint: sessionFile,
+										jobs: manager,
+										signal: agentToolSignal((sendLifetime ??= new AbortController()).signal, callSignal),
+										assertLive,
+									},
+									to,
+									message,
+									host.settings !== undefined && cfgTaskCrossInstance.get(host.settings),
+								);
+							}
+						: undefined,
+					todo: toolAccess.canUseChildTodo()
+						? async (args, callSignal) => {
+								assertTurnLive(callSignal);
+								if (!toolAccess.canUseChildTodo()) throw new Error("Todo is unavailable in this session.");
+								todo ??= new TodoTool({
+									getSessionFile: () => sessionFile,
+									getTodoPhases: () => todoPhases,
+									setTodoPhases: phases => {
+										transcript.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+										todoPhases = phases;
+									},
+								});
+								return executeExtensionTodo(todo, args, agentToolSignal(signal, callSignal));
+							}
+						: undefined,
+				},
 				isShutdown: () => isShutdownAbort(signal),
 				append: messages => {
 					const list: readonly ExtensionAgentMessage[] = Array.isArray(messages) ? messages : [messages];
@@ -579,7 +650,7 @@ export async function startExtensionAgent(
 
 	let firstJobId: string;
 	try {
-		detachReceiver = host.bus().attachReceiver(id, receive);
+		detachReceiver = IrcBus.forRegistry(registry).attachReceiver(id, receive);
 		// A kill that reaches only the registry (Agent Hub, `cancel`'s registration kill, a release) stops the agent.
 		unsubscribe = registry.onChange(event => {
 			if (event.ref.id !== id || event.ref.generation !== ref.generation) return;

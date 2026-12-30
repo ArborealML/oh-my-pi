@@ -27,8 +27,8 @@ import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import { IrcBus } from "../irc/bus";
-import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
+import { executeSend, type IrcSendHost, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
+import { parseInternalUrl } from "./parse";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
@@ -283,6 +283,42 @@ function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: s
 	return match && others.length === 0 ? match.id : named;
 }
 
+/** Send-only address resolution: this path cannot invoke `agent://` model or effort controls. */
+export async function sendAgentMessage(
+	host: IrcSendHost,
+	address: string,
+	message: string,
+	crossInstance: boolean,
+): Promise<string> {
+	const recipient = address.trim();
+	let to = recipient;
+	let progress = false;
+	let remote = false;
+	if (/^agent:\/\//i.test(recipient)) {
+		const url = parseInternalUrl(recipient);
+		const pid = crossInstance ? pidTarget(url) : undefined;
+		const path = url.rawPathname ?? url.pathname;
+		if (url.hash || (pid ? pid.segments.length > 0 : path !== "" && path !== "/")) {
+			throw new Error("An agent message requires an address without a control or output path.");
+		}
+		remote = pid !== undefined && !pid.local;
+		to = pid
+			? pid.local
+				? (pid.address.id ?? MAIN_AGENT_ID)
+				: formatPeerAddress(pid.address)
+			: url.rawHost || url.hostname;
+		progress = url.searchParams.has("progress");
+	} else if (/[/\\?#\0]/.test(recipient)) {
+		throw new Error("Use an agent id or an agent:// address.");
+	}
+	if (!remote) to = resolveRecipient(host.registry, host.senderId, to);
+	if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
+	const result = await executeSend(host, { to, message, progress, remote });
+	const text = result.content.find(item => item.type === "text")?.text ?? "Message delivery failed.";
+	if (result.isError) throw new Error(text);
+	return text;
+}
+
 /** Find the live caller or one of its own direct children; a reused id never grants ownership. */
 function controlTarget(
 	session: ToolSession,
@@ -454,23 +490,14 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start. An
-		// agent run elsewhere never gets one; its bus receiver takes the message.
-		const recipient = registry.get(to);
-		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
-				? undefined
-				: session.asyncJobManager?.getJob(to);
-		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
-			return {
-				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
-				details: { message: { op: "send", from: senderId, to } },
-			};
-		}
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
+			{
+				registry,
+				senderId,
+				sessionFileHint: session.getSessionFile?.(),
+				jobs: session.asyncJobManager,
+				signal: context?.signal,
+			},
 			{ to, message: content, progress, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;

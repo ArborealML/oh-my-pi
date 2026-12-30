@@ -1374,7 +1374,7 @@ async function readStoredAgentChat(
 	}
 	verify();
 	const { entries, header } = journal;
-	const snapshot = storedChatSnapshot(entries, phase(ref) !== "live");
+	const snapshot = storedChatSnapshot(entries, ref.runsElsewhere === true || phase(ref) !== "live");
 	if (settings) {
 		// A saved header can confirm a known workspace, never grant a new filesystem read.
 		// Rebuild on each journal revision: new messages may introduce named references.

@@ -339,6 +339,28 @@ describe("agent bridging across subagent workers", () => {
 		);
 	});
 
+	it("sends a worker agent's extension message with its own identity on main", async () => {
+		const { probe } = await startWorker();
+		await probe.open("Worker", { parentId: "Coordinator" });
+		AgentRegistry.global().register({
+			id: "Coordinator",
+			displayName: "Coordinator",
+			kind: "main",
+			session: null,
+		});
+		const received: string[] = [];
+		const detach = IrcBus.global().attachReceiver("Coordinator", message => {
+			received.push(`${message.from}: ${message.body}`);
+		});
+		try {
+			const delivery = await probe.sendAs("Worker", "agent://parent", "worker update");
+			expect(delivery).toContain("Delivered to Coordinator");
+			expect(received).toEqual(["Worker: worker update"]);
+		} finally {
+			detach();
+		}
+	}, 10_000);
+
 	it("routes messages for a session-less agent to a worker's bus receiver, and drops it with the worker", async () => {
 		const { worker, probe } = await startWorker();
 		AgentRegistry.global().register({

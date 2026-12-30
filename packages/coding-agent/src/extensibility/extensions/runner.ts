@@ -53,6 +53,7 @@ import {
 } from "../shared-events";
 import { readonlySkillCopy, type Skill } from "../skills";
 import { startExtensionAgent } from "./agent-run";
+import { agentToolSignal } from "./agent-tools";
 import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
@@ -86,6 +87,7 @@ import type {
 	Extension,
 	ExtensionActions,
 	ExtensionAgentIdentity,
+	ExtensionAgentTools,
 	ExtensionAsyncJobAccess,
 	ExtensionAnnotationsAPI,
 	ExtensionAnnotationsFactory,
@@ -621,6 +623,8 @@ interface TodoApplyRequest {
 	current(): TodoPhase[];
 	commit(): void;
 	closing(): boolean;
+	/** Whether a bridged operation still belongs to an available tool on this branch. */
+	isCurrent?(): boolean;
 	/** The selected todo backend id, or undefined for native. */
 	selected(): string | undefined;
 	signal?: AbortSignal;
@@ -1890,7 +1894,7 @@ export class ExtensionRunner {
 	async #askTodoBackend(
 		extension: Extension,
 		definition: TodoBackendDefinition,
-		{ backend, change, current, commit, closing, selected, signal }: TodoApplyRequest,
+		{ backend, change, current, commit, closing, isCurrent, selected, signal }: TodoApplyRequest,
 	): Promise<TodoApplyOutcome> {
 		const sessionId = this.sessionManager.getSessionId();
 		const timeoutMs = Math.min(TODO_APPLY_TIMEOUT_MS, extensionHandlerTimeoutMs);
@@ -1940,9 +1944,11 @@ export class ExtensionRunner {
 					? "The session changed"
 					: selected() !== backend || owner?.extension !== extension || owner.definition !== definition
 						? "The todo backend changed"
-						: !Bun.deepEquals(current(), change.previous)
-							? "The todo list changed"
-							: undefined;
+						: isCurrent?.() === false
+							? "The todo operation is no longer available on this branch"
+							: !Bun.deepEquals(current(), change.previous)
+								? "The todo list changed"
+								: undefined;
 		if (verdict?.kind === "accepted" && staleCause === undefined) {
 			this.#todoResyncs.delete(resync);
 			commit();
@@ -2189,6 +2195,15 @@ export class ExtensionRunner {
 		const getSkills = () => this.#skillsView();
 		const jobManager = this.#asyncJobs?.manager;
 		const agentAccess = this.#asyncJobs?.agents;
+		const tools = agent === this.agent ? this.#asyncJobs?.agentTools?.() : undefined;
+		let boundTools: ExtensionAgentTools | undefined;
+		const toolSignal = (signal?: AbortSignal): AbortSignal | undefined => {
+			const scope = this.#toolRegistrationScope.getStore();
+			return agentToolSignal(
+				agentToolSignal(delegation?.signal, scope && !scope.closed ? scope.signal : undefined),
+				signal,
+			);
+		};
 		// Jobs and agents belong to this runner's session agent, the only owner here with a delivery sink:
 		// an advisor-scoped `agent` would strand them where nothing waits, delivers, or cancels.
 		const jobHost = jobManager && {
@@ -2211,6 +2226,17 @@ export class ExtensionRunner {
 			modelRegistry: this.modelRegistry,
 			isProjectTrusted: () => true,
 			agent,
+			get agentTools() {
+				if (boundTools) return boundTools;
+				const operations = tools?.sessionTools;
+				const todo = operations?.todo;
+				const send = operations?.send;
+				if (!todo && !send) return undefined;
+				return (boundTools = {
+					todo: todo && ((args, signal) => todo(args, toolSignal(signal))),
+					send: send && ((to, message, signal) => send(to, message, toolSignal(signal))),
+				});
+			},
 			get model() {
 				return getModel();
 			},
@@ -2274,6 +2300,7 @@ export class ExtensionRunner {
 								{
 									...jobHost,
 									...agentAccess,
+									toolAccess: tools,
 									cwd: this.cwd,
 									onTeardown: close => {
 										this.#agentTeardowns.add(close);

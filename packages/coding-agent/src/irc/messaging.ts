@@ -1,4 +1,5 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
@@ -35,12 +36,24 @@ export function isSessionIrcEnabled(session: SessionIdentity & Pick<ToolSession,
 	return isIrcEnabled(session.settings, session.taskDepth ?? 0, isSubagentToolSession(session));
 }
 
+export interface IrcSendHost {
+	registry: AgentRegistryApi;
+	senderId: string;
+	senderGeneration?: number;
+	sessionFileHint?: string | null;
+	jobs?: Pick<AsyncJobManagerApi, "getJob">;
+	signal?: AbortSignal;
+	/** Recheck the sender's lifetime after discovery, before parking or handing a message to the bus. */
+	assertLive?(): void;
+}
+
 /** Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. */
 export async function executeSend(
-	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
+	deps: IrcSendHost,
 	params: { to: string; message: string; progress?: boolean; remote?: boolean },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { registry, senderId, sessionFileHint } = deps;
+	deps.signal?.throwIfAborted();
 	const to = params.to.trim();
 	const message = params.message;
 	if (!to) return coordinationErrorResult("A recipient is required.", { op: "send", from: senderId });
@@ -56,6 +69,24 @@ export async function executeSend(
 			"Only the main agent can broadcast. Message the one agent that can answer via `agent://<id>`.",
 			{ op: "send", from: senderId, to },
 		);
+	const bus = IrcBus.forRegistry(registry);
+	if (!isBroadcast && !params.remote && deps.jobs) {
+		// A spawn waiting for a slot (or still opening its session) takes held mail when it starts.
+		// External agents always use their receiver, including while they are finishing a turn.
+		const ref = registry.get(to);
+		if (!ref?.session && (!ref || (ref.status === "running" && !ref.runsElsewhere)) && !bus.hasReceiver(to)) {
+			const job = deps.jobs.getJob(to);
+			if (job?.agentId === to && job.status === "running") {
+				deps.signal?.throwIfAborted();
+				deps.assertLive?.();
+				bus.park({ from: senderId, to, body: message, ...(params.progress ? { progress: true } : {}) });
+				return {
+					content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
+					details: { op: "send", from: senderId, to },
+				};
+			}
+		}
+	}
 	// Restore parked recipients only when needed; never delay delivery to a live peer.
 	if (!isBroadcast && sessionFileHint && !params.remote) {
 		const recipient = registry.get(to);
@@ -66,17 +97,22 @@ export async function executeSend(
 	}
 
 	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];
-	const bus = IrcBus.global();
+	deps.signal?.throwIfAborted();
+	deps.assertLive?.();
 	const receipts = await Promise.all(
 		targets.map(target =>
-			bus.send({
-				from: senderId,
-				to: target,
-				body: message,
-				localOnly: !params.remote,
-				...(isBroadcast ? { broadcast: true } : {}),
-				...(params.progress ? { progress: true } : {}),
-			}),
+			bus.send(
+				{
+					from: senderId,
+					to: target,
+					body: message,
+					localOnly: !params.remote,
+					senderGeneration: deps.senderGeneration,
+					...(isBroadcast ? { broadcast: true } : {}),
+					...(params.progress ? { progress: true } : {}),
+				},
+				deps.signal,
+			),
 		),
 	);
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed");
@@ -98,8 +134,7 @@ export async function executeSend(
 	} else {
 		const receipt = receipts[0]!;
 		const recipient = registry.get(to);
-		const unavailable =
-			!recipient || recipient.status === "aborted" || (!recipient.session && !IrcBus.global().hasReceiver(to));
+		const unavailable = !recipient || recipient.status === "aborted" || (!recipient.session && !bus.hasReceiver(to));
 		text =
 			receipt.outcome === "failed"
 				? `Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()

@@ -14873,6 +14873,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		change: TodoBackendChange,
 		commit: () => void,
 		signal?: AbortSignal,
+		isCurrent?: () => boolean,
 	): TodoApplyOutcome | Promise<TodoApplyOutcome> {
 		const backend = this.#todoBackend();
 		if (backend === undefined || !this.#extensionRunner) {
@@ -14885,6 +14886,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			current: () => this.#todo.phases,
 			commit,
 			closing: () => this.#isDisposed,
+			isCurrent,
 			selected: () => this.#todoBackend(),
 			signal,
 		});
