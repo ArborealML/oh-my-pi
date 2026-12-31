@@ -5,7 +5,9 @@
 ### Added
 
 - Discuss pending tool approvals in Arbalest, inspect the review on the tool and manage standing instructions in Settings. Asking a question or saving an instruction does not approve the pending action.
+- The approval reviewer can inspect workspace scripts and their helpers without running them. Retry a timed-out review in Arbalest without granting permission.
 - Follow live Bash output in Arbalest and open a command from chat in the terminal panel.
+- See colors and bold text in live Bash output in Arbalest without exposing masked secrets.
 - Review an interactive command in My Tasks before you run it. The agent receives the exit status, not the terminal input or output.
 - Review and change the starting folder, model and reasoning effort when an agent proposes a new Arbalest session.
 - With the updated Antigravity extension, agents can send IRC messages and update their own Arbalest to-do lists.
@@ -60,6 +62,7 @@
 
 ### Fixed
 
+- Arbalest shows idle context reductions in the work log instead of as extension messages.
 - `/restart` from Arbalest or the terminal reopens the same managed session without a separate resume command.
 - Fixed split cloning in Arbalest incorrectly reporting a changed session when a read split a Unicode escape in saved history.
 - Clone a running conversation from the history saved when the terminal receives the request. Later tool results stay in the original conversation.

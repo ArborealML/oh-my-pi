@@ -5,7 +5,10 @@ import { isReasoningPlaceholder } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord, sanitizeText, stringProperty } from "@oh-my-pi/pi-utils";
 import { base64ImageDataFailureReason, parseImageMetadata, SUPPORTED_IMAGE_MIME_TYPES } from "@oh-my-pi/pi-utils/mime";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { bashPreviewStyle, renderBashPreviewStyle } from "../exec/bash-preview-style";
 import type { AgentSessionEvent } from "../session/agent-session-events";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../session/compaction/labels";
+import { compactionMarkerLabel } from "../session/compaction/transcript-label";
 import { OWNER_RESULT, type OwnerEvent, type OwnerFrame, type OwnerRequestRuntime } from "../session/owner-requests";
 import type { SessionEntry } from "../session/session-entries";
 import {
@@ -447,6 +450,7 @@ interface CommandPreview {
 	id: string;
 	command: string;
 	output: string;
+	styledOutput?: string;
 }
 
 type CommandExecutionEvent = Extract<
@@ -906,7 +910,17 @@ export class CompanionBridge {
 		if (!content?.some(part => part.type === "text")) return;
 		const text = this.#transcript.chatText(content, raw => this.#maskedCommandText(raw, true));
 		const output = truncateTailBytes(text, STREAM_BYTES).text;
-		if (output !== preview.output) calls.set(preview.id, { ...preview, output });
+		const details = event.partialResult?.details;
+		const style = isRecord(details) ? bashPreviewStyle(details) : undefined;
+		const styledOutput = style && renderBashPreviewStyle(style, text, output, raw => this.#maskedCommandText(raw));
+		if (output !== preview.output || styledOutput !== preview.styledOutput) {
+			calls.set(preview.id, {
+				id: preview.id,
+				command: preview.command,
+				output,
+				...(styledOutput === undefined ? {} : { styledOutput }),
+			});
+		}
 	}
 
 	#startPartial(): void {
@@ -2109,6 +2123,8 @@ export class CompanionBridge {
 				!remote.decision.review
 			)
 				throw new ApprovalPolicyError("This review is busy or no longer open.");
+			if (action.op === "retry" && !remote.decision.review.timedOut)
+				throw new ApprovalPolicyError("This review has already changed.");
 			const question = action.op === "ask" ? action.text.trim() : "";
 			if (action.op === "ask" && (!question || question.length > 2000 || mask(question) !== question))
 				throw new ApprovalPolicyError("Enter a question up to 2,000 characters without private values.");
@@ -3728,6 +3744,12 @@ class TranscriptProjection {
 					message.excludeFromContext
 				) {
 					yield { role: "assistantError", text: companionFailureText(message.details) };
+				} else if (
+					message.display &&
+					message.role === "custom" &&
+					message.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE
+				) {
+					yield { role: "compaction", text: this.#text(compactionMarkerLabel(message.details)) };
 				} else if (message.display) {
 					const legacy = legacyActivity(message);
 					if (legacy) {

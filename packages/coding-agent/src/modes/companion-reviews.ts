@@ -6,6 +6,7 @@ import type { ApprovalReview } from "./approval-review";
 
 export type ReviewPolicy = (revision?: string, edit?: ReviewEdit) => ReviewSettings;
 export type ReviewRequest =
+	| { op: "retry" }
 	| { op: "ask"; text: string }
 	| { op: "save"; revision: string; scope: ReviewScope; text: string }
 	| { op: "settings"; revision: string; edit?: ReviewEdit };
@@ -17,6 +18,7 @@ function scope(value: unknown): value is ReviewScope {
 export function parseReview(value: unknown): ReviewRequest | undefined {
 	if (!isRecord(value)) return;
 	const { op, revision, edit, text } = value;
+	if (op === "retry") return { op };
 	if (op === "ask" && typeof text === "string") return { op, text };
 	if (typeof revision !== "string") return;
 	if (op === "save" && typeof text === "string" && scope(value.scope))
@@ -44,6 +46,7 @@ export function projectReview(review: ApprovalReview, mask: (text: string) => st
 		source: mask(review.source),
 		reviewer: mask(review.reviewer),
 		recommendation: review.recommendation,
+		timedOut: review.timedOut,
 		inspected: review.inspected.map(mask),
 		instructions: review.instructions.map(mask),
 		suggestion: mask(review.suggestion),

@@ -6,7 +6,7 @@ import { CompanionAlerts } from "../src/modes/companion-alerts";
 import type { ApprovalReview } from "../src/modes/approval-review";
 import type { ReviewSettings } from "../src/modes/approval-policy";
 import type { ReviewPolicy } from "../src/modes/companion-reviews";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent, Message, ProviderActivity } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -17,6 +17,9 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { completionsModel, deltaStream } from "../../ai/test/helpers/tai8";
+import { AsyncJobManager } from "../src/async/job-manager";
+import { resetSettingsForTest, Settings } from "../src/config/settings";
+import { releaseShellSessions } from "../src/exec/bash-executor";
 import { CompanionAgentChat, CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
 import {
@@ -33,6 +36,7 @@ import type { CompanionTurns } from "../src/modes/companion-turns";
 import { type AttachmentOffer, UPLOAD_CHUNK } from "../src/modes/companion-uploads";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
+import { obfuscateToolResult } from "../src/secrets/message-transform";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { companionCheckpoint } from "../src/session/companion-checkpoint";
 import {
@@ -50,12 +54,13 @@ import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
 import { serializeTitleSlot } from "../src/session/session-title-slot";
 import { SHAKE_DELTA_TYPE } from "../src/session/shake-delta";
+import { BashTool } from "../src/tools/bash";
 import type { TodoPhase } from "../src/tools/details/todo";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../src/tools/todo";
 import { Shell, type OverlayProjection } from "../src/ui/shell/shell";
 import { initTheme } from "../src/ui/theme/service";
 import { EventBus } from "../src/utils/event-bus";
-import { messageTexts, useSessionHarness } from "./helpers/agent-session-8";
+import { messageTexts, toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 interface AirProgress {
@@ -95,7 +100,7 @@ interface StateFrame {
 		compactedAt?: number;
 		context?: { tokens: number; window: number };
 		stream: string;
-		commandPreview?: { id: string; command: string; output: string };
+		commandPreview?: { id: string; command: string; output: string; styledOutput?: string };
 		reasoning?: { id: string; text: string; summary: boolean; active: boolean }[];
 		providerRows?: StateFrame["state"]["messages"];
 		messages: {
@@ -286,6 +291,21 @@ function link(
 		session,
 		next,
 		received,
+		// A transcript update can carry the live preview in a full state instead of a delta.
+		async nextPreview(output: string) {
+			for (;;) {
+				for (const frame of frames) {
+					const preview =
+						frame.type === "state"
+							? frame.state.commandPreview
+							: frame.type === "stream"
+								? frame.commandPreview
+								: undefined;
+					if (preview?.output === output) return preview;
+				}
+				await arrived.promise;
+			}
+		},
 		transitionViewed: transitionViewed.promise,
 		send: (action: object) => peer!.send(JSON.stringify(action)),
 		update: (event: Extract<AssistantMessageEvent, { partial: AssistantMessage }>) => {
@@ -310,6 +330,7 @@ it("keeps reviewer discussion and reassessment separate from the one-shot decisi
 		action: "Build",
 		purpose: "Verify the change",
 		risk: "Unclear target",
+		timedOut: true,
 		command: "build PRIVATE",
 		source: "Antigravity",
 		reviewer: "demo/model",
@@ -354,8 +375,9 @@ it("keeps reviewer discussion and reassessment separate from the one-shot decisi
 					return {
 						...snapshot,
 						revision: settings.revision,
+						timedOut: false,
 						recommendation: "allow",
-						turns: [{ question, answer: "Only local files." }],
+						turns: question ? [{ question, answer: "Only local files." }] : [],
 						instructions: settings.rules.map(rule => rule.text),
 					};
 				},
@@ -364,11 +386,20 @@ it("keeps reviewer discussion and reassessment separate from the one-shot decisi
 		const shown = (await connection.next("state", f => !!f.state.decision)).state.decision!;
 		expect(shown.review?.command).not.toContain("PRIVATE");
 		const frame = { type: "review", id, decision: shown.id };
-		connection.send({ ...frame, request: "ask", action: { op: "ask", text: "Where does it write?" } });
+		expect(shown.review?.timedOut).toBe(true);
+		connection.send({ ...frame, request: "retry", action: { op: "retry" } });
 		await connection.next("state", f => f.state.decision?.review?.busy === true);
 		connection.send({ ...frame, type: "answer", request: "busy", choice: 1 });
 		expect((await connection.next("result", f => f.request === "busy")).error).toBeTruthy();
 		proceed.resolve();
+		expect((await connection.next("result", f => f.request === "retry")).error).toBeUndefined();
+		const retried = await connection.next("state", f => f.state.decision?.review?.timedOut === false);
+		expect(retried.state.decision?.review?.turns).toEqual([]);
+		expect(retried.state.decision?.review?.recommendation).toBe("allow");
+		expect(answers).toEqual([]);
+		connection.send({ ...frame, request: "stale", action: { op: "retry" } });
+		expect((await connection.next("result", f => f.request === "stale")).error).toBeTruthy();
+		connection.send({ ...frame, request: "ask", action: { op: "ask", text: "Where does it write?" } });
 		expect((await connection.next("result", f => f.request === "ask")).error).toBeUndefined();
 		const discussed = (await connection.next("state", f => !!f.state.decision?.review?.turns.length)).state.decision!;
 		expect(discussed.id).toBe(shown.id);
@@ -4464,6 +4495,93 @@ it("sends a masked Bash preview and keeps commands and results masked in the tra
 	}
 });
 
+it.each([false, true])(
+	"streams Bash color through the live preview (managed: %s)",
+	async managed => {
+		const temp = TempDir.createSync("omp-companion-bash-color-");
+		const manager = managed ? new AsyncJobManager({}) : undefined;
+		const obfuscator = new SecretObfuscator(
+			[{ type: "plain", content: "known-secret", mode: "replace", replacement: "[masked]" }],
+			"C".repeat(43),
+		);
+		const connection = link(async () => {}, {
+			maskOutput: (text, streaming) => outputMask(obfuscator, text, streaming),
+		});
+		const id = "colored-bash";
+		const command = [
+			"printf '\\033]0;untrusted title\\007\\033[1;38;2;8;127;254mhello\\033[8m\\n'",
+			"until test -f next; do sleep 0.02; done",
+			"printf 'world\\033[0m\\n'",
+			"until test -f reveal; do sleep 0.02; done",
+			"printf 'known-\\033[95msecret\\033[0m\\n'",
+			"until test -f finish; do sleep 0.02; done",
+		].join("; ");
+		resetSettingsForTest();
+		try {
+			await Settings.init({ inMemory: true, cwd: temp.path() });
+			const bash = new BashTool({
+				cwd: temp.path(),
+				getSessionId: () => temp.path(),
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				hasUI: false,
+				settings: Settings.isolated(),
+				timedPromotion: false,
+				asyncJobManager: manager,
+			});
+			const { session } = sideSessions.create({
+				tools: [bash as unknown as AgentTool],
+				mock: { responses: [toolCallResponse("bash", { command, timeout: 8 }, id), { content: ["done"] }] },
+				agent: {
+					transformToolResult: result =>
+						obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)),
+				},
+			});
+			const detach = session.subscribe(event => {
+				connection.session.messages = [...session.messages];
+				connection.bridge.onSessionEvent(event);
+			});
+			connection.session.busy = true;
+			await connection.next("state");
+			const pending = session.prompt("Show the colored command output.");
+			try {
+				const first = await connection.nextPreview("hello\n");
+				expect(first.styledOutput).toBe("\x1b[1;38;2;8;127;254mhello\n");
+
+				await Bun.write(temp.join("next"), "");
+				const next = await connection.nextPreview("hello\nworld\n");
+				expect(next.styledOutput).toBe("\x1b[1;38;2;8;127;254mhello\nworld\x1b[0m\n");
+				connection.reconnect();
+				expect((await connection.next("state")).state.commandPreview).toEqual(next);
+
+				await Bun.write(temp.join("reveal"), "");
+				const redacted = await connection.nextPreview("hello\nworld\n[masked]\n");
+				expect(redacted).not.toHaveProperty("styledOutput");
+				expect(JSON.stringify(redacted)).not.toContain("known-secret");
+				await Bun.write(temp.join("finish"), "");
+				await pending;
+
+				const result = session.messages.find(message => message.role === "toolResult" && message.toolCallId === id);
+				expect(JSON.stringify(result)).not.toMatch(/known-secret|styledOutput|\\u001b/);
+				expect(result).toMatchObject({
+					content: [{ type: "text", text: expect.stringContaining("world\n[masked]") }],
+				});
+			} finally {
+				await Promise.all(["next", "reveal", "finish"].map(file => Bun.write(temp.join(file), "")));
+				await pending;
+				detach();
+			}
+		} finally {
+			connection.close();
+			await manager?.dispose();
+			releaseShellSessions(temp.path());
+			resetSettingsForTest();
+			await temp.remove();
+		}
+	},
+	12_000,
+);
+
 it("keeps parallel Bash previews independent and clears them when leaving the branch", async () => {
 	const connection = link(async () => {});
 	try {
@@ -4933,6 +5051,7 @@ it("reports the latest persisted compaction on the active branch without replayi
 		expect(resumed.compactionNotice).toBeUndefined();
 		expect(resumed.messages.filter(row => row.role === "compaction")).toEqual([
 			{ role: "compaction", text: "Compacted · 110 tokens before" },
+			{ role: "compaction", text: "Shaken · 10 tokens freed" },
 		]);
 		expect((await select("summary")).compactedAt).toBe(0);
 		const root = await select("root");

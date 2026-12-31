@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import type { Context } from "@oh-my-pi/pi-ai";
+import type { Context, ToolCall } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -31,7 +31,7 @@ async function fixture(root: TempDir) {
 	const auth = createInMemoryAuthStorage();
 	const registry = new ModelRegistry(auth, undefined, { ignoreLocalModelConfig: true });
 	const requests: Array<{ prompt: Context; apiKey: unknown }> = [];
-	let reply = () => JSON.stringify(normalResponse);
+	let reply: () => string | ToolCall | undefined = () => JSON.stringify(normalResponse);
 	registry.registerProvider(PROVIDER, {
 		api: "approval-review-fixture-completion",
 		apiKey: KEY,
@@ -50,13 +50,20 @@ async function fixture(root: TempDir) {
 		streamSimple(model, prompt, options) {
 			requests.push({ prompt, apiKey: options?.apiKey });
 			const stream = new AssistantMessageEventStream();
-			const message = {
-				...createAssistantMessage(reply()),
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-			};
-			stream.push({ type: "done", reason: "stop", message });
+			const value = reply();
+			if (value === undefined) return stream;
+			const message = createAssistantMessage(typeof value === "string" ? value : "");
+			message.api = model.api;
+			message.provider = model.provider;
+			message.model = model.id;
+			if (typeof value !== "string") {
+				message.stopReason = "toolUse";
+				message.content = [value];
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: value, partial: message });
+			}
+			stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
 			return stream;
 		},
 	});
@@ -67,7 +74,7 @@ async function fixture(root: TempDir) {
 	return {
 		ctx,
 		requests,
-		setReply(next: () => string) {
+		setReply(next: typeof reply) {
 			reply = next;
 		},
 		save(edit: ReviewEdit) {
@@ -114,6 +121,77 @@ it("inspects selected package lifecycle scripts and their local script without e
 	expect(snapshot.inspected.join("\n")).toContain("Inspected build.sh");
 	expect(snapshot.recommendation).toBe("allow");
 	await expect(fs.stat(root.join("workspace", "build-marker"))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("lets the reviewer follow a script to a helper and inspect selected lines without running it", async () => {
+	await using root = await TempDir.create("review-read-");
+	using fx = await fixture(root);
+	fx.save({ op: "configure", model: "", investigate: true });
+	await fs.writeFile(root.join("workspace", "build.sh"), "sh tools.sh\n");
+	await fs.writeFile(root.join("workspace", "tools.sh"), "# unrelated\nprintf ready > marker\n");
+	fx.setReply(() =>
+		fx.requests.length === 1
+			? {
+					type: "toolCall",
+					id: "helper",
+					name: "read_file",
+					arguments: { path: "tools.sh", start_line: 2, end_line: 2 },
+				}
+			: JSON.stringify(normalResponse),
+	);
+	const { snapshot } = await fx.review("sh build.sh", { source: "Antigravity" });
+	expect(fx.requests[0].prompt.tools?.map(tool => tool.name)).toEqual(["read_file"]);
+	const result = fx.requests[1].prompt.messages.at(-1);
+	expect(result).toMatchObject({ role: "toolResult", toolCallId: "helper", isError: false });
+	expect(JSON.stringify(result)).toContain("printf ready > marker");
+	expect(JSON.stringify(result)).not.toContain("unrelated");
+	expect(snapshot.inspected).toContain("Inspected tools.sh lines 2–2 of 3");
+	expect(snapshot.recommendation).toBe("allow");
+	await expect(fs.stat(root.join("workspace", "marker"))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("keeps refused reads and invented tools from authorizing a command", async () => {
+	await using root = await TempDir.create("review-refusal-");
+	using fx = await fixture(root);
+	fx.save({ op: "configure", model: "", investigate: true });
+	await fs.writeFile(root.join("outside.sh"), "outside-sentinel");
+	await fs.writeFile(root.join("workspace", "local.sh"), "PASSWORD=protected-sentinel");
+	for (const path of ["../outside.sh", "local.sh", ".env", "missing.sh"]) {
+		const first = fx.requests.length + 1;
+		fx.setReply(() =>
+			fx.requests.length === first
+				? { type: "toolCall", id: "file", name: "read_file", arguments: { path } }
+				: JSON.stringify(normalResponse),
+		);
+		const { snapshot } = await fx.review("make");
+		expect(snapshot.recommendation).toBe("ask");
+		expect(fx.requests[first].prompt.messages.at(-1)).toMatchObject({ role: "toolResult", isError: true });
+		expect(JSON.stringify(fx.requests[first].prompt.messages)).not.toContain("sentinel");
+	}
+	fx.setReply(() => ({ type: "toolCall", id: "shell", name: "bash", arguments: { command: "echo test" } }));
+	expect((await fx.review("make")).snapshot.risk).toContain("unsupported tool");
+	fx.save({ op: "configure", model: "", investigate: false });
+	expect((await fx.review("make")).snapshot.recommendation).toBe("ask");
+	expect(fx.requests.at(-1)?.prompt.tools).toBeUndefined();
+});
+
+it("distinguishes a reviewer timeout from cancellation and starts a fresh advisory assessment", async () => {
+	await using root = await TempDir.create("review-timeout-");
+	using fx = await fixture(root);
+	fx.save({ op: "configure", model: "", investigate: false });
+	fx.setReply(() => undefined);
+	const session = await fx.review("make", { timeoutMs: 200 });
+	expect(session.snapshot.timedOut).toBe(true);
+	expect(session.snapshot.recommendation).toBe("ask");
+	expect(session.snapshot.risk).toContain("waiting for the reviewer");
+	fx.setReply(() => JSON.stringify(normalResponse));
+	const next = await session.discuss("", new AbortController().signal);
+	expect(next.timedOut).toBeUndefined();
+	expect(next.recommendation).toBe("allow");
+	expect(next.turns).toEqual([]);
+	const cancelled = await fx.review("make", { signal: AbortSignal.abort() });
+	expect(cancelled.snapshot.timedOut).toBeUndefined();
+	expect(cancelled.snapshot.risk).toContain("cancelled");
 });
 
 it("refuses script evidence through a link out of the workspace and cannot allow from that evidence", async () => {

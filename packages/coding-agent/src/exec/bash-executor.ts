@@ -39,6 +39,7 @@ import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
+import { type BashPreviewStyle, BashPreviewStyles, incompleteBashCsi } from "./bash-preview-style";
 import { loadDirenvEnv } from "./direnv";
 import {
 	hasShellJobTransport,
@@ -93,9 +94,10 @@ export interface BashExecutorOptions {
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
 	 * body the final result will carry so far) at the `onChunk` cadence. Use it
-	 * for live previews instead of re-buffering `onChunk` chunks.
+	 * for live previews instead of re-buffering `onChunk` chunks. The optional
+	 * style describes the same snapshot without changing the plain capture.
 	 */
-	onPreview?: (text: string) => void;
+	onPreview?: (text: string, style?: BashPreviewStyle) => void;
 	chunkThrottleMs?: number;
 	signal?: AbortSignal;
 	/** Session key suffix to isolate shell sessions per agent */
@@ -954,12 +956,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const graphics = new TerminalGraphicsDecoder();
 	const onChunk = usePty ? undefined : options?.onChunk;
 	const onPreview = usePty ? undefined : options?.onPreview;
+	let previewStyles: BashPreviewStyles | undefined;
 	const sink: OutputSink = new OutputSink({
 		onChunk:
 			onChunk || onPreview
 				? chunk => {
 						onChunk?.(chunk);
-						onPreview?.(sink.preview());
+						if (onPreview) {
+							const text = sink.preview();
+							onPreview(text, previewStyles?.snapshot(text));
+						}
 					}
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
@@ -976,16 +982,35 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	let acceptingChunks = true;
 	let graphicsFinished = false;
 	let decodedImages: ImageContent[] = [];
+	let pendingCsi = "";
+	const pushClean = (chunk: string) => {
+		let clean = pendingCsi ? pendingCsi + chunk : chunk;
+		pendingCsi = "";
+		const esc = onPreview ? clean.lastIndexOf("\x1b") : -1;
+		if (esc >= 0) {
+			previewStyles ??= new BashPreviewStyles(sink.preview());
+			// Mask text adjacent to an escape as one string, even when native output split the escape.
+			if (incompleteBashCsi(clean, esc)) {
+				pendingCsi = clean.slice(esc);
+				clean = clean.slice(0, esc);
+			}
+		}
+		if (!clean) return;
+		previewStyles?.push(clean);
+		sink.push(clean);
+	};
 	const enqueueChunk = (chunk: string) => {
 		if (!acceptingChunks) return;
 		const clean = graphics.push(chunk);
-		if (clean) sink.push(clean);
+		if (clean) pushClean(clean);
 	};
 	const dump = async (notice?: string): Promise<OutputSummary & { images?: ImageContent[] }> => {
 		if (!graphicsFinished) {
 			graphicsFinished = true;
 			const tail = graphics.finish();
-			if (tail) sink.push(tail);
+			// An unfinished control is not visible output.
+			pendingCsi = "";
+			if (tail) pushClean(tail);
 			decodedImages = await graphics.images();
 		}
 		const summary = await sink.dump(notice);
@@ -1312,6 +1337,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				// minimizer without feeding them back into that decoder.
 				const minimizedGraphics = new TerminalGraphicsDecoder();
 				const minimizedText = minimizedGraphics.push(minimized.text) + minimizedGraphics.finish();
+				previewStyles = undefined;
 				sink.replace(minimizedText);
 				const sep = minimizedText.endsWith("\n") ? "" : "\n";
 				// The label keeps its own line so the `[raw output: …]` line stays parseable.

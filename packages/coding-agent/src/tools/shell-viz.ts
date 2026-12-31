@@ -1,5 +1,5 @@
 import { RunTrace, ShellVisualization, type ShellVizOptions } from "@oh-my-pi/pi-natives";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import type {
 	ShellTrace,
 	ShellTraceHistoryEvent,
@@ -120,6 +120,13 @@ function nodeWithoutValues(node: ShellTraceNode): ShellTraceNode {
 /** A replay record without the values the run bound; undefined for a record that is only a value (an assignment). */
 function historyEventWithoutValues(event: ShellTraceHistoryEvent): ShellTraceHistoryEvent | undefined {
 	switch (event.kind) {
+		case "Output": {
+			// Replay is persisted as text. Strip controls before result masking so
+			// a color change cannot split a match inside an output record.
+			if (typeof event.text !== "string") return undefined;
+			const text = sanitizeText(event.text);
+			return text === event.text ? event : { ...event, text };
+		}
 		case "Assign":
 			return undefined;
 		case "CmdExpanded":

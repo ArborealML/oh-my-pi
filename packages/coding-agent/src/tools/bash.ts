@@ -59,6 +59,7 @@ import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
+import { type BashPreviewStyle, rememberBashPreviewStyle } from "../exec/bash-preview-style";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -140,6 +141,8 @@ import { SPOTLIGHT_FULL_OUTPUT_MAX_BYTES } from "../spotlight/types";
 import type { SpotlightDetails } from "./details/spotlight";
 
 const BASH_PATTERN_APPROVAL_VALUES = new Set(["allow", "deny", "prompt"]);
+
+type BashPreviewUpdate = (update: AgentToolResult<BashToolDetails>, style?: BashPreviewStyle) => void;
 
 /**
  * Shape a shell command line for an ACP-conformant `terminal/create` request.
@@ -1704,7 +1707,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		timeoutSec: number | undefined;
 		requestedTimeoutSec?: number;
 		notices?: readonly string[];
-		onUpdate?: AgentToolUpdateCallback<BashToolDetails>;
+		onUpdate?: BashPreviewUpdate;
 		/** Approval tier bounding the job's URL filesystem. */
 		approvalTier: ToolTier;
 		/** Session the call started in; its shell, even if the session changes before the job runs. */
@@ -1748,6 +1751,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Widgets consume raw native bytes; secret-bearing runs expose pipes only through the sanitized line adapter.
 		const pipeSources = sanitizeOutput ? undefined : new PipeTextSources(streams);
 		let latestText = "";
+		let latestStyle: BashPreviewStyle | undefined;
 		// When the command last wrote its own output: the jobs sheet follows whichever source flows.
 		let outputModified: number | undefined;
 		let latestProgressDetails: BashProgressDetails | undefined;
@@ -1797,10 +1801,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const reported = reportProgress(text, { ...details });
 					// `output` feeds job listings; the card already shows `text`.
 					const { output: _output, ...frame } = details;
-					options.onUpdate?.({
-						content: [{ type: "text", text }],
-						details: withLiveDetails(backgrounded ? frame : (latestProgressDetails ?? {})),
-					});
+					options.onUpdate?.(
+						{
+							content: [{ type: "text", text }],
+							details: withLiveDetails(backgrounded ? frame : (latestProgressDetails ?? {})),
+						},
+						backgrounded ? undefined : latestStyle,
+					);
 					await reported;
 				};
 				// `#execute` refused the call when this session has no notify channel.
@@ -1888,7 +1895,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							if (backgrounded) notifier?.poll();
 							else notifier?.skip();
 						},
-						onPreview: text => {
+						onPreview: (text, style) => {
+							latestStyle = options.onUpdate && !backgrounded ? style : undefined;
 							if (sanitizeOutput) outputTap.updateSnapshot(text);
 							void report(text, { output: text, async: { state: "running", jobId, type: "bash" } });
 						},
@@ -1910,6 +1918,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						},
 					}).finally(() => {
 						commandSignal.end();
+						latestStyle = undefined;
 						pids = NO_PIDS;
 						liveTrace = undefined;
 						journal.end();
@@ -2003,6 +2012,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			notices,
 			background: () => {
 				backgrounded = true;
+				latestStyle = undefined;
 			},
 			toolCommands: () => toolCommandRecorder.list(),
 		};
@@ -2028,7 +2038,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			input,
 			ran,
 			signal,
-			onUpdate && (update => onUpdate({ ...update, details: stamp(update.details) })),
+			onUpdate &&
+				((update, style) => {
+					const details = stamp(update.details);
+					rememberBashPreviewStyle(details, style);
+					onUpdate({ ...update, details });
+				}),
 			ctx,
 		);
 		return { ...result, details: stamp(result.details) };
@@ -2046,7 +2061,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}: BashToolInput,
 		ran: { cwd?: string; cdSeparator?: ";" },
 		signal?: AbortSignal,
-		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
+		onUpdate?: BashPreviewUpdate,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
 		let command = rawCommand;
@@ -2739,17 +2754,21 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
 		let preview = "";
+		let previewStyle: BashPreviewStyle | undefined;
 		let trace: ShellTrace | undefined;
 		const emitFrame = onUpdate
 			? () =>
-					onUpdate({
-						content: [{ type: "text", text: preview }],
-						details: {
-							...(trace ? { trace } : {}),
-							...toolCommandRecorder.details(),
-							...access.access(toolCommandRecorder.list()),
+					onUpdate(
+						{
+							content: [{ type: "text", text: preview }],
+							details: {
+								...(trace ? { trace } : {}),
+								...toolCommandRecorder.details(),
+								...access.access(toolCommandRecorder.list()),
+							},
 						},
-					})
+						previewStyle,
+					)
 			: undefined;
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await this.#runOnTerminal(interactiveUi, {
@@ -2813,8 +2832,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					sanitizeOutput,
 					// Stream the sink's own inline view rather than re-buffering chunks.
 					onPreview: emitFrame
-						? text => {
+						? (text, style) => {
 								preview = text;
+								previewStyle = style;
 								emitFrame();
 							}
 						: undefined,

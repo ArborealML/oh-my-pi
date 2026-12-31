@@ -13,6 +13,7 @@ import {
 	isPersistentShellCdCommand,
 	releaseShellSessions,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { renderBashPreviewStyle } from "@oh-my-pi/pi-coding-agent/exec/bash-preview-style";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
@@ -22,7 +23,7 @@ import {
 	persistedShellTrace,
 	readShellPresentation,
 } from "@oh-my-pi/pi-coding-agent/tools/shell-viz";
-import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, truncateTailBytes } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { saveImagesToTemp } from "@oh-my-pi/pi-coding-agent/utils/image-temp";
 import * as shellSnapshot from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
 import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-graphics";
@@ -291,6 +292,64 @@ describe("executeBash", () => {
 		const presentation = readShellPresentation(source, defaultShellVizPreferences(), JSON.parse(json));
 		expect(presentation.timeline.trimmed).toBe(true);
 		expect(presentation.executing).toBe(false);
+	});
+
+	it("strips a split truecolor escape before masking live and completed Bash output", async () => {
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(async (_options, onChunk) => {
+			onChunk?.(null, "sensitive-\x1b[38;2;10;");
+			onChunk?.(null, "20;30mfixture\x1b[0m\n");
+			return nativeResult({ exitCode: 0, cancelled: false });
+		});
+		const previews: { text: string; styled?: string }[] = [];
+		const result = await run("printf unused", {
+			chunkThrottleMs: 0,
+			sanitizeOutput: text => text.replace(/sensitive-(?:fixture)?/gu, "[redacted]"),
+			onPreview: (text, style) =>
+				previews.push({ text, styled: style && renderBashPreviewStyle(style, text, text, value => value) }),
+		});
+		expect(previews).toEqual([{ text: "[redacted]" }, { text: "[redacted]\n" }]);
+		expect(result.output).toBe("[redacted]\n");
+	});
+
+	it("does not forward a secret in color parameters that plain output cannot show", async () => {
+		const secret = "10;20;30";
+		const color = `\x1b[38;2;${secret}m`;
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(async (_options, onChunk) => {
+			onChunk?.(null, `${color}warning\x1b[0m\n`);
+			return nativeResult({ exitCode: 0, cancelled: false });
+		});
+		const previews: { text: string; styled?: string }[] = [];
+		await run("printf unused", {
+			onPreview: (text, style) => {
+				const styled =
+					style && renderBashPreviewStyle(style, text, text, value => value.replaceAll(secret, "[masked]"));
+				previews.push({ text, styled });
+			},
+		});
+		expect(previews).toEqual([{ text: "warning\n" }]);
+	});
+
+	it("keeps a clipped UTF-8 tail styled only while its source stays within the preview budget", async () => {
+		const text = `${"界".repeat(100)}\n`.repeat(140);
+		const color = "\x1b[38;2;10;20;30m";
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(async (_options, onChunk) => {
+			onChunk?.(null, color + text);
+			onChunk?.(null, "\x1b[34m".repeat(5_000) + "last line\n");
+			return nativeResult({ exitCode: 0, cancelled: false });
+		});
+		const previews: { text: string; styled?: string }[] = [];
+		await run("printf unused", {
+			chunkThrottleMs: 0,
+			onPreview: (plain, style) => {
+				const { text } = truncateTailBytes(plain, 32 * 1024);
+				previews.push({ text, styled: style && renderBashPreviewStyle(style, plain, text, value => value) });
+			},
+		});
+		const tail = truncateTailBytes(text, 32 * 1024).text;
+		expect(previews).toEqual([
+			{ text: tail, styled: color + tail },
+			{ text: truncateTailBytes(`${text}last line\n`, 32 * 1024).text },
+		]);
 	});
 
 	it("marks a run whose output stream stopped early incomplete, keeping its exit status", async () => {

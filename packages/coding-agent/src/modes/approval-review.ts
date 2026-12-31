@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { completeSimple } from "@oh-my-pi/pi-ai";
+import { type } from "@oh-my-pi/omptype";
+import { type AssistantMessage, completeSimple, type Context, type Tool } from "@oh-my-pi/pi-ai";
 import { isRecord, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { readSnapshot } from "../commit/selective/journal";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -44,6 +45,7 @@ export interface ApprovalReview {
 	source: string;
 	reviewer: string;
 	recommendation: "allow" | "deny" | "ask";
+	timedOut?: boolean;
 	inspected: string[];
 	instructions: string[];
 	suggestion: string;
@@ -59,15 +61,25 @@ export interface ReviewSession {
 	discuss(question: string, signal: AbortSignal): Promise<ApprovalReview>;
 }
 
-const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_ACTION_CHARS = 32_000;
 const MAX_CONTEXT_CHARS = 64_000;
 const MAX_QUESTION_CHARS = 2_000;
 const MAX_TURNS = 12;
 const MAX_FILES = 6;
 const MAX_MANIFEST_BYTES = 64_000;
-const MAX_SCRIPT_BYTES = 8_000;
-const MAX_EVIDENCE_CHARS = 20_000;
+const MAX_SCRIPT_BYTES = 64_000;
+const MAX_EVIDENCE_CHARS = 64_000;
+const REVIEW_READ: Tool = {
+	name: "read_file",
+	description:
+		"Inspect a relevant workspace script, source file or build definition without running it. Paths are relative to the workspace root. Specify inclusive line numbers for large files.",
+	parameters: type({
+		path: type("string > 0"),
+		"start_line?": type("number.integer >= 1"),
+		"end_line?": type("number.integer >= 1"),
+	}),
+};
 const REDACTED_TEXT = /\[(?:redacted(?:_[a-z_]+)?|masked)\]|\$\$SEC(?:\d+|_[a-z0-9_]+)\$\$/i;
 const CREDENTIAL_ASSIGNMENT =
 	/(\b(?:[a-z0-9_-]*(?:api[_-]?key|token|secret|password)|authorization)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\n])*"|'[^'\n]*'|[^\s"',;&]+)/gi;
@@ -105,7 +117,9 @@ const PACKAGE_RUNNERS = /^(?:npm|pnpm|yarn|bun)$/;
 const SCRIPT_INTERPRETERS = /^(?:sh|bash|zsh|node|bun|tsx|python|python3)$/;
 const SCRIPT_LOCATION_FLAGS = /^(?:--(?:prefix|cwd|dir|filter|workspace|workspaces|recursive)(?:=|$)|-[CFwr](?:.|$))/;
 const SCRIPT_NAME = /^[a-z0-9][a-z0-9_.:-]*$/i;
-const SCRIPT_FILE = /\.(?:sh|bash|zsh|[cm]?[jt]sx?|py)$/i;
+const SCRIPT_FILE = /\.(?:sh|bash|zsh|[cm]?[jt]sx?|py|ps1|cmd|bat|rb|pl|lua|fish)$/i;
+const BUILD_SOURCE =
+	/^(?:Makefile|GNUmakefile|Justfile|Dockerfile|CMakeLists\.txt|Cargo\.toml|pyproject\.toml|package\.json|.+\.(?:cmake|mk|gradle|rs|go|c|cc|cpp|cxx|h|hpp|java|kt|cs|zig|swift|bzl))$/i;
 
 function commandArgv(command: string): string[] | undefined {
 	if (!command.startsWith("[")) return;
@@ -204,6 +218,62 @@ async function readEvidence(root: string, file: string, maxBytes: number): Promi
 		throw new InspectionRefusal("file changed during inspection");
 	}
 	return snapshot.text;
+}
+
+/** A reviewer has no agent tools. Read only workspace code through the same checks as automatic inspection. */
+async function readForReview(
+	workspace: string,
+	args: Record<string, unknown>,
+	mask: (text: string) => string,
+	remaining: number,
+): Promise<Evidence> {
+	const { path: name, start_line: first = 1, end_line: last } = args;
+	if (
+		typeof name !== "string" ||
+		!name.trim() ||
+		name.length > 1024 ||
+		name.split(/[/\\]/).includes("..") ||
+		typeof first !== "number" ||
+		!Number.isSafeInteger(first) ||
+		first < 1 ||
+		(last !== undefined && (typeof last !== "number" || !Number.isSafeInteger(last) || last < first))
+	) {
+		return { label: "Could not inspect the requested path or line range." };
+	}
+	const root = await fs.realpath(workspace);
+	const file = path.resolve(workspace, name);
+	const relative = path.relative(inside(workspace, file) ? workspace : root, file);
+	if (!isEvidencePath(relative) || !inside(root, path.resolve(root, relative)) || mask(relative) !== relative) {
+		return { label: "Could not inspect a path outside the permitted workspace locations." };
+	}
+	try {
+		const base = path.basename(relative);
+		const extensionless = !path.extname(base) && !BUILD_SOURCE.test(base);
+		if (!extensionless && !SCRIPT_FILE.test(base) && !BUILD_SOURCE.test(base)) {
+			throw new InspectionRefusal("only scripts, source files and build definitions are available");
+		}
+		const ranged = first !== 1 || last !== undefined;
+		const source = (
+			await readEvidence(root, path.join(root, relative), ranged ? 1024 * 1024 : MAX_SCRIPT_BYTES)
+		).replaceAll("\r\n", "\n");
+		if (extensionless && !source.startsWith("#!")) throw new InspectionRefusal("not a script");
+		if (REDACTED_TEXT.test(source) || mask(source) !== source)
+			throw new InspectionRefusal("file contains protected text");
+		let text = source;
+		let label = `Inspected ${relative}`;
+		if (ranged) {
+			const lines = source.split("\n");
+			if (first > lines.length) throw new InspectionRefusal("start line is past the end of the file");
+			const end = Math.min(last ?? lines.length, lines.length);
+			text = lines.slice(first - 1, end).join("\n");
+			label += ` lines ${first}–${end} of ${lines.length}`;
+		}
+		if (text.length > remaining) throw new InspectionRefusal("requested text exceeds the remaining review limit");
+		return { label, text };
+	} catch (error) {
+		const reason = error instanceof InspectionRefusal ? error.message : "file could not be opened";
+		return { label: `Could not inspect ${relative}: ${reason}.` };
+	}
 }
 
 async function inspectScripts(
@@ -320,8 +390,7 @@ async function inspectScripts(
 			}
 			totalChars += value.length;
 			evidence.push({ label: `Inspected ${displayPath}`, text: value });
-			// Inspect literal scripts named by package scripts, not arbitrary file paths
-			// suggested by the model or any text that merely looks like a command in a file.
+			// Follow literal package commands automatically. Other reads require an explicit tool call.
 			if (nested) {
 				const chain = new Set(ancestors).add(key);
 				for (const script of nested) await inspect(script, directory, chain);
@@ -444,10 +513,10 @@ export async function reviewAction(ctx: InteractiveModeContext, input: ReviewInp
 			snapshot.instructions = rules.map(rule => `${rule.scope}: ${rule.text}`);
 			return rules;
 		};
-		const duration = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-		const timeout = AbortSignal.timeout(
-			Number.isFinite(duration) ? Math.max(0, Math.min(duration, 120_000)) : DEFAULT_TIMEOUT_MS,
-		);
+		const requested = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		const duration = Number.isFinite(requested) ? Math.max(0, Math.min(requested, 120_000)) : DEFAULT_TIMEOUT_MS;
+		const timeout = AbortSignal.timeout(duration);
+		let stage = "preparing the review";
 		const signals = [timeout];
 		if (input.signal) signals.push(input.signal);
 		if (discussionSignal) signals.push(discussionSignal);
@@ -506,6 +575,7 @@ export async function reviewAction(ctx: InteractiveModeContext, input: ReviewInp
 				return finish("The configured reviewer provider cannot review approvals. Select another reviewer model.");
 			}
 			snapshot.reviewer = mask(`${model.provider}/${model.id}`);
+			stage = "inspecting workspace scripts";
 			const evidence = settings.investigate
 				? await untilAborted(signal, () => inspectScripts(workspace, workingDir, command, mask, signal))
 				: [];
@@ -514,20 +584,28 @@ export async function reviewAction(ctx: InteractiveModeContext, input: ReviewInp
 					? item.label
 					: `${item.label}: ${item.text.slice(0, 360)}${item.text.length > 360 ? "…" : ""}`,
 			);
+			stage = "connecting to the reviewer";
 			const apiKey = await untilAborted(signal, () => registry.getApiKey(model, sessionId, { signal }));
 			if (apiKey === undefined)
 				return finish("The reviewer model could not authenticate. No recommendation was made.");
-			const beforeInference = approvalPolicy(ctx);
-			if (
-				beforeInference.revision !== settings.revision ||
-				path.resolve(ctx.sessionManager.getCwd()) !== workspace ||
-				ctx.session.sessionId !== sessionId
-			) {
-				applySettings(beforeInference);
-				return finish(
-					"The workspace, chat, or standing instructions changed during review. Ask the reviewer to reassess.",
-				);
+			if (apiKey && evidence.some(item => item.text?.includes(apiKey))) {
+				return finish("A workspace file contains protected text.");
 			}
+			const stale = () => {
+				signal.throwIfAborted();
+				const current = approvalPolicy(ctx);
+				if (
+					current.revision === settings.revision &&
+					path.resolve(ctx.sessionManager.getCwd()) === workspace &&
+					ctx.session.sessionId === sessionId &&
+					generation === startGeneration
+				)
+					return false;
+				applySettings(current);
+				return true;
+			};
+			const changed =
+				"The workspace, chat, or standing instructions changed during review. Ask the reviewer to reassess.";
 			const effort = override ? overrideEffort : parseThinkingLevel(input.effort);
 			const prompt = JSON.stringify({
 				source: input.source,
@@ -540,34 +618,61 @@ export async function reviewAction(ctx: InteractiveModeContext, input: ReviewInp
 				evidence,
 				...(question ? { earlierDiscussion: priorTurns, question: maskedQuestion } : {}),
 			});
-			const response = await untilAborted(signal, () =>
-				completeSimple(
-					model,
-					{
-						systemPrompt: question ? [approvalSystemPrompt, approvalDiscussionPrompt] : [approvalSystemPrompt],
-						messages: [{ role: "user", timestamp: Date.now(), content: prompt }],
-					},
-					{
-						apiKey,
-						sessionId,
-						signal,
-						maxTokens: 1_024,
-						reasoning: toReasoningEffort(effort),
-						disableReasoning: shouldDisableReasoning(effort),
-					},
-				),
-			);
-			signal.throwIfAborted();
-			const currentSettings = approvalPolicy(ctx);
-			if (
-				currentSettings.revision !== settings.revision ||
-				path.resolve(ctx.sessionManager.getCwd()) !== workspace ||
-				ctx.session.sessionId !== sessionId
-			) {
-				applySettings(currentSettings);
-				return finish(
-					"The workspace, chat, or standing instructions changed during review. Ask the reviewer to reassess.",
+			const messages: Context["messages"] = [{ role: "user", timestamp: Date.now(), content: prompt }];
+			const systemPrompt = question ? [approvalSystemPrompt, approvalDiscussionPrompt] : [approvalSystemPrompt];
+			let remaining = MAX_EVIDENCE_CHARS - evidence.reduce((sum, item) => sum + (item.text?.length ?? 0), 0);
+			const calls = new Set<string>();
+			let response: AssistantMessage;
+			while (true) {
+				if (stale()) return finish(changed);
+				stage = calls.size ? "waiting for the reviewer after file inspection" : "waiting for the reviewer";
+				response = await untilAborted(signal, () =>
+					completeSimple(
+						model,
+						{
+							systemPrompt,
+							messages: messages.slice(),
+							...(settings.investigate ? { tools: [REVIEW_READ] } : {}),
+						},
+						{
+							apiKey,
+							sessionId,
+							signal,
+							maxTokens: 1_024,
+							reasoning: toReasoningEffort(effort),
+							disableReasoning: shouldDisableReasoning(effort),
+						},
+					),
 				);
+				if (stale()) return finish(changed);
+				if (response.stopReason !== "toolUse") break;
+				const reads = response.content.filter(part => part.type === "toolCall");
+				if (!settings.investigate || !reads.length || calls.size + reads.length > MAX_FILES) {
+					return finish("The requested inspection is disabled or exceeds the review limit.");
+				}
+				messages.push(response);
+				for (const call of reads) {
+					if (call.name !== REVIEW_READ.name || !call.id || calls.has(call.id) || !isRecord(call.arguments)) {
+						return finish("The reviewer requested an invalid or unsupported tool. No action was run.");
+					}
+					calls.add(call.id);
+					stage = "reading a workspace file";
+					const item = await untilAborted(signal, () => readForReview(workspace, call.arguments, mask, remaining));
+					if (item.text !== undefined && apiKey && item.text.includes(apiKey)) {
+						return finish("The requested file contains protected text.");
+					}
+					evidence.push(item);
+					snapshot.inspected.push(item.label);
+					remaining -= item.text?.length ?? 0;
+					messages.push({
+						role: "toolResult",
+						toolName: call.name,
+						toolCallId: call.id,
+						timestamp: Date.now(),
+						content: [{ type: "text", text: JSON.stringify(item) }],
+						isError: item.text === undefined,
+					});
+				}
 			}
 			if (
 				response.stopReason !== "stop" ||
@@ -591,7 +696,12 @@ export async function reviewAction(ctx: InteractiveModeContext, input: ReviewInp
 			return finish(result.risk, result.answer);
 		} catch {
 			// Backend error text can contain credentials or request details. Never project it.
-			if (timeout.aborted) return finish("The reviewer timed out. No recommendation was made.");
+			if (timeout.aborted && signal.reason === timeout.reason) {
+				snapshot.timedOut = true;
+				snapshot.action = "Review timed out";
+				snapshot.purpose = "";
+				return finish(`Timed out after ${duration / 1000} seconds ${stage}. No recommendation was made.`);
+			}
 			if (signal.aborted) return finish("The review was cancelled. No recommendation was made.");
 			return finish("The reviewer could not complete the assessment. No recommendation was made.");
 		}
