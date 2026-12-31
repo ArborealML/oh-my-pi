@@ -264,6 +264,7 @@ interface CompanionHost {
 	restart?(): void;
 	turns?: CompanionTurns;
 	complete?(text: string, signal: AbortSignal): Promise<string[]>;
+	sleep?(verify: () => void, receipt: (journalRevision: string) => boolean): Promise<void>;
 	view(): SessionView;
 	todos?(): readonly TodoPhase[];
 	commands(): Iterable<string>;
@@ -282,6 +283,7 @@ type Action = { id: string; request: string; command?: string } & (
 	| { type: "receipt"; command: string }
 	| { type: "history"; branch: string; before: Cursor }
 	| { type: "checkpoint"; revision: string; branch: string }
+	| { type: "sleep"; revision: string; branch: string }
 	| { type: "explorer"; branch: string; project: string; path?: string; record?: string }
 	| { type: "agentchat"; target?: string; query?: AgentChatQuery }
 	| { type: "turns"; revision: string; before?: string }
@@ -422,6 +424,8 @@ interface SentView {
 	branch: string;
 	journalRevision?: string;
 	cloneCheckpoint?: true;
+	sleepCapable?: true;
+	starting?: true;
 	history: History;
 	controls?: ControlState;
 	policy?: CompanionAlertPolicy;
@@ -476,6 +480,9 @@ export class CompanionBridge {
 	#closed = false;
 	#submitting = false;
 	#controlling = false;
+	#agentMessages = 0;
+	#sleepPending = false;
+	#sleepAccepted = false;
 	#goalRequest?: { controller: AbortController; sessionId: string; branch: string };
 	#turnLeaf: string | null | undefined;
 	#controls?: ControlState;
@@ -483,6 +490,7 @@ export class CompanionBridge {
 	#unsubscribeAirProgress?: () => void;
 	#queuePreview?: { sessionId: string; revision: string; targets: readonly string[] };
 	readonly #uploads = new Map<string, UploadBatch>();
+	#finishingUploads = 0;
 	readonly #uploadPreviews = new Map<string, QueueUploadPreview>();
 	#inputRun?: object;
 	#output?: {
@@ -1226,6 +1234,7 @@ export class CompanionBridge {
 	#hasPendingManagedWork(controls: ControlState | undefined): boolean {
 		return (
 			this.#controlling ||
+			this.#agentMessages > 0 ||
 			!!this.#goalRequest ||
 			!!controls?.running ||
 			!!controls?.queue.length ||
@@ -1539,6 +1548,7 @@ export class CompanionBridge {
 		// An agent message can await the entire turn. Stop must remain available.
 		const exclusive = action.op !== "message" && action.op !== "inspect";
 		this.#controlling = exclusive;
+		if (action.op === "message") this.#agentMessages++;
 		const generation = ++this.#generation;
 		this.changed();
 		try {
@@ -1586,6 +1596,7 @@ export class CompanionBridge {
 			}
 		} finally {
 			if (exclusive) this.#controlling = false;
+			if (action.op === "message") this.#agentMessages--;
 		}
 		return false;
 	}
@@ -1712,6 +1723,79 @@ export class CompanionBridge {
 		this.#send(socket, { type: "checkpoint", id, request, journalRevision });
 	}
 
+	async #receiveSleep(
+		socket: WebSocket,
+		{ id, request, revision, branch, command }: Extract<Action, { type: "sleep" }>,
+		view: SessionView,
+	): Promise<void> {
+		const sleep = this.host.sleep;
+		const published = this.#last;
+		const { sessionFile, project, journalHead, title } = view;
+		const changed = "The session changed before it could be suspended.";
+		const verify = () => {
+			const current = this.host.view();
+			if (
+				socket !== this.#socket ||
+				socket.readyState !== WebSocket.OPEN ||
+				current.transitioning ||
+				current.id !== id ||
+				current.sessionFile !== sessionFile ||
+				current.project !== project ||
+				current.journalHead !== journalHead ||
+				current.title !== title ||
+				this.#branch(current) !== branch
+			)
+				throw new Error(changed);
+			const controls = this.#observeControls(current);
+			this.#observeTurns(current);
+			if (this.#last?.revision !== revision || this.#revision(current) !== revision) throw new Error(changed);
+			if (!current.managed) throw new Error("Only sessions started by Companion can be suspended.");
+			if (
+				current.busy ||
+				current.terminalOnly ||
+				current.journalPending ||
+				current.partial ||
+				!this.canUpgrade() ||
+				this.#hasPendingManagedWork(controls) ||
+				this.#uploads.size ||
+				this.#finishingUploads ||
+				this.#checkpointSocket ||
+				this.#ownerRuntime?.hasPendingWork
+			)
+				throw new Error("The session is not idle.");
+		};
+
+		try {
+			if (command !== undefined || !sleep || !published?.sleepCapable)
+				throw new Error("This session does not support idle suspension.");
+			if (this.#sleepPending) throw new Error("Idle suspension is already pending.");
+			if (published.id !== id || published.branch !== branch || published.revision !== revision)
+				throw new Error(changed);
+			if (!sessionFile || !published.journalRevision) throw new Error("The session is not saved for suspension.");
+			if (published.busy) throw new Error("The session is not idle.");
+			verify();
+			this.#sleepPending = true;
+			try {
+				await sleep(verify, journalRevision => {
+					verify();
+					if (published.journalRevision !== journalRevision) throw new Error(changed);
+					if (!this.#send(socket, { type: "result", id, request }) || socket.readyState !== WebSocket.OPEN)
+						return false;
+					// No further bridge work may enter after the host commits to closing.
+					this.#sleepAccepted = true;
+					return true;
+				});
+			} finally {
+				this.#sleepPending = false;
+			}
+		} catch (cause) {
+			if (!this.#sleepAccepted) {
+				const error = this.#text(cause instanceof Error ? cause.message : "The session could not be suspended.");
+				this.#send(socket, { type: "result", id, request, error });
+			}
+		}
+	}
+
 	#imagesFor(view: SessionView, source: readonly AgentMessage[]): TranscriptImages {
 		const scope = this.#scope(view);
 		if (this.#transcriptImages?.scope !== scope) this.#transcriptImages = new TranscriptImages(scope);
@@ -1805,7 +1889,13 @@ export class CompanionBridge {
 				if (!batch || !sameUploadScope(scope, batch.scope) || action.revision !== scope.revision)
 					throw new Error(changed);
 				this.#uploads.delete(request);
-				const attachments = await batch.take(this.options.token);
+				this.#finishingUploads++;
+				let attachments: InputAttachments;
+				try {
+					attachments = await batch.take(this.options.token);
+				} finally {
+					this.#finishingUploads--;
+				}
 				const current = this.host.view();
 				if (
 					socket !== this.#socket ||
@@ -1860,6 +1950,7 @@ export class CompanionBridge {
 	}
 
 	async #receive(socket: WebSocket, action: Action | UploadAction, staged?: InputAttachments): Promise<void> {
+		if (this.#sleepAccepted) return;
 		let error: string | undefined;
 		const view = this.host.view();
 		const { id, request, command } = action;
@@ -1872,6 +1963,7 @@ export class CompanionBridge {
 		)
 			return this.#receiveUpload(socket, action, view);
 		if (action.type === "checkpoint") return this.#receiveCheckpoint(socket, action, view);
+		if (action.type === "sleep") return this.#receiveSleep(socket, action, view);
 		if (action.type === "imagechunk") return this.#receiveImageChunk(socket, view, action);
 		const receipts = this.host.receipts;
 		if (action.type === "owner_ready" || action.type === "owner_result") {
@@ -2387,6 +2479,8 @@ export class CompanionBridge {
 			branch,
 			journalRevision,
 			cloneCheckpoint,
+			sleepCapable: view.managed === true && this.host.sleep ? true : undefined,
+			starting: view.managed === true && this.#starting ? true : undefined,
 			controls: this.#controls,
 			policy: this.#policy,
 			id: view.id,
@@ -2416,6 +2510,8 @@ export class CompanionBridge {
 			previous.revision !== next.revision ||
 			previous.journalRevision !== journalRevision ||
 			previous.cloneCheckpoint !== cloneCheckpoint ||
+			previous.sleepCapable !== next.sleepCapable ||
+			previous.starting !== next.starting ||
 			previous.controls !== next.controls ||
 			(previous.activity !== undefined && activity === undefined) ||
 			previous.policy !== next.policy ||
@@ -2443,6 +2539,8 @@ export class CompanionBridge {
 					branch: next.branch,
 					journalRevision,
 					cloneCheckpoint,
+					sleepCapable: next.sleepCapable,
+					starting: next.starting,
 					receipts: this.host.receipts?.scope,
 					installation: true,
 					controls: controls && (activity || airProgress ? { ...controls, activity, airProgress } : controls),
@@ -3944,7 +4042,7 @@ function parseFields(
 		if (op === "editTurn" || op === "rewind" || op === "forkTurn")
 			return { type: "turnControl", id, request, revision };
 	}
-	if (type === "checkpoint" && typeof revision === "string" && typeof value.branch === "string") {
+	if ((type === "checkpoint" || type === "sleep") && typeof revision === "string" && typeof value.branch === "string") {
 		return { type, id, request, revision, branch: value.branch };
 	}
 	if (type === "explorer" && typeof value.branch === "string" && typeof value.project === "string") {

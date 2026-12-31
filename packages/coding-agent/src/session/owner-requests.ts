@@ -245,6 +245,17 @@ export class OwnerRequestRuntime implements OwnerRequests {
 		return this.#active?.mode === "suspended" && this.#valid(this.#active);
 	}
 
+	get hasPendingWork(): boolean {
+		return (
+			(!!this.#active && this.#valid(this.#active)) ||
+			this.#pending.size > 0 ||
+			this.#finishing.size > 0 ||
+			this.#runningDelivery !== undefined ||
+			this.#cancellations.size > 0 ||
+			this.#acknowledgements.size > 0
+		);
+	}
+
 	get blocked(): boolean {
 		return !this.host.canResume();
 	}

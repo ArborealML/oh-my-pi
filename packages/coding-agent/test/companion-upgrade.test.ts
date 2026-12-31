@@ -7,6 +7,7 @@ import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { CompanionBridge } from "@oh-my-pi/pi-coding-agent/modes/companion-bridge";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { resolveCooperativeUpgrade } from "@oh-my-pi/pi-coding-agent/session/cooperative-restart";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as workerClient from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import * as utils from "@oh-my-pi/pi-utils";
@@ -162,6 +163,150 @@ describe("ordinary upgrade through the terminal supervisor", () => {
 			expect(process.env.OMP_HUB_PORT).toBe(launchPort);
 		},
 	);
+});
+
+describe("idle Companion suspension", () => {
+	const h = useModeHarness({
+		sessionManager: dir => {
+			const cwd = fs.realpathSync(dir);
+			return SessionManager.create(cwd, cwd);
+		},
+	});
+
+	async function startManagedMode() {
+		const { mode, session } = h;
+		const hooks: { sleep?: CompanionBridge["host"]["sleep"] } = {};
+		vi.spyOn(CompanionBridge.prototype, "start").mockImplementation(function (this: CompanionBridge) {
+			hooks.sleep = this["host"].sleep;
+		});
+		const quit = vi.spyOn(utils.postmortem, "quit").mockResolvedValue();
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "Saved before suspension", timestamp: 1 });
+		await manager.ensureOnDisk();
+		await mode.init({
+			companion: { token: "SuspendTestToken".repeat(3), port: undefined },
+			companionManaged: () => true,
+		});
+		mode.settleStartupRun();
+		const { sleep } = hooks;
+		if (!sleep) throw new Error("The managed terminal cannot prepare idle suspension.");
+		return { sleep, quit, manager };
+	}
+
+	it("leaves an active omfg request running", async () => {
+		const { mode, session } = h;
+		const { sleep, quit } = await startManagedMode();
+		const response = Promise.withResolvers<never>();
+		const started = Promise.withResolvers<AbortSignal | undefined>();
+		vi.spyOn(session, "runEphemeralTurn").mockImplementation(({ signal }) => {
+			started.resolve(signal);
+			return response.promise;
+		});
+		try {
+			await mode.handleOmfgCommand("Do not interrupt this response");
+			const signal = await started.promise;
+			await expect(sleep(() => {}, () => true)).rejects.toThrow("The session is not idle.");
+			expect(signal?.aborted).toBe(false);
+			expect(quit).not.toHaveBeenCalled();
+		} finally {
+			mode.handleOmfgEscape();
+			response.reject(new Error("Test response cancelled"));
+		}
+	});
+
+	it("closes the bridge and exits if teardown fails after the receipt", async () => {
+		const { session } = h;
+		const { sleep, quit, manager } = await startManagedMode();
+		const closeBridge = vi.spyOn(CompanionBridge.prototype, "close");
+		const dispose = session.dispose.bind(session);
+		vi.spyOn(session, "dispose").mockImplementationOnce(async options => {
+			await dispose(options);
+			throw new Error("Final journal close failed");
+		});
+		await sleep(() => {}, () => true);
+		expect(closeBridge).toHaveBeenCalledTimes(1);
+		expect(quit).toHaveBeenCalledWith(1);
+		expect(await Bun.file(manager.getSessionFile()!).text()).toContain("Saved before suspension");
+	});
+
+	it("checks local work again after checkpointing and seals admission only after the receipt", async () => {
+		const { mode, session } = h;
+		const { sleep, quit, manager } = await startManagedMode();
+		const id = manager.getSessionId();
+		const verify = () => {};
+		const receipt = vi.fn(() => false);
+
+		session.setGoalModeState({
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "active-goal",
+				objective: "Keep working while the goal is active",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 1,
+				updatedAt: 1,
+			},
+		});
+		await expect(sleep(verify, receipt)).rejects.toThrow("The session is not idle.");
+		session.setGoalModeState(undefined);
+
+		const scheduled = session.scheduledPrompts.add("Run later", Date.now() + 60_000);
+		await expect(sleep(verify, receipt)).rejects.toThrow("The session is not idle.");
+		session.scheduledPrompts.cancel(scheduled.id);
+
+		const settling = Promise.withResolvers<void>();
+		vi.spyOn(session, "settleInFlightMessagePersistence").mockImplementationOnce(() => settling.promise);
+		const racing = sleep(verify, receipt);
+		mode.composer.setText("Do not lose a new draft");
+		settling.resolve();
+		await expect(racing).rejects.toThrow("The session is not idle.");
+		expect(mode.composer.text()).toBe("Do not lose a new draft");
+		expect(receipt).not.toHaveBeenCalled();
+		mode.composer.setText("");
+
+		const writing = Promise.withResolvers<void>();
+		const flushing = Promise.withResolvers<void>();
+		const flush = manager.flush.bind(manager);
+		vi.spyOn(manager, "flush").mockImplementationOnce(async () => {
+			writing.resolve();
+			await flushing.promise;
+			await flush();
+		});
+		const changed = sleep(verify, receipt);
+		try {
+			await Promise.race([writing.promise, changed]);
+			manager.appendMessage({ role: "user", content: "New work during checkpoint", timestamp: 2 });
+		} finally {
+			flushing.resolve();
+		}
+		await expect(changed).rejects.toThrow("The managed session changed before it could be suspended.");
+		expect(receipt).not.toHaveBeenCalled();
+
+		await sleep(verify, receipt);
+		expect(receipt).toHaveBeenCalledTimes(1);
+		expect(session.isDisposed).toBe(false);
+		expect(quit).not.toHaveBeenCalled();
+
+		const sealed = Promise.withResolvers<boolean>();
+		await sleep(verify, () => {
+			queueMicrotask(() => sealed.resolve(session.isDisposed));
+			return true;
+		});
+		expect(await sealed.promise).toBe(true);
+		expect(quit).toHaveBeenCalledWith(0);
+		const saved = await SessionManager.open(manager.getSessionFile()!, manager.getCwd());
+		try {
+			expect(saved.getSessionId()).toBe(id);
+			expect(saved.buildSessionContext().messages).toMatchObject([
+				{ role: "user", content: "Saved before suspension" },
+				{ role: "user", content: "New work during checkpoint" },
+			]);
+		} finally {
+			await saved.close();
+		}
+	});
 });
 
 describe("Companion upgrade with input in flight", () => {

@@ -42,6 +42,7 @@
 - See current context use and the last compaction time in OMP Companion, and view compaction events with available token counts in chat history.
 - See when OMP finished a reply in Companion. Older replies use the provider’s timestamp when available.
 - Start and close idle managed sessions from OMP Companion without tmux. Managed sessions can use your usual OMP extensions and settings with a separate session store.
+- Arbalest can suspend idle sessions that it started. OMP saves the conversation before closing and keeps sessions with pending work open.
 - Open a separate chat for each subagent in OMP Companion. Read live replies and tool results, send messages, and stop or revive the subagent.
 - Use the live dialog view in Companion for managed sessions. Cancel a dialog or restart the session from saved history if it stops responding.
 - View goal progress in OMP Companion. Set a goal, change its budget, pause or resume it, or drop it from the session.

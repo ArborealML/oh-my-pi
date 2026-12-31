@@ -6485,6 +6485,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			!this.#inputController.hasPendingInput &&
 			!this.#liveCommandController.active &&
 			!this.#btwController.hasActiveRequest() &&
+			!this.#omfgController.hasActiveRequest() &&
 			!this.compactionQueuedMessages.length &&
 			!this.#pendingCommandOutput.length &&
 			!this.#modeSetInFlight &&
@@ -6626,13 +6627,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		this.#beginClose();
-		this.composer.setDisableSubmit(true);
-		// Do not admit input during teardown, but keep the normal force-quit key.
-		const releaseInput = this.interceptInput(event =>
-			event.type === "key"
-				? !this.keybindings.matches(event.key, "app.clear")
-				: event.type === "paste" || event.type === "mouse",
-		);
+		const releaseInput = this.#blockCloseInput();
 		// Mark the active loop interrupted before disposal. Disposal drains the loop,
 		// so never await it from the turn-boundary callback in AgentSession.
 		queueMicrotask(() => {
@@ -6640,25 +6635,110 @@ export class InteractiveMode implements InteractiveModeContext {
 				releaseInput();
 				return;
 			}
-			const closing = upgrade ? this.#relaunch(upgrade) : this.#closeForManagedRestart(restore);
+			const closing = upgrade ? this.#relaunch(upgrade) : this.#closeManaged(restore);
 			void closing
-				.finally(() => {
-					releaseInput();
-					if (!this.#isShuttingDown && !this.session.isDisposed) this.composer.setDisableSubmit(false);
-				})
+				.finally(releaseInput)
 				.catch(error => logger.warn("Could not finish the OMP upgrade", { error: errorMessage(error) }));
 		});
 		return true;
 	}
 
-	async #closeForManagedRestart(restore: boolean): Promise<void> {
+	#blockCloseInput(): () => void {
+		this.composer.setDisableSubmit(true);
+		// Do not admit input during teardown, but keep the normal force-quit key.
+		const release = this.interceptInput(event =>
+			event.type === "key"
+				? !this.keybindings.matches(event.key, "app.clear")
+				: event.type === "paste" || event.type === "mouse",
+		);
+		return () => {
+			release();
+			if (!this.#isShuttingDown && !this.session.isDisposed) this.composer.setDisableSubmit(false);
+		};
+	}
+
+	async #closeManaged(restore: boolean, action: "restart" | "suspend" = "restart"): Promise<void> {
 		try {
-			await this.#teardown({ closeAdmission: true, reason: restore ? postmortem.Reason.EXIT : undefined });
+			await this.#teardown({
+				closeAdmission: true,
+				clearResume: action === "suspend",
+				reason: restore ? postmortem.Reason.EXIT : undefined,
+			});
 		} catch (error) {
-			this.#handleTeardownError("restart", error);
+			if (action === "suspend") {
+				// The hub already has the receipt for the verified journal. Admission is
+				// closed; do not leave a terminal the hub must wait on but cannot control.
+				logger.error("Could not finish suspending the managed terminal", { error: errorMessage(error) });
+				try {
+					clearProgramResume();
+					this.stop();
+				} finally {
+					await this.#quitHostOwned(1);
+				}
+			} else {
+				this.#handleTeardownError("restart", error);
+			}
 			return;
 		}
 		await this.#quitHostOwned(0);
+	}
+
+	async #sleepManagedTerminal(
+		managed: () => boolean,
+		verifyBridge: () => void,
+		receipt: (journalRevision: string) => boolean,
+	): Promise<void> {
+		const { session, sessionManager } = this;
+		const id = sessionManager.getSessionId();
+		const leaf = sessionManager.getLeafId();
+		const body = sessionManager.bodyRevision;
+		const verify = (phase: "prepare" | "commit") => {
+			verifyBridge();
+			if (
+				this.session !== session ||
+				this.sessionManager !== sessionManager ||
+				id !== sessionManager.getSessionId() ||
+				leaf !== sessionManager.getLeafId() ||
+				body !== sessionManager.bodyRevision ||
+				!managed()
+			)
+				throw new Error("The managed session changed before it could be suspended.");
+			const goal = session.getGoalModeState();
+			if (
+				!this.#canApplyCompanionUpgrade(false) ||
+				this.composer.pendingImages.length ||
+				this.composer.pendingAudios.length ||
+				goal?.enabled ||
+				goal?.goal.status === "active" ||
+				this.vibeModeEnabled ||
+				this.#loopConditionAbort ||
+				this.#worktreesInHook.size ||
+				this.collabController.host ||
+				(this.#ownerRuntime?.session === session &&
+					this.#ownerRuntime.id === id &&
+					this.#ownerRuntime.runtime.hasPendingWork) ||
+				session.isCooperativeRestartBlocked(false, phase)
+			)
+				throw new Error("The session is not idle.");
+		};
+
+		verify("prepare");
+		await session.settleInFlightMessagePersistence();
+		verify("prepare");
+		const journalRevision = await companionJournalRevision(sessionManager).catch(() => undefined);
+		verify("commit");
+		if (!journalRevision) throw new Error("The session could not be saved for suspension.");
+		if (!receipt(journalRevision)) return;
+
+		// Claim the close and close session admission in this same turn of the event loop.
+		// Do not arm a restart, cancel an owner wait, or run destructive worktree exit policy.
+		this.#beginClose();
+		const releaseInput = this.#blockCloseInput();
+		try {
+			await this.#closeManaged(false, "suspend");
+		} finally {
+			releaseInput();
+		}
 	}
 
 	#startCompanionBridge(
@@ -6938,6 +7018,10 @@ export class InteractiveMode implements InteractiveModeContext {
 						restart,
 						bridge.fromEnvironment ? bridge : undefined,
 					),
+				sleep:
+					!protectedTuning && managed
+						? (verify, receipt) => this.#sleepManagedTerminal(managed, verify, receipt)
+						: undefined,
 				shutdown:
 					managed &&
 					(receipt => {
@@ -7728,7 +7812,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.composer.setDisableSubmit(true);
 			// Give the slash command a chance to return its receipt before closing the bridge.
 			setImmediate(() => {
-				void this.#closeForManagedRestart(true)
+				void this.#closeManaged(true)
 					.finally(() => {
 						if (!this.#isShuttingDown && !this.session.isDisposed) this.composer.setDisableSubmit(false);
 					})

@@ -55,6 +55,8 @@ interface StateFrame {
 		branch: string;
 		journalRevision?: string;
 		cloneCheckpoint?: true;
+		sleepCapable?: true;
+		starting?: true;
 		history: { before: [number, number]; positions: [number, number][] };
 		decision?: {
 			id: string;
@@ -166,8 +168,11 @@ function link(
 		restart?: () => void;
 		turns?: CompanionTurns;
 		shutdown?: (receipt: () => boolean) => void;
+		sleep?: (verify: () => void, receipt: (journalRevision: string) => boolean) => Promise<void>;
+		starting?: boolean;
 	} = {},
 ) {
+	const { starting, ...host } = options;
 	const token = "TestCompanionBearerToken0123456789012345";
 	let peer: Bun.ServerWebSocket<undefined> | undefined;
 	let frames: Frame[] = [];
@@ -231,10 +236,10 @@ function link(
 			commands: () => commands,
 			submit,
 			mask: text => text,
-			...options,
+			...host,
 		},
 	);
-	bridge.start();
+	bridge.start(starting);
 	const next = async <T extends Frame["type"]>(type: T, where?: (frame: Extract<Frame, { type: T }>) => boolean) => {
 		while (true) {
 			const index = frames.findIndex(
@@ -981,6 +986,142 @@ it("receipts an idle managed shutdown, but rejects stale, busy, and ordinary ses
 		expect(await shutdown("close", managed.revision)).toEqual({ type: "result", id: "first", request: "close" });
 		expect(closing).toBe(true);
 	} finally {
+		connection.close();
+	}
+});
+
+it("distinguishes managed startup from actual work in bridge state", async () => {
+	const connection = link(async () => {}, { starting: true });
+	try {
+		expect((await connection.next("state")).state.starting).toBeUndefined();
+		connection.session.managed = true;
+		connection.bridge.changed();
+		const starting = (await connection.next("state", frame => frame.state.session.managed)).state;
+		expect(starting.session.busy).toBe(true);
+		expect(starting.starting).toBe(true);
+
+		connection.session.busy = true;
+		connection.bridge.ready();
+		const working = (await connection.next("state", frame => frame.state.revision !== starting.revision)).state;
+		expect(working.session.busy).toBe(true);
+		expect(working.starting).toBeUndefined();
+
+		connection.session.busy = false;
+		connection.bridge.changed();
+		expect((await connection.next("state", frame => !frame.state.session.busy)).state.starting).toBeUndefined();
+	} finally {
+		connection.close();
+	}
+});
+
+it("authorizes bridge-only idle suspension against the current managed session and revision", async () => {
+	const preparing = Promise.withResolvers<void>();
+	const checkpoint = Promise.withResolvers<void>();
+	let closing = false;
+	let submissions = 0;
+	const connection = link(
+		async () => {
+			submissions++;
+		},
+		{
+			journalRevision: async () => "verified journal",
+			sleep: async (_verify, receipt) => {
+				preparing.resolve();
+				await checkpoint.promise;
+				closing = receipt("verified journal");
+			},
+		},
+	);
+	try {
+		const ordinary = (await connection.next("state")).state;
+		expect(ordinary.sleepCapable).toBeUndefined();
+		const sleep = (
+			request: string,
+			{ branch, revision }: StateFrame["state"],
+			extra?: { id?: string; branch?: string; revision?: string; command?: string },
+		) => {
+			connection.send({ type: "sleep", id: "first", request, branch, revision, ...extra });
+			return connection.next("result", frame => frame.request === request);
+		};
+		expect((await sleep("not-managed", ordinary)).error).toMatch(/does not support/i);
+
+		connection.session.managed = true;
+		connection.session.sessionFile = "/test/first.jsonl";
+		connection.bridge.changed();
+		const idle = (await connection.next("state", frame => frame.state.journalRevision === "verified journal")).state;
+		expect(idle.sleepCapable).toBe(true);
+		expect((await sleep("another-session", idle, { id: "second" })).error).toMatch(/session changed/i);
+		expect((await sleep("another-branch", idle, { branch: "other" })).error).toMatch(/session changed/i);
+		expect((await sleep("another-revision", idle, { revision: "old" })).error).toMatch(/session changed/i);
+		expect((await sleep("client-command", idle, { command: "client" })).error).toBeDefined();
+
+		connection.session.busy = true;
+		expect((await sleep("busy", idle)).error).toMatch(/not idle/i);
+		connection.session.busy = false;
+
+		const racing = sleep("racing", idle);
+		await preparing.promise;
+		expect((await sleep("duplicate", idle)).error).toMatch(/already pending/i);
+		connection.send({ type: "submit", id: "first", request: "prompt", revision: idle.revision, text: "New work" });
+		expect((await connection.next("result", frame => frame.request === "prompt")).error).toBeUndefined();
+		expect(submissions).toBe(1);
+		checkpoint.resolve();
+		expect((await racing).error).toMatch(/session changed/i);
+		expect(closing).toBe(false);
+
+		const current = (
+			await connection.next("state", frame => frame.state.revision !== idle.revision && !!frame.state.journalRevision)
+		).state;
+		expect(await sleep("accepted", current)).toEqual({ type: "result", id: "first", request: "accepted" });
+		expect(closing).toBe(true);
+	} finally {
+		checkpoint.resolve();
+		connection.close();
+	}
+});
+
+it.each(["closed", "failed"] as const)("does not suspend when the idle suspension receipt is %s", async failure => {
+	const preparing = Promise.withResolvers<void>();
+	const checkpoint = Promise.withResolvers<void>();
+	const finished = Promise.withResolvers<void>();
+	let closing = false;
+	const connection = link(async () => {}, {
+		journalRevision: async () => "verified journal",
+		sleep: async (_verify, receipt) => {
+			preparing.resolve();
+			try {
+				await checkpoint.promise;
+				closing = receipt("verified journal");
+			} finally {
+				finished.resolve();
+			}
+		},
+	});
+	const send = WebSocket.prototype.send;
+	const failReceipt =
+		failure === "failed"
+			? spyOn(WebSocket.prototype, "send").mockImplementation(function (this: WebSocket, data) {
+					if (data === '{"type":"result","id":"first","request":"sleep"}') throw new Error("Link write failed");
+					send.call(this, data);
+				})
+			: undefined;
+	try {
+		connection.session.managed = true;
+		connection.session.sessionFile = "/test/first.jsonl";
+		const { revision, branch } = (await connection.next("state", frame => !!frame.state.journalRevision)).state;
+		connection.send({ type: "sleep", id: "first", request: "sleep", revision, branch });
+		await preparing.promise;
+		if (failure === "closed") {
+			connection.reconnect();
+			await connection.next("state");
+		}
+		checkpoint.resolve();
+		await finished.promise;
+		expect(closing).toBe(false);
+		expect(connection.received.some(frame => frame.type === "result" && frame.request === "sleep")).toBe(false);
+	} finally {
+		checkpoint.resolve();
+		failReceipt?.mockRestore();
 		connection.close();
 	}
 });
