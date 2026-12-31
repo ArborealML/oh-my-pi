@@ -8,7 +8,7 @@ import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
-import { committedTodoPhases } from "../../tools/todo";
+import { committedTodoPhases, isTodoMutation } from "../../tools/todo";
 import { parseMCPProgress } from "../../tools/mcp-progress";
 import { ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
@@ -448,7 +448,8 @@ async function runSessionTool(
 			// rehydration reads; without this the in-memory update is lost on the
 			// next resume/rewind/fork and stale todos trigger a false reminder.
 			const phases = committedTodoPhases(result);
-			if (phases) options.session.commitTodoPhases?.(phases);
+			const op = isRecord(result.details) ? result.details.op : undefined;
+			if (phases) options.session.commitTodoPhases?.(phases, isTodoMutation(op) ? op : undefined);
 		}
 		return { name, args: validatedArgs, result };
 	} catch (error) {

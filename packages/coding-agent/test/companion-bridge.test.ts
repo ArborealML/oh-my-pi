@@ -3,6 +3,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { CompanionAlerts } from "../src/modes/companion-alerts";
+import type { ApprovalReview } from "../src/modes/approval-review";
+import type { ReviewSettings } from "../src/modes/approval-policy";
+import type { ReviewPolicy } from "../src/modes/companion-reviews";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent, Message, ProviderActivity } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
@@ -77,6 +80,7 @@ interface StateFrame {
 		history: { before: [number, number]; positions: [number, number][] };
 		decision?: {
 			id: string;
+			review?: ApprovalReview;
 			launch?: boolean;
 			proposal?: Proposal;
 			title: string;
@@ -122,6 +126,7 @@ interface StateFrame {
 
 type Frame =
 	| StateFrame
+	| { type: "reviewsettings"; id: string; request: string; settings: ReviewSettings }
 	| { type: "owner"; id: string; request: string; run: string; action: OwnerAction }
 	| { type: "checkpoint"; id: string; request: string; journalRevision?: string }
 	| { type: "receipt"; id: string; request: string; command: string; status: string }
@@ -172,6 +177,7 @@ const pixel: ImageContent = {
 function link(
 	submit: (text: string, id: string, images?: ImageContent[], files?: readonly CompanionFile[]) => Promise<void>,
 	options: {
+		reviews?: ReviewPolicy;
 		todos?: () => TodoPhase[];
 		history?: () => readonly AgentMessage[];
 		receipts?: CompanionReceipts;
@@ -296,6 +302,94 @@ function link(
 		},
 	};
 }
+
+it("keeps reviewer discussion and reassessment separate from the one-shot decision", async () => {
+	const answers: (number | null)[] = [];
+	const settings: ReviewSettings = { revision: "v1", scopes: ["chat"], investigate: true, model: "", rules: [] };
+	const snapshot: ApprovalReview = {
+		action: "Build",
+		purpose: "Verify the change",
+		risk: "Unclear target",
+		command: "build PRIVATE",
+		source: "Antigravity",
+		reviewer: "demo/model",
+		recommendation: "ask",
+		inspected: [],
+		instructions: [],
+		suggestion: "",
+		turns: [],
+		busy: false,
+		scopes: ["chat"],
+		revision: "v1",
+	};
+	const proceed = Promise.withResolvers<void>();
+	const connection = link(
+		async () => {
+			throw new Error("Unexpected submit");
+		},
+		{
+			mask: text => text.replaceAll("PRIVATE", "masked"),
+			reviews: (revision, edit) => {
+				if (edit?.op === "add") {
+					expect(revision).toBe("v1");
+					settings.rules.push({ ...edit, id: "r", enabled: true });
+					settings.revision = "v2";
+				}
+				return settings;
+			},
+		},
+	);
+	try {
+		const id = (await connection.next("state")).state.session.id;
+		const release = connection.bridge.presentDialog({
+			title: "Approval requested",
+			options: ["Deny", "Allow once"],
+			answer: choice => {
+				answers.push(choice);
+			},
+			review: {
+				snapshot,
+				async discuss(question) {
+					await proceed.promise;
+					return {
+						...snapshot,
+						revision: settings.revision,
+						recommendation: "allow",
+						turns: [{ question, answer: "Only local files." }],
+						instructions: settings.rules.map(rule => rule.text),
+					};
+				},
+			},
+		});
+		const shown = (await connection.next("state", f => !!f.state.decision)).state.decision!;
+		expect(shown.review?.command).not.toContain("PRIVATE");
+		const frame = { type: "review", id, decision: shown.id };
+		connection.send({ ...frame, request: "ask", action: { op: "ask", text: "Where does it write?" } });
+		await connection.next("state", f => f.state.decision?.review?.busy === true);
+		connection.send({ ...frame, type: "answer", request: "busy", choice: 1 });
+		expect((await connection.next("result", f => f.request === "busy")).error).toBeTruthy();
+		proceed.resolve();
+		expect((await connection.next("result", f => f.request === "ask")).error).toBeUndefined();
+		const discussed = (await connection.next("state", f => !!f.state.decision?.review?.turns.length)).state.decision!;
+		expect(discussed.id).toBe(shown.id);
+		expect(discussed.review?.recommendation).toBe("allow");
+		const action = { op: "save", scope: "chat", revision: "v1", text: "Only build locally." };
+		connection.send({ ...frame, request: "save", action });
+		expect((await connection.next("result", f => f.request === "save")).error).toBeUndefined();
+		connection.send({ ...frame, request: "duplicate", action });
+		expect((await connection.next("result", f => f.request === "duplicate")).error).toBeTruthy();
+		connection.send({ ...frame, request: "rules", decision: "", action: { op: "settings", revision: "" } });
+		expect((await connection.next("reviewsettings")).settings.rules.map(rule => rule.text)).toEqual([action.text]);
+		expect(answers).toEqual([]);
+		connection.send({ ...frame, type: "answer", request: "explicit", choice: 1 });
+		expect((await connection.next("result", f => f.request === "explicit")).error).toBeUndefined();
+		expect(answers).toEqual([1]);
+		release();
+	} finally {
+		proceed.resolve();
+		connection.close();
+	}
+});
 
 it("does not deliver a pending Explorer read to another branch or start a turn", async () => {
 	const reading = Promise.withResolvers<void>();

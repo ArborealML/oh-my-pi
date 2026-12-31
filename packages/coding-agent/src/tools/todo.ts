@@ -20,6 +20,18 @@ import type { SessionEntry } from "../session/session-entries";
 
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
+/** Whether an operation mutates the list instead of reading it. */
+export function isTodoMutation(value: unknown): value is Exclude<TodoOperation, "view"> {
+	return (
+		value === "init" ||
+		value === "start" ||
+		value === "done" ||
+		value === "rm" ||
+		value === "drop" ||
+		value === "append"
+	);
+}
+
 /** Whether an unknown value is a persisted todo phase. */
 export function isTodoPhase(value: unknown): value is TodoPhase {
 	if (!isRecord(value) || typeof value.name !== "string" || !Array.isArray(value.tasks)) return false;
@@ -844,7 +856,7 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 		let current = previousPhases;
 		let uncommitted: TodoToolDetails["uncommitted"];
 		if (op !== "view" && errors.length === 0) {
-			const commit = () => this.session.setTodoPhases?.(updated);
+			const commit = () => this.session.setTodoPhases?.(updated, op);
 			const asked = this.session.applyTodoChange?.({ op, previous: previousPhases, next: updated }, commit, signal);
 			if (!asked) commit();
 			else {

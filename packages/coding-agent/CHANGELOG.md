@@ -4,6 +4,7 @@
 
 ### Added
 
+- Discuss pending tool approvals in Arbalest, inspect the review on the tool and manage standing instructions in Settings. Asking a question or saving an instruction does not approve the pending action.
 - Follow live Bash output in Arbalest and open a command from chat in the terminal panel.
 - Review an interactive command in My Tasks before you run it. The agent receives the exit status, not the terminal input or output.
 - Review and change the starting folder, model and reasoning effort when an agent proposes a new Arbalest session.

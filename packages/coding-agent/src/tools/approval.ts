@@ -987,11 +987,12 @@ export async function presentApproval(
 	ui: Pick<ExtensionUIContext, "select" | "approve">,
 	prompt: ExtensionApprovalPrompt,
 	signal?: AbortSignal,
-	call?: Pick<ApprovalRequestSubject, "toolCallId" | "parentToolCallId">,
+	call?: Pick<ApprovalRequestSubject, "toolCallId" | "parentToolCallId"> & { approvalId?: string },
 ): Promise<ExtensionApprovalAnswer> {
 	const dialogOptions = {
 		...(signal && { signal }),
 		...(call && { toolCallId: call.toolCallId }),
+		...(call?.approvalId && { approvalId: call.approvalId }),
 		...(call?.parentToolCallId !== undefined && { parentToolCallId: call.parentToolCallId }),
 	};
 	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
@@ -1020,7 +1021,8 @@ export function acceptedApprovalAnswer(
 export type ApprovalAnswerer = "local" | "extension";
 
 /** The UI an approval opens on; `notify` (when present) tells the user an extension answered for them. */
-export type ApprovalUI = Pick<ExtensionUIContext, "select" | "approve"> & Partial<Pick<ExtensionUIContext, "notify">>;
+export type ApprovalUI = Pick<ExtensionUIContext, "select" | "approve" | "notifyApprovalAnswered"> &
+	Partial<Pick<ExtensionUIContext, "notify">>;
 
 /** What a request reports about its call; the broker adds the `prompt`, `answerable` and the live `signal`. */
 export type ApprovalRequestSubject = Omit<ToolApprovalRequestedEvent, "type" | "prompt" | "answerable" | "signal"> & {
@@ -1185,7 +1187,9 @@ export class ApprovalBroker {
 				signal,
 				settle: outcome => {
 					finish(outcome);
-					ui.notify?.(`Approval for ${subject.toolName} answered by extension`, "info");
+					const message = `Approval for ${subject.toolName} answered by extension`;
+					if (ui.notifyApprovalAnswered) ui.notifyApprovalAnswered(subject.approvalId, message);
+					else ui.notify?.(message, "info");
 				},
 			});
 		}

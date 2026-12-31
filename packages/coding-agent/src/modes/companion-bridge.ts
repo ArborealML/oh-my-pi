@@ -20,6 +20,18 @@ import { truncateHeadBytes, truncateTailBytes } from "../tools/streaming-output"
 import type { OverlayProjection } from "../ui/shell/shell";
 import type { EventBus } from "../utils/event-bus";
 import { commandOutput, type CommandOutput, type CommandOutputReply } from "./command-output";
+import { ApprovalPolicyError } from "./approval-policy";
+import type { ApprovalReview, ReviewSession } from "./approval-review";
+import {
+	type ApprovalReceipt,
+	journalReceipts,
+	parseReview,
+	projectReview,
+	providerReceipts,
+	receipt,
+	type ReviewPolicy,
+	type ReviewRequest,
+} from "./companion-reviews";
 import { CompanionAlerts, type CompanionAlertPolicy } from "./companion-alerts";
 import type { CompanionChanges } from "./companion-changes";
 import {
@@ -160,6 +172,7 @@ const OWNER_TOOL_ACTION: Record<string, string> = {
 };
 
 interface ToolMetadata {
+	approval?: ApprovalReceipt;
 	id: string;
 	name: string;
 	failed?: boolean;
@@ -195,6 +208,7 @@ interface Todo {
 }
 
 interface Decision {
+	review?: ApprovalReview;
 	launch?: boolean;
 	proposal?: Proposal;
 	id: string;
@@ -248,6 +262,7 @@ interface SessionView {
 }
 
 interface CompanionHost {
+	reviews?: ReviewPolicy;
 	installation?(executable: string): void;
 	owner?(): OwnerRequestRuntime | undefined;
 	ownerChanged?(): void;
@@ -294,6 +309,7 @@ type Action = { id: string; request: string; command?: string } & (
 	| { type: "turns"; revision: string; before?: string }
 	| { type: "turnControl"; revision: string; action?: CompanionTurnAction }
 	| { type: "submit"; text: string; revision: string; images?: unknown; files?: unknown }
+	| { type: "review"; decision: string; action: ReviewRequest }
 	| { type: "answer"; decision: string; choice: number | null; text?: string }
 	| { type: "launch"; decision: string; choice: number; text: string; settings?: unknown }
 	| { type: "installation"; executable: string; launch: boolean; handoffs: boolean }
@@ -320,6 +336,7 @@ type Action = { id: string; request: string; command?: string } & (
 type ImageChunkAction = { type: "imagechunk"; branch: string; ticket: string; offset: number };
 
 export interface CompanionDialog {
+	review?: ReviewSession;
 	launch?: boolean;
 	proposal?: Proposal;
 	onLaunch?(session?: string, error?: string): void;
@@ -344,6 +361,8 @@ interface Dialog {
 	remote?: {
 		decision: Decision;
 		answer: CompanionDialog["answer"];
+		review?: ReviewSession;
+		discussion?: AbortController;
 		claimed: boolean;
 		onLaunch?: CompanionDialog["onLaunch"];
 	};
@@ -923,6 +942,12 @@ export class CompanionBridge {
 		}, FLUSH_MS).unref();
 	}
 
+	approvalRecorded(): void {
+		// The journal changed, but the assistant message itself did not.
+		this.#transcriptDirty = true;
+		this.changed();
+	}
+
 	commandsChanged(): void {
 		this.#commandRefresh = 0;
 		this.#contextDirty = true;
@@ -961,6 +986,7 @@ export class CompanionBridge {
 		};
 		const release = () => {
 			if (!this.#dialogs.delete(dialog)) return;
+			dialog.remote?.discussion?.abort();
 			clearWait();
 			this.#generation++;
 			this.changed();
@@ -968,6 +994,7 @@ export class CompanionBridge {
 		const update = (presentation?: CompanionDialog) => {
 			if (!this.#dialogs.has(dialog)) return;
 			const previous = dialog.remote;
+			previous?.discussion?.abort();
 			dialog.remote = undefined;
 			const human = presentation && (presentation.humanWait ?? !presentation.surface);
 			dialog.interactiveSurface = false;
@@ -1027,14 +1054,26 @@ export class CompanionBridge {
 						this.changed();
 						return;
 					}
+					const review = presentation.review;
+					if (
+						review &&
+						(input ||
+							presentation.launch ||
+							options[0] !== "Deny" ||
+							!(options.length === 1 || (options.length === 2 && options[1] === "Allow once")))
+					) {
+						throw new Error("Unexpected approval choices.");
+					}
 					const id = crypto.randomUUID();
 					if (human && !dialog.wait) {
 						dialog.wait = id;
 						this.#alerts.present(dialog.sessionId, id);
 					}
 					dialog.remote = {
+						review,
 						decision: {
 							id,
+							review: review && projectReview(review.snapshot, text => this.#maskedCommandText(text)),
 							title,
 							options,
 							input: remoteInput,
@@ -1219,7 +1258,11 @@ export class CompanionBridge {
 
 	#observeControls(view: SessionView): ControlState | undefined {
 		const current = this.host.controls?.snapshot();
-		let next: ControlState | undefined = current && { ...current, uploadChunks: true };
+		let next: ControlState | undefined = current && {
+			...current,
+			uploadChunks: true,
+			reviews: this.host.reviews ? true : undefined,
+		};
 		const inputRun = (next?.immediate || next?.runningAttachments) && this.host.controls?.inputRun?.();
 		if (inputRun !== this.#inputRun) {
 			this.#inputRun = inputRun;
@@ -2025,6 +2068,82 @@ export class CompanionBridge {
 		}
 	}
 
+	async #receiveReview(socket: WebSocket, frame: Extract<Action, { type: "review" }>): Promise<void> {
+		const { id, request, decision, action } = frame;
+		const policy = this.host.reviews;
+		const mask = (text: string) => this.#maskedCommandText(text);
+		let error: string | undefined;
+		try {
+			if (!policy || frame.command !== undefined || socket !== this.#socket)
+				throw new ApprovalPolicyError("Approval review is unavailable in this chat.");
+			const edit = action.op === "settings" ? action.edit : action.op === "save" ? action : undefined;
+			if (edit && "text" in edit && mask(edit.text) !== edit.text)
+				throw new ApprovalPolicyError("Remove private values from the instruction.");
+			if (action.op === "settings") {
+				if (decision) throw new ApprovalPolicyError("Open Approvals in Settings.");
+				if (
+					edit?.op === "configure" &&
+					edit.model &&
+					(!this.#safeModelId(edit.model) || edit.model.startsWith("agy/"))
+				)
+					throw new ApprovalPolicyError("Select a reviewer outside Antigravity.");
+				const settings = policy(action.revision, action.edit);
+				this.#send(socket, {
+					type: "reviewsettings",
+					id,
+					request,
+					settings: {
+						...settings,
+						model: mask(settings.model),
+						rules: settings.rules.map(rule => ({ ...rule, text: mask(rule.text) })),
+					},
+				});
+				return;
+			}
+			const remote = this.#activeDialog(id)?.remote;
+			if (
+				!remote?.review ||
+				remote.claimed ||
+				remote.discussion ||
+				remote.decision.id !== decision ||
+				!remote.decision.review
+			)
+				throw new ApprovalPolicyError("This review is busy or no longer open.");
+			const question = action.op === "ask" ? action.text.trim() : "";
+			if (action.op === "ask" && (!question || question.length > 2000 || mask(question) !== question))
+				throw new ApprovalPolicyError("Enter a question up to 2,000 characters without private values.");
+			if (action.op === "save") {
+				if (
+					remote.decision.review.revision !== action.revision ||
+					!remote.decision.review.scopes.includes(action.scope)
+				)
+					throw new ApprovalPolicyError("The approval scope changed. Ask for a fresh assessment.");
+				policy(action.revision, { op: "add", scope: action.scope, text: action.text });
+			}
+			const discussion = new AbortController();
+			remote.discussion = discussion;
+			let review = remote.decision.review;
+			remote.decision = { ...remote.decision, review: { ...review, busy: true } };
+			this.#flush();
+			try {
+				const next = await remote.review.discuss(question, discussion.signal);
+				if (discussion.signal.aborted || this.#activeDialog(id)?.remote !== remote)
+					throw new ApprovalPolicyError("This approval is no longer open.");
+				review = projectReview(next, mask);
+			} finally {
+				remote.discussion = undefined;
+				remote.decision = { ...remote.decision, review };
+				this.#flush();
+			}
+		} catch (cause) {
+			error =
+				cause instanceof ApprovalPolicyError
+					? cause.message
+					: "Could not complete the review. Check Approvals before retrying.";
+		}
+		this.#send(socket, { type: "result", id, request, error });
+	}
+
 	async #receive(socket: WebSocket, action: Action | UploadAction, staged?: InputAttachments): Promise<void> {
 		if (this.#sleepAccepted) return;
 		let error: string | undefined;
@@ -2121,6 +2240,7 @@ export class CompanionBridge {
 			this.#send(socket, { type: "result", id, request, error });
 			return;
 		}
+		if (action.type === "review") return this.#receiveReview(socket, action);
 		if (action.type === "receipt") {
 			const status = receipts?.lookup(action.command, view) ?? "unknown";
 			this.#send(socket, { type: "receipt", id, request, command, status });
@@ -2220,6 +2340,8 @@ export class CompanionBridge {
 			const remote = dialog?.remote;
 			if (!dialog || !remote || remote.claimed || remote.decision.id !== action.decision) {
 				error = "This decision is no longer open.";
+			} else if (remote.review && (remote.discussion || action.choice === null)) {
+				error = "Wait for the review, then choose an explicit answer.";
 			} else {
 				const { input, options } = remote.decision;
 				const approval = !!remote.decision.launch && action.choice === options.length - 1;
@@ -2424,8 +2546,10 @@ export class CompanionBridge {
 			this.#sourceLength !== view.messages.length ||
 			this.#sourceTail !== view.messages.at(-1);
 		const phases = this.host.todos?.();
-		const todoBranch = this.host.todos && this.host.controls?.todoBranch?.();
+		const todoBranch = this.host.controls?.todoBranch?.();
 		const todoJournalTail = todoBranch?.at(-1);
+		if (switched || previous?.branch !== branch || todoJournalTail !== this.#todoJournalTail)
+			this.#transcript.approvals = journalReceipts(todoBranch, text => this.#maskedCommandText(text));
 		if (transcriptChanged || todoJournalTail !== this.#todoJournalTail) {
 			this.#todoJournalTail = todoJournalTail;
 			this.#todoHistory = undefined;
@@ -3212,6 +3336,7 @@ export class CompanionAgentChat {
 					tool: tool && {
 						id: projectedToolId(tool.id, mask) ?? "",
 						name: bound(tool.name),
+						approval: receipt(tool.approval, raw => bound(raw)),
 						failed: tool.failed,
 						intent: tool.intent && bound(tool.intent),
 						todoOp,
@@ -3314,6 +3439,7 @@ function* remoteProviderRows(
 		} else if ((role === "toolCall" || role === "toolResult") && tool) {
 			// Restate the display-only contract at the parent boundary; never relay action metadata.
 			const safe: ToolMetadata = { id: "", name: bound(tool.name, true) };
+			if (tool.approval) safe.approval = receipt(tool.approval, raw => bound(raw, true));
 			if (tool.intent !== undefined) safe.intent = bound(tool.intent, true);
 			if (tool.failed === true && role === "toolResult") safe.failed = true;
 			yield { role, text: bound(text, true), tool: safe };
@@ -3404,6 +3530,7 @@ class TranscriptImages {
 }
 
 class TranscriptProjection {
+	approvals?: Map<string, ApprovalReceipt | undefined>;
 	constructor(
 		private readonly mask: (raw: string) => string,
 		private readonly agent = false,
@@ -3668,6 +3795,7 @@ class TranscriptProjection {
 	): IterableIterator<TranscriptRow> {
 		// Read each gap before the content block on its left, newest first.
 		let activityIndex = (providerActivity?.length ?? 0) - 1;
+		const approvals = providerReceipts(providerActivity, mask);
 		let index = content.length;
 		let textStart = 0;
 		let textEnd = 0;
@@ -3691,7 +3819,10 @@ class TranscriptProjection {
 			let row: TranscriptRow | undefined;
 			if (activity && (index === 0 || activity.before >= index)) {
 				activityIndex--;
+				const approval = approvals?.get(activity);
+				if (approval === null) continue;
 				row = this.#providerRow(activity, mask);
+				if (approval && row.tool) row.tool.approval = approval;
 			} else {
 				const part = content[--index]!;
 				if (part.type === "text") {
@@ -3844,6 +3975,7 @@ class TranscriptProjection {
 	#toolCall(part: ToolCall): Message {
 		const mask = this.#toolMask(part.name);
 		const tool = this.#toolIdentity(part.id, part.name, mask);
+		if (this.approvals) tool.approval = this.approvals.get(part.id);
 		const args = !this.agent && isRecord(part.arguments) ? part.arguments : undefined;
 		if (args) {
 			if (part.name === "wait" && typeof args.owner === "string") {
@@ -4027,6 +4159,7 @@ function toolTextBytes(tool: ToolMetadata): number {
 				Buffer.byteLength(item.status ?? "");
 	}
 	return (
+		(tool.approval ? Buffer.byteLength(JSON.stringify(tool.approval)) : 0) +
 		Buffer.byteLength(tool.id) +
 		Buffer.byteLength(tool.name) +
 		Buffer.byteLength(tool.target ?? "") +
@@ -4172,6 +4305,10 @@ function parseFields(
 	request: string,
 ): Exclude<Action, OwnerFrame> | undefined {
 	const { type, decision, choice, text, revision } = value;
+	if (type === "review" && typeof decision === "string") {
+		const action = parseReview(value.action);
+		if (action) return { type, id, request, decision, action };
+	}
 	if (type === "launched")
 		return {
 			type,

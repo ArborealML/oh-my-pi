@@ -125,7 +125,7 @@ import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
-import type { TodoApplyOutcome, TodoPhase } from "./details/todo";
+import type { TodoApplyOutcome, TodoOperation, TodoPhase } from "./details/todo";
 
 /** Tool type (AgentTool from pi-ai) */
 export type Tool = AgentTool<any, any, any>;
@@ -527,14 +527,14 @@ export interface ToolSession {
 	/** Get cached todo phases for this session. */
 	getTodoPhases?: () => TodoPhase[];
 	/** Replace cached todo phases for this session. */
-	setTodoPhases?: (phases: TodoPhase[]) => void;
+	setTodoPhases?: (phases: TodoPhase[], op?: TodoOperation) => void;
 	/**
 	 * Replace the todo list from outside the `todo` tool: update the cache and
 	 * record it on the session branch. Direct `todo` calls persist via their
 	 * toolResult entry; callers that produce none (the eval bridge, Cursor sync)
 	 * use this so branch rehydration agrees with the in-memory list.
 	 */
-	commitTodoPhases?: (phases: TodoPhase[]) => void;
+	commitTodoPhases?: (phases: TodoPhase[], op?: TodoOperation) => void;
 	/** Put a `todo` call's change to the selected backend, committing it when the backend accepts or when no backend decides. */
 	applyTodoChange?: (
 		change: TodoBackendChange,

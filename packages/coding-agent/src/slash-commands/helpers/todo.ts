@@ -149,7 +149,7 @@ async function handleTodoAppendCommand(restArgs: string, runtime: SlashCommandRu
 		next.push(targetPhase);
 	}
 	targetPhase.tasks.push({ content, status: "pending" });
-	runtime.session.commitTodoPhases(next);
+	runtime.session.commitTodoPhases(next, "append");
 	await runtime.output(`Appended to ${targetPhase.name}: ${content}`);
 }
 
@@ -158,7 +158,7 @@ async function handleTodoStartCommand(restArgs: string, runtime: SlashCommandRun
 	const current = currentPhases(runtime);
 	const hit = findTaskFuzzy(current, tokenize(restArgs).join(" ") || restArgs);
 	if (!hit) return usage(`No task matched "${restArgs}". Use /todo to list current tasks.`, runtime);
-	runtime.session.commitTodoPhases(applyOpsToPhases(current, [{ op: "start", task: hit.task.content }]).phases);
+	runtime.session.commitTodoPhases(applyOpsToPhases(current, [{ op: "start", task: hit.task.content }]).phases, "start");
 	await runtime.output(`Started: ${hit.task.content}`);
 }
 
@@ -185,7 +185,7 @@ async function handleTodoMutationCommand(
 	const labels = MUTATION_LABELS[verb];
 	const target = restArgs.trim();
 	const commit = async (phases: TodoPhase[], message: string): Promise<undefined> => {
-		runtime.session.commitTodoPhases(phases);
+		runtime.session.commitTodoPhases(phases, verb);
 		await runtime.output(message);
 	};
 	if (!target) {

@@ -521,8 +521,8 @@ export async function startExtensionAgent(
 								todo ??= new TodoTool({
 									getSessionFile: () => sessionFile,
 									getTodoPhases: () => todoPhases,
-									setTodoPhases: phases => {
-										transcript.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+									setTodoPhases: (phases, op) => {
+										transcript.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, op ? { phases, op } : { phases });
 										todoPhases = phases;
 									},
 								});

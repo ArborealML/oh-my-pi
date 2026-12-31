@@ -8,6 +8,7 @@
  * - Interact with the user via UI primitives
  */
 
+import type { ReviewInput, ReviewSession } from "../../modes/approval-review";
 import type {
 	AssistantTextRenderer,
 	AssistantThinkingRenderer,
@@ -252,6 +253,9 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
  * UI dialog options for extensions.
  */
 export interface ExtensionUIDialogOptions {
+	/** Local-only binding to the exact tool approval. Never sent to a remote UI. */
+	approvalId?: string;
+	review?: ReviewSession;
 	signal?: AbortSignal;
 	timeout?: number;
 	/** Invoked when the UI times out while waiting for a selection/input */
@@ -439,6 +443,11 @@ export type ExtensionApprovalAnswer =
 // and may be invoked from event handlers that have already taken the agent
 // loop's lock — hooks intentionally cannot.
 export interface ExtensionUIContext {
+	reviewAction?(input: ReviewInput): Promise<ReviewSession>;
+	reviewResolved?(approvalId: string, approved: boolean): void;
+	reviewClosed?(approvalId: string): void;
+	/** Keep the local receipt when the companion already shows the review on the tool. */
+	notifyApprovalAnswered?(approvalId: string, message: string): void;
 	/** True when selector timeouts start only after the dialog is presented. */
 	timeoutStartsOnPresentation?: boolean;
 	/** True when pasteToEditor updates a local or remote composer; absent means unsupported. */

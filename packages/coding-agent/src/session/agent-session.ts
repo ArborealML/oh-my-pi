@@ -355,7 +355,7 @@ import { toolCommandDispatches } from "../tools/tool-commands";
 import { PROPOSE_COMMAND_NAME, REJECT_COMMAND_NAME } from "../tools/details/resolve";
 import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
-import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
+import type { TodoApplyOutcome, TodoOperation, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
 import { currentThreadId, isMainThread } from "../thread/identity";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
@@ -14844,10 +14844,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#todo.setPhases(phases);
 	}
 
-	/** Replace the list from outside the `todo` tool: update the cache and record a `user_todo_edit` entry so reloads keep it. */
-	commitTodoPhases(phases: TodoPhase[]): void {
+	/** Persist a todo mutation or full-list replacement not recorded by a `todo` tool result. */
+	commitTodoPhases(phases: TodoPhase[], op?: TodoOperation): void {
 		this.#todo.setPhases(phases);
-		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, op ? { phases, op } : { phases });
 	}
 
 	/** `todo.backend` when this main session mirrors its list to an extension backend. */

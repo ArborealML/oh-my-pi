@@ -102,7 +102,7 @@ export function createSessionAgentToolAccess(
 								new TodoTool({
 									getSessionFile: toolSession.getSessionFile,
 									getTodoPhases: () => session.getTodoPhases(),
-									setTodoPhases: phases => session.commitTodoPhases(phases),
+									setTodoPhases: (phases, op) => session.commitTodoPhases(phases, op),
 									applyTodoChange: (change, commit, signal) =>
 										session.applyTodoChange(
 											change,

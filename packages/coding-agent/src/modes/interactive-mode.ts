@@ -289,6 +289,7 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
+import { approvalPolicy } from "./approval-policy";
 import { CompanionBridge, companionOptions } from "./companion-bridge";
 import { companionChanges } from "./companion-changes";
 import { completeCompanionSlashArgument } from "./companion-completion";
@@ -6754,6 +6755,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			const options = companionOptions(token, port);
 			if (!options) return;
 			this.#companion = new CompanionBridge(options, {
+				reviews: protectedTuning ? undefined : (revision, edit) => {
+					if (this.collabGuest || this.#isShuttingDown) throw new Error("Approvals unavailable");
+					return approvalPolicy(this, revision, edit);
+				},
 				owner: protectedTuning
 					? undefined
 					: () => {
@@ -8400,7 +8405,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showStatus(message: string, options?: ShowStatusOptions): void {
 		this.#uiHelpers.showStatus(message, options);
-		this.#companion?.notice(message, undefined, options?.kind === "compaction");
+		if (!options?.onTool) this.#companion?.notice(message, undefined, options?.kind === "compaction");
 	}
 
 	showError(message: string): void {

@@ -17,6 +17,8 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
+import { reviewAction, type ReviewSession } from "../approval-review";
+import { APPROVAL_RECEIPT } from "../companion-reviews";
 import { type CompanionBridge, type CompanionDialog, MAX_COMPANION_DECISION_OPTIONS } from "../companion-bridge";
 import { companionOverlayScope } from "../companion-overlay";
 import type {
@@ -240,6 +242,7 @@ export class ExtensionUiController {
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
 	#toolUIContext: ExtensionUIContext | undefined;
+	readonly #reviews = new Map<string, { review: ReviewSession; toolCallId: string; sessionId: string }>();
 	constructor(
 		private ctx: InteractiveModeContext,
 		private companion?: () => CompanionBridge | undefined,
@@ -299,6 +302,35 @@ export class ExtensionUiController {
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
 			declinableFormDialog: (html, dialogOptions) => this.showDeclinableFormDialog(html, dialogOptions),
 			approve: (prompt, dialogOptions) => this.showCollabAwareApproval(prompt, dialogOptions),
+			reviewAction: async input => {
+				const sessionId = this.ctx.sessionManager.getSessionId();
+				const review = await reviewAction(this.ctx, input);
+				if (input.approvalId && !input.signal?.aborted && sessionId === this.ctx.sessionManager.getSessionId()) {
+					this.#reviews.set(input.approvalId, { review, toolCallId: input.toolCallId, sessionId });
+				}
+				return review;
+			},
+			notifyApprovalAnswered: (id, message) => {
+				const pending = this.#reviews.get(id);
+				this.ctx.showStatus(message, {
+					collapse: false,
+					onTool: !!pending?.toolCallId && pending.sessionId === this.ctx.sessionManager.getSessionId(),
+				});
+			},
+			reviewClosed: id => {
+				this.#reviews.delete(id);
+			},
+			reviewResolved: (id, approved) => {
+				const pending = this.#reviews.get(id);
+				this.#reviews.delete(id);
+				if (!pending || pending.sessionId !== this.ctx.sessionManager.getSessionId()) return;
+				const { reviewer, risk, instructions } = pending.review.snapshot;
+				this.ctx.sessionManager.appendCustomEntry(APPROVAL_RECEIPT, {
+					toolCallId: pending.toolCallId,
+					approval: { reviewer, justification: risk, instructions, approved },
+				});
+				this.companion?.()?.approvalRecorded();
+			},
 			notify: (message, type) => this.showHookNotify(message, type),
 			onTerminalInput: handler => this.addExtensionTerminalInputListener(handler),
 			rerenderMessage: timestamp => this.#rerenderAssistantMessage(timestamp),
@@ -657,6 +689,15 @@ export class ExtensionUiController {
 		prompt: ExtensionApprovalPrompt,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionApprovalAnswer> {
+		const id = dialogOptions?.approvalId;
+		const pendingReview = id && this.#reviews.get(id);
+		if (id) this.#reviews.delete(id);
+		const review =
+			pendingReview &&
+			pendingReview.toolCallId === dialogOptions?.toolCallId &&
+			pendingReview.sessionId === this.ctx.sessionManager.getSessionId()
+				? pendingReview.review
+				: undefined;
 		const sessionLabel = prompt.session;
 		const onceLabel = approvalOnceLabel(prompt);
 		const choices = approvalChoiceLabels(prompt);
@@ -767,8 +808,15 @@ export class ExtensionUiController {
 						};
 					},
 					{
-						title: prompt.full,
-						choices: () => choices.map(value => ({ label: value, value })),
+						title: review ? "Approval requested" : prompt.full,
+						review,
+						choices: () =>
+							review
+								? [
+										{ label: "Deny", value: "Deny" },
+										{ label: "Allow once", value: onceLabel },
+									]
+								: choices.map(value => ({ label: value, value })),
 					},
 				),
 			);
@@ -1643,7 +1691,8 @@ export class ExtensionUiController {
 			extra?.slider || extra?.kind === "user"
 				? undefined
 				: {
-						title,
+						title: dialogOptions?.review ? "Approval requested" : title,
+						review: dialogOptions?.review,
 						choices: () =>
 							options.length > MAX_COMPANION_DECISION_OPTIONS
 								? []
@@ -2165,7 +2214,7 @@ export class ExtensionUiController {
 		prompt: { readonly kind: DialogKind; readonly msg?: string },
 		signal: AbortSignal | undefined,
 		present: (settle: (value: T | undefined) => void, publish?: PublishCompanionDialog) => () => void,
-		remote?: { title: string; choices: () => readonly { label: string; value: T }[] },
+		remote?: { title: string; review?: ReviewSession; choices: () => readonly { label: string; value: T }[] },
 	): Promise<T | undefined> {
 		const { promise, resolve, reject } = Promise.withResolvers<T | undefined>();
 		let settled = false;
@@ -2242,6 +2291,7 @@ export class ExtensionUiController {
 					const choices = remote.choices();
 					publish({
 						title: remote.title,
+						review: remote.review,
 						options: choices.map(choice => choice.label),
 						answer: index => {
 							if (index === null) settle(undefined);

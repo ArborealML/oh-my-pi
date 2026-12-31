@@ -41,7 +41,7 @@ import { AUTO_THINKING } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
-import type { TodoPhase } from "../tools/details/todo";
+import type { TodoOperation, TodoPhase } from "../tools/details/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -768,8 +768,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Same two steps as a home session: the optimistic entry and the mirror update reach the worker in order. */
-	commitTodoPhases(phases: TodoPhase[]): void {
-		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+	commitTodoPhases(phases: TodoPhase[], op?: TodoOperation): void {
+		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, op ? { phases, op } : { phases });
 		this.setTodoPhases(phases);
 	}
 

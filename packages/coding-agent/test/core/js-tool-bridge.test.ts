@@ -8,7 +8,7 @@ import {
 	isEvalTimeoutControlEvent,
 } from "@oh-my-pi/pi-coding-agent/eval/bridge-timeout";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
-import { type TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import type { TodoOperation, TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TodoTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -53,14 +53,14 @@ function harness(tools: AgentTool[], extra?: Partial<ToolSession>) {
 
 /** A real TodoTool, optionally exposed under a wire alias, over in-memory phases. */
 function todoHarness(phases: TodoPhase[], wireName = "todo") {
-	const state = { phases, persisted: [] as TodoPhase[][] };
+	const state = { phases, persisted: [] as { phases: TodoPhase[]; op?: TodoOperation }[] };
 	const lookup = vi.fn((name: string) => (name === wireName ? (todoTool as unknown as AgentTool) : undefined));
 	const h = harness([], {
 		getTodoPhases: () => state.phases,
 		setTodoPhases: next => {
 			state.phases = next;
 		},
-		commitTodoPhases: next => state.persisted.push(next),
+		commitTodoPhases: (phases, op) => state.persisted.push({ phases, op }),
 		getToolForEvalBridge: lookup,
 	});
 	const todoTool = new TodoTool(h.session);
@@ -411,7 +411,7 @@ describe("callSessionTool", () => {
 				await todo.call({ op: "done", task: "Persist" });
 				expect(todo.lookup).toHaveBeenCalledTimes(1);
 				expect(todo.state.persisted).toEqual([
-					[{ name: "Ship", tasks: [{ content: "Persist", status: "completed" }] }],
+					{ phases: [{ name: "Ship", tasks: [{ content: "Persist", status: "completed" }] }], op: "done" },
 				]);
 				expect(todo.statuses).toEqual([expect.objectContaining({ op: "todo", committed: true })]);
 				await todo.call({ op: "view" });

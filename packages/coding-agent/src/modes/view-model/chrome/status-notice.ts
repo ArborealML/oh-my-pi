@@ -3,6 +3,8 @@
  * the host, icon, lifetime or widget. Unclassified output must remain readable.
  */
 export interface ShowStatusOptions {
+	/** The companion already displays this receipt on the corresponding tool. */
+	onTool?: boolean;
 	/** State and compaction are visible elsewhere; receipts confirm invisible effects; hints need attention. */
 	kind?: "state" | "compaction" | "receipt" | "hint" | "result";
 	/** Dim the ANSI transcript line (default true). */

@@ -14,7 +14,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { AgentChatPage, AgentChatQuery } from "../modes/companion-bridge";
-import type { TodoPhase } from "../tools/details/todo";
+import type { TodoOperation, TodoPhase } from "../tools/details/todo";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
@@ -415,7 +415,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Replace the todo phases of the session. */
 	setTodoPhases(phases: TodoPhase[]): void;
 	/** Replace the list from outside the `todo` tool: update the cache and record a `user_todo_edit` entry so reloads keep it. */
-	commitTodoPhases(phases: TodoPhase[]): void;
+	commitTodoPhases(phases: TodoPhase[], op?: TodoOperation): void;
 	/** Registered tool by name. */
 	getToolByName(name: string): AgentTool | undefined;
 	/** Whether a built-in tool with this name is registered. */

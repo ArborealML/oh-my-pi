@@ -71,6 +71,7 @@ import { continuesConversation } from "./utils/conversation-position";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 
 export interface ControlState {
+	reviews?: true;
 	running: boolean;
 	ownerWaiting?: boolean;
 	loadFailures?: string[];

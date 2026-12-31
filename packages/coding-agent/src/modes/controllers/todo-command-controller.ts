@@ -6,7 +6,7 @@ import {
 	phasesToMarkdown,
 	resolveTodoMarkdownPath,
 } from "../../tools/todo";
-import type { TodoPhase } from "../../tools/details/todo";
+import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
 import {
 	findPhaseFuzzy,
 	findTaskFuzzy,
@@ -227,7 +227,7 @@ export class TodoCommandController {
 			status: "pending",
 		});
 
-		this.#commit(next, `/todo append → ${targetPhase.name}`);
+		this.#commit(next, `/todo append → ${targetPhase.name}`, "append");
 		this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`, feedback.state);
 	}
 
@@ -249,7 +249,7 @@ export class TodoCommandController {
 			this.ctx.showError(errors.join("; "));
 			return;
 		}
-		this.#commit(phases, `/todo start ${hit.task.content}`);
+		this.#commit(phases, `/todo start ${hit.task.content}`, "start");
 		this.ctx.showStatus(`Started: ${hit.task.content}`, feedback.state);
 	}
 
@@ -266,7 +266,7 @@ export class TodoCommandController {
 				this.ctx.showError(errors.join("; "));
 				return;
 			}
-			this.#commit(phases, `/todo ${op} (all)`);
+			this.#commit(phases, `/todo ${op} (all)`, op);
 			this.ctx.showStatus(`Marked all tasks ${target}.`, feedback.state);
 			return;
 		}
@@ -278,7 +278,7 @@ export class TodoCommandController {
 				this.ctx.showError(errors.join("; "));
 				return;
 			}
-			this.#commit(phases, `/todo ${op} ${taskHit.task.content}`);
+			this.#commit(phases, `/todo ${op} ${taskHit.task.content}`, op);
 			this.ctx.showStatus(`Marked ${target}: ${taskHit.task.content}`, feedback.state);
 			return;
 		}
@@ -290,7 +290,7 @@ export class TodoCommandController {
 				this.ctx.showError(errors.join("; "));
 				return;
 			}
-			this.#commit(phases, `/todo ${op} ${phaseHit.name}`);
+			this.#commit(phases, `/todo ${op} ${phaseHit.name}`, op);
 			this.ctx.showStatus(`Marked phase ${phaseHit.name} ${target}.`, feedback.state);
 			return;
 		}
@@ -302,7 +302,7 @@ export class TodoCommandController {
 		const current = this.#currentPhases();
 		const trimmed = rest.trim();
 		if (!trimmed) {
-			this.#commit([], "/todo rm (all)", { removed: true });
+			this.#commit([], "/todo rm (all)", "rm");
 			this.ctx.showStatus("Cleared all todos.", feedback.state);
 			return;
 		}
@@ -313,7 +313,7 @@ export class TodoCommandController {
 				this.ctx.showError(errors.join("; "));
 				return;
 			}
-			this.#commit(phases, `/todo rm ${taskHit.task.content}`, { removed: true });
+			this.#commit(phases, `/todo rm ${taskHit.task.content}`, "rm");
 			this.ctx.showStatus(`Removed: ${taskHit.task.content}`, feedback.state);
 			return;
 		}
@@ -324,7 +324,7 @@ export class TodoCommandController {
 				this.ctx.showError(errors.join("; "));
 				return;
 			}
-			this.#commit(phases, `/todo rm ${phaseHit.name}`, { removed: true });
+			this.#commit(phases, `/todo rm ${phaseHit.name}`, "rm");
 			this.ctx.showStatus(`Removed phase: ${phaseHit.name}`, feedback.state);
 			return;
 		}
@@ -367,15 +367,16 @@ export class TodoCommandController {
 		}
 	}
 
-	#commit(nextPhases: TodoPhase[], action: string, opts?: { removed?: boolean }): void {
+	#commit(nextPhases: TodoPhase[], action: string, op?: TodoOperation): void {
 		// Commit first so HUD visibility binds to the new canonical source.
-		this.ctx.session.commitTodoPhases(nextPhases);
+		if (op) this.ctx.session.commitTodoPhases(nextPhases, op);
+		else this.ctx.session.commitTodoPhases(nextPhases);
 		this.ctx.setTodos(nextPhases);
 
 		// 3. Inject system reminder so the agent learns about the change next turn.
 		//    Removals carry explicit intent so the agent does not rebuild the
 		//    cleared/removed items on its next turn (issue #5258).
-		const reminderText = buildSystemReminder(action, nextPhases, opts?.removed ?? false);
+		const reminderText = buildSystemReminder(action, nextPhases, op === "rm");
 		const message = {
 			role: "developer" as const,
 			content: [{ type: "text" as const, text: reminderText }],
