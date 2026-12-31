@@ -1730,6 +1730,50 @@ it("returns only safe, bounded model identifiers and includes residency only on 
 	}
 });
 
+it("sends disabled AIR models only as masked catalog hints, never as load targets", async () => {
+	const connection = link(async () => {}, {
+		controls: {
+			snapshot: () => ({ running: false, queue: [], agents: [] }),
+			*models(): IterableIterator<[string, number, true?, string?]> {
+				yield ["air/ready", 32768, true];
+				yield ["air/large", 0, undefined, "Needs GPU 1."];
+				yield ["air/other", 0, undefined, "private-value"];
+				yield ["air/private-value", 0, undefined, "Offline"];
+			},
+			execute: async () => {
+				throw new Error("Unexpected selection.");
+			},
+			dispose: () => {},
+		},
+		mask: text => text.replaceAll("private-value", "[masked]"),
+	});
+	try {
+		const { state } = await connection.next("state");
+		for (const catalog of [false, true]) {
+			const request = `list-${catalog}`;
+			connection.send({ type: "models", id: "first", revision: state.revision, request, catalog });
+			expect(await connection.next("completions")).toEqual({
+				type: "completions",
+				id: "first",
+				request,
+				items: ["air/ready"],
+				windows: [32768],
+				...(catalog
+					? {
+							airResident: ["air/ready"],
+							airUnavailable: {
+								"air/large": "Needs GPU 1.",
+								"air/other": "AIR cannot run this model with the current configuration.",
+							},
+						}
+					: {}),
+			});
+		}
+	} finally {
+		connection.close();
+	}
+});
+
 it("allows next-turn selection only after a pending submission starts running", async () => {
 	const finish = Promise.withResolvers<void>();
 	const state: ControlState = {

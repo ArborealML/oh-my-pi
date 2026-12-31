@@ -33,7 +33,7 @@
 - OMP Companion now confirms uploads when the agent starts the turn, without waiting for the reply.
 - With a compatible hub, OMP records Companion submissions before dispatch. A device can check delivery after a disconnect without repeating the command.
 - Check each model’s context limit in OMP Companion and change the active session’s model without changing your default.
-- The Arbalest model picker can list AIR models that are not loaded yet.
+- The Arbalest model picker lists unloaded AIR models. With the updated AIR extension, it also explains why a model is unavailable without making it eligible for automatic selection.
 - Navigate the model and reasoning effort pickers from OMP Companion with `/switch` and `/effort`.
 - Open Model Hub with `/model` in OMP Companion to assign models to roles. Sign in from the terminal.
 - Edit a pending follow-up or cancel a pending message without recalling the rest of the queue.

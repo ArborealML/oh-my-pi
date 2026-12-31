@@ -320,6 +320,37 @@ it("lists eligible unloaded AIR models on opt-in but requires fresh residency to
 	expect(controls.snapshot().model).toBe("air/publisher/other");
 });
 
+it.each([false, true])("isolates unavailable AIR choices from selection (provider disabled: %s)", async disabled => {
+	const ordinary = testModel({ id: "ordinary" });
+	const { session, sessionManager } = harness.create({
+		model: ordinary,
+		settings: { enabledModels: ["test/ordinary", "air/allowed/*"], disabledProviders: disabled ? ["air"] : [] },
+	});
+	spyOn(session.modelRegistry, "getAvailable").mockReturnValue([ordinary]);
+	const eventBus = new EventBus();
+	const mode = { session, sessionManager, eventBus, hasPendingSubmission: () => false, compactionQueuedMessages: [] };
+	const controls = createCompanionControls(mode as unknown as InteractiveMode, { terminalOnly: () => false });
+	controlsToDispose.push(controls);
+	const id = "allowed/large";
+	eventBus.on("air:resident-models:v1", data => {
+		const query = data as { accept(ids: Set<string>, unavailable: Map<string, string>): void };
+		query.accept(
+			new Set([id]),
+			new Map([
+				[id, "Needs GPU 1."],
+				["hidden", "Private."],
+			]),
+		);
+	});
+	const regular = [["test/ordinary", ordinary.contextWindow]];
+	expect([...controls.models!(true)]).toEqual(
+		disabled ? regular : [...regular, [`air/${id}`, 0, undefined, "Needs GPU 1."]],
+	);
+	expect([...controls.models!()]).toEqual(regular);
+	expect(session.getAvailableModels().map(model => model.id)).toEqual([ordinary.id]);
+	await expect(controls.execute({ op: "model", target: `air/${id}` })).rejects.toThrow("not available");
+});
+
 it.each(["steer", "followUp"] as const)("refuses stale %s after preparing the text", async op => {
 	using dir = TempDir.createSync("omp-companion-queue-");
 	const authStorage = await AuthStorage.create(":memory:");

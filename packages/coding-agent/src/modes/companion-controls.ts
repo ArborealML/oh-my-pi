@@ -6,12 +6,19 @@ import {
 	type QueuedMessageQueue,
 } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
 import { richTextToPlainCopy } from "../atoms";
 import type { CollabGuestLink } from "../collab/guest";
-import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
+import {
+	disabledProviderIds,
+	filterAvailableModelsByEnabledPatterns,
+	formatModelString,
+	formatModelStringWithRouting,
+} from "../config/model-resolver";
+import { cfgEnabledModels } from "../config/model-settings";
 import { startupFailureNames } from "../extensibility/extensions/load-errors";
 import type { GoalMutationAdmission } from "../goals/runtime";
 import { IrcBus } from "../irc/bus";
@@ -147,7 +154,9 @@ export interface CompanionControls {
 	snapshot(): ControlState;
 	/** Local identity only: invalidate the wire revision when a run or its active user prompt changes. */
 	inputRun?(): object | undefined;
-	models?(catalog?: true): Iterable<readonly [id: string, contextWindow: number, airResident?: true]>;
+	models?(
+		catalog?: true,
+	): Iterable<readonly [id: string, contextWindow: number, airResident?: true, unavailable?: string]>;
 	agentChat?(target: string, verify: () => void): Promise<AgentChatTranscript | RemoteAgentChatTranscript>;
 	/** Host-only identity and journal access. Neither raw value is a wire field. */
 	todoBranch?(): readonly SessionEntry[] | undefined;
@@ -399,15 +408,17 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 		}
 	};
 
-	const residentAirModels = (current: Scope): ReadonlySet<string> | undefined => {
-		let models: ReadonlySet<string> | undefined;
+	const airModels = (current: Scope) => {
+		let resident: ReadonlySet<string> | undefined;
+		let unavailable: ReadonlyMap<string, string> | undefined;
 		mode.eventBus?.emit(AIR_RESIDENT_MODELS_EVENT, {
 			sessionId: current.id,
-			accept(active: ReadonlySet<string>) {
-				models = active;
+			accept(active: ReadonlySet<string>, disabled?: ReadonlyMap<string, string>) {
+				resident = active;
+				unavailable = disabled;
 			},
 		});
-		return models;
+		return { resident, unavailable };
 	};
 
 	return {
@@ -597,14 +608,15 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			};
 		},
 
-		*models(catalog): IterableIterator<[string, number, true?]> {
+		*models(catalog): IterableIterator<[string, number, true?, string?]> {
 			if (disposed) throw new Error("The Companion link is closed.");
 			const current = currentScope();
 			verifyModelSelection(current);
-			const activeAir = residentAirModels(current);
+			const { resident: activeAir, unavailable } = airModels(current);
 			const identifiers = new Map<string, Model | undefined>();
 			for (const model of current.session.getAvailableModels()) {
-				if (model.provider.includes("/") || (!catalog && model.provider === "air" && !activeAir?.has(model.id)))
+				if (model.provider.includes("/")) continue;
+				if (model.provider === "air" && (unavailable?.has(model.id) || (!catalog && !activeAir?.has(model.id))))
 					continue;
 				const id = formatModelString(model);
 				identifiers.set(id, identifiers.has(id) ? undefined : model);
@@ -620,6 +632,40 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			if (catalog) {
 				for (const [id, model] of identifiers) {
 					if (model?.provider === "air" && !activeAir?.has(model.id)) yield [id, model.contextWindow ?? 0];
+				}
+				if (!unavailable?.size || disabledProviderIds(current.session.settings).has("air")) return;
+				const { settings, modelRegistry } = current.session;
+				const patterns = cfgEnabledModels.get(settings);
+				let allowed: Set<string> | undefined;
+				if (patterns?.length) {
+					// Resolve globs, ambiguous names and role aliases against the full pool.
+					// These catalog entries have no endpoint and never enter the registry.
+					const pool = modelRegistry
+						.getAvailable()
+						.filter(model => model.provider !== "air" || !unavailable.has(model.id));
+					for (const id of unavailable.keys()) {
+						pool.push(
+							buildModel({
+								id,
+								name: id,
+								provider: "air",
+								api: "openai-completions",
+								baseUrl: "",
+								input: [],
+								contextWindow: null,
+								maxTokens: null,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							}),
+						);
+					}
+					allowed = new Set(
+						filterAvailableModelsByEnabledPatterns(pool, patterns, settings)
+							.filter(model => model.provider === "air")
+							.map(model => model.id),
+					);
+				}
+				for (const [id, reason] of unavailable) {
+					if (!allowed || allowed.has(id)) yield [`air/${id}`, 0, undefined, reason];
 				}
 			}
 		},
@@ -703,7 +749,10 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					const provider = target.slice(0, separator);
 					const id = target.slice(separator + 1);
 					const find = () => {
-						if (provider === "air" && !residentAirModels(current)?.has(id)) return undefined;
+						if (provider === "air") {
+							const { resident, unavailable } = airModels(current);
+							if (!resident?.has(id) || unavailable?.has(id)) return undefined;
+						}
 						const models = session.getAvailableModels();
 						let match: (typeof models)[number] | undefined;
 						for (const model of models) {

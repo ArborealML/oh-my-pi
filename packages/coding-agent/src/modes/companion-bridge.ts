@@ -1269,14 +1269,32 @@ export class CompanionBridge {
 			const items: string[] = [];
 			const windows: number[] = [];
 			const airResident: string[] | undefined = command.catalog ? [] : undefined;
-			for (const [item, window, resident] of controls.models(command.catalog)) {
+			let airUnavailable: Record<string, string> | undefined;
+			let count = 0;
+			for (const [item, window, resident, reason] of controls.models(command.catalog)) {
 				if (!this.#safeModelId(item)) continue;
-				items.push(item);
-				windows.push(Number.isSafeInteger(window) && window > 0 ? window : 0);
-				if (resident) airResident?.push(item);
-				if (items.length === MAX_MODELS) break;
+				if (reason !== undefined) {
+					// Older clients must not interpret a disabled entry as an invitation to load.
+					if (!command.catalog || !item.startsWith("air/")) continue;
+					airUnavailable ??= {};
+					airUnavailable[item] =
+						this.#decisionText(reason, 1024) ?? "AIR cannot run this model with the current configuration.";
+				} else {
+					items.push(item);
+					windows.push(Number.isSafeInteger(window) && window > 0 ? window : 0);
+					if (resident) airResident?.push(item);
+				}
+				if (++count === MAX_MODELS) break;
 			}
-			this.#send(socket, { type: "completions", id: view.id, request: command.request, items, windows, airResident });
+			this.#send(socket, {
+				type: "completions",
+				id: view.id,
+				request: command.request,
+				items,
+				windows,
+				airResident,
+				airUnavailable,
+			});
 			return true;
 		}
 		if (command.type === "complete") {
