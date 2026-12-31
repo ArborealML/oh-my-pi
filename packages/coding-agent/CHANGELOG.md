@@ -55,6 +55,7 @@
 
 ### Fixed
 
+- `/restart` from Arbalest or the terminal reopens the same managed session without a separate resume command.
 - Fixed split cloning in Arbalest incorrectly reporting a changed session when a read split a Unicode escape in saved history.
 - Clone a running conversation from the history saved when the terminal receives the request. Later tool results stay in the original conversation.
 - Isolated bridge tests from the running terminal’s notification folder so test failures no longer appear in Arbalest.

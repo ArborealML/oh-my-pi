@@ -1511,6 +1511,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	#streamPublisher: StreamPublisher | undefined;
 	#companion: CompanionBridge | undefined;
+	#companionRestart: InteractiveModeInitOptions["companionRestart"];
 	#ownerRuntime?: { session: AgentSession; id: string; runtime: OwnerRequestRuntime };
 	#companionStartupSettled = false;
 	#companionInstallation: CompanionInstallation | undefined;
@@ -2593,6 +2594,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async init(options: InteractiveModeInitOptions = {}): Promise<void> {
 		if (this.isInitialized) return;
+		this.#companionRestart = options.companionRestart;
 		// Picker and composer marks show this session's models.yml icons, not another registry's.
 		showProviderIconsFrom(this.session.modelRegistry.modelsConfigPath());
 		if (options.suppressWelcomeIntro) this.#frame.welcome.skipIntro();
@@ -6638,7 +6640,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				releaseInput();
 				return;
 			}
-			const closing = upgrade ? this.#relaunch(upgrade) : this.#closeForManagedUpgrade(restore);
+			const closing = upgrade ? this.#relaunch(upgrade) : this.#closeForManagedRestart(restore);
 			void closing
 				.finally(() => {
 					releaseInput();
@@ -6649,9 +6651,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
-	async #closeForManagedUpgrade(restore: boolean): Promise<void> {
+	async #closeForManagedRestart(restore: boolean): Promise<void> {
 		try {
-			await this.#teardown({ cooperativeRestart: true, reason: restore ? postmortem.Reason.EXIT : undefined });
+			await this.#teardown({ closeAdmission: true, reason: restore ? postmortem.Reason.EXIT : undefined });
 		} catch (error) {
 			this.#handleTeardownError("restart", error);
 			return;
@@ -7705,13 +7707,37 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * Tear down as a process exit, then relaunch with the original argv, restoring this session when on disk.
-	 * The teardown cuts running turns off (main and subagents) instead of stopping them, so the relaunch goes on
-	 * with them through `--restore` exactly as after a crash.
-	 * POSIX replaces the process image; the Windows launcher waits for this runtime to exit before relaunching.
+	 * Tear down as a process exit so the replacement can restore this session and interrupted turns.
+	 * Managed sessions reopen through their own supervisor. Other terminals relaunch with the original argv.
 	 */
 	async restart(): Promise<void> {
 		if (this.#isShuttingDown || this.#blockTuningCommand()) return;
+		if (this.#companionRestart) {
+			if (
+				!this.#companionStartupSettled ||
+				this.shutdownRequested ||
+				this.session.isDisposed ||
+				this.session.isSessionTransitioning ||
+				this.session.isAborting
+			) {
+				throw new Error("Wait for the session to finish its current operation before restarting.");
+			}
+			// Arm the exact managed journal before closing. A refusal must leave the terminal open.
+			this.#companionRestart(undefined, true);
+			this.#beginClose();
+			this.composer.setDisableSubmit(true);
+			// Give the slash command a chance to return its receipt before closing the bridge.
+			setImmediate(() => {
+				void this.#closeForManagedRestart(true)
+					.finally(() => {
+						if (!this.#isShuttingDown && !this.session.isDisposed) this.composer.setDisableSubmit(false);
+					})
+					.catch(error =>
+						logger.warn("Could not close the managed terminal for restart", { error: errorMessage(error) }),
+					);
+			});
+			return;
+		}
 		try {
 			// Bun can return a cached process.cwd() after the directory is unlinked. Linux fails
 			// `realpath(".")`; macOS still resolves the removed path, so stat what it names.
@@ -7731,7 +7757,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #relaunch(upgrade?: LocalCompanionUpgrade): Promise<void> {
 		try {
 			await this.#teardown({
-				cooperativeRestart: upgrade !== undefined,
+				closeAdmission: upgrade !== undefined,
 				reason: upgrade?.restore === false ? undefined : postmortem.Reason.EXIT,
 			});
 		} catch (error) {
@@ -7835,11 +7861,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #teardown(options?: {
 		clearResume?: boolean;
 		reason?: postmortem.Reason;
-		cooperativeRestart?: boolean;
+		closeAdmission?: boolean;
 	}): Promise<void> {
-		// The restart already claimed a quiet boundary and, for an active run, marked it interrupted.
-		// Shut the session's admission gate before recorder, collaboration or UI teardown can yield.
-		if (options?.cooperativeRestart) this.session.beginDispose();
+		// Close admission before recorder, collaboration or UI teardown can yield.
+		if (options?.closeAdmission) this.session.beginDispose();
 		// A loop condition, auto-submit or goal continuation must not fire into a disposing session.
 		this.#abortLoopCondition();
 		this.#cancelLoopAutoSubmit();

@@ -36,11 +36,14 @@ describe("Companion tuning runtime", () => {
 			const remote = input.setupEditorSubmitHandler();
 			const sessionId = t.ctx.sessionManager.getSessionId();
 			await expect(remote("/tan check the provider", sessionId)).rejects.toThrow("protected tuning session");
+			await expect(remote("/restart", sessionId)).rejects.toThrow("protected tuning session");
 			await expect(remote("!!echo bypass", sessionId)).rejects.toThrow("protected tuning session");
 			await expect(remote("$ print('bypass')", sessionId)).rejects.toThrow("protected tuning session");
 
 			await submitDraft(t.editor, "/resume");
 			expect(t.editor.text()).toBe("/resume");
+			await submitDraft(t.editor, "/restart");
+			expect(t.editor.text()).toBe("/restart");
 			expect(t.session.prompt).not.toHaveBeenCalled();
 
 			await remote("How should I compare these models?", sessionId);

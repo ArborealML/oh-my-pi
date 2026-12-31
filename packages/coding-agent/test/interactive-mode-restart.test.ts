@@ -3,7 +3,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import * as restartSupervisor from "@oh-my-pi/pi-coding-agent/cli/restart-supervisor";
 import { applyStartupCwd } from "@oh-my-pi/pi-coding-agent/cli/startup-cwd";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -11,12 +13,16 @@ import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { hasRestorableTurn, INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveRestartCmd } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import * as natives from "@oh-my-pi/pi-natives";
-import { getProjectDir, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, postmortem, setProjectDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal } from "./helpers/mode-terminal";
+import { submitDraft } from "./helpers/tcodingagen16";
+import { createModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode restart", () => {
 	let tempDir: TempDir;
@@ -231,4 +237,60 @@ describe("InteractiveMode restart", () => {
 			}
 		},
 	);
+});
+
+it("saves a running managed turn as interrupted before the terminal exits for restart", async () => {
+	const requested = Promise.withResolvers<void>();
+	const model = createMockModel({
+		responses: [
+			() => {
+				requested.resolve();
+				return { delayMs: 60_000, content: ["not yet delivered"] };
+			},
+		],
+	});
+	const h = await createModeHarness({
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		agent: { getApiKey: () => "test-key", convertToLlm, streamFn: model.stream },
+		session: () => ({
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false }),
+		}),
+	});
+	const quit = Promise.withResolvers<void>();
+	const arm = vi.fn((_upgrade?: string, _restore?: boolean) => {});
+	// Contain either restart path in this test process.
+	vi.spyOn(restartSupervisor, "requestSupervisedRestart").mockResolvedValue();
+	vi.spyOn(postmortem, "cleanup").mockResolvedValue();
+	vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
+	vi.spyOn(postmortem, "quit").mockImplementation(async () => quit.resolve());
+	try {
+		await h.mode.init({ suppressWelcomeIntro: true, companionRestart: arm });
+		h.mode.settleStartupRun();
+		const manager = h.session.sessionManager;
+		const running = h.session.prompt("Work in progress at restart");
+		try {
+			await withTimeout(requested.promise, 2_000, "The test turn did not start");
+			await submitDraft(h.mode.composer, "/restart");
+			await withTimeout(quit.promise, 2_000, "The managed terminal did not finish restart teardown");
+			expect(arm).toHaveBeenCalledWith(undefined, true);
+		} finally {
+			await h.session.dispose();
+			await running;
+		}
+
+		const saved = await SessionManager.open(manager.getSessionFile()!, h.dir);
+		try {
+			const entries = saved.getBranch();
+			expect(hasRestorableTurn(entries)).toBe(true);
+			const lastAssistant = entries.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+			expect(lastAssistant).toMatchObject({
+				type: "message",
+				message: { role: "assistant", stopReason: "aborted", errorMessage: INTERRUPTED_TURN_ERROR },
+			});
+		} finally {
+			await saved.close();
+		}
+	} finally {
+		await h.dispose();
+	}
 });
