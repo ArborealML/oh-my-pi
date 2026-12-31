@@ -2,10 +2,11 @@ import * as fsSync from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as tty from "node:tty";
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
+import { modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, hasFsCode, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
 import {
@@ -143,7 +144,12 @@ import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "./system-prompt";
 import type { RestoreOutcome } from "./task/restore";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
-import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingLevel } from "./thinking/levels";
+import {
+	AUTO_THINKING,
+	automaticThinkingLevel,
+	concreteThinkingLevel,
+	parseConfiguredThinkingLevel,
+} from "./thinking/levels";
 import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
@@ -684,21 +690,105 @@ function rebuildScopedModelsInBackground(
  */
 const ORPHAN_HANGUP_GRACE_MS = 150_000;
 
+interface ApprovedCompanionSelection {
+	model: string;
+	effort?: string;
+	refuse(message: string): never;
+}
+
 interface ApprovedCompanionStart {
 	prompt: string;
+	selection?: ApprovedCompanionSelection;
 	waitForAcceptance(): Promise<void>;
 	dispatched(): void;
 	admit(): void;
 }
 
+type ApprovedModelRegistry = Pick<ModelRegistry, "find" | "hasConfiguredAuth">;
+type ApprovedModelSession = Pick<AgentSession, "model" | "configuredThinkingLevel"> & {
+	modelRegistry: ApprovedModelRegistry;
+};
+
+function findApprovedModel(registry: ApprovedModelRegistry, identity: string): Model | undefined {
+	const slash = identity.indexOf("/");
+	const provider = identity.slice(0, slash);
+	const id = identity.slice(slash + 1);
+	const model = registry.find(provider, id);
+	// The registry also recognizes aliases. Approval is for the exact chat model, not an alias.
+	if (
+		model &&
+		model.provider === provider &&
+		model.id === id &&
+		modelKind(model) === "chat" &&
+		registry.hasConfiguredAuth(model)
+	) {
+		return model;
+	}
+}
+
+function supportsApprovedEffort(model: Model, effort: string): boolean {
+	const levels = getSupportedEfforts(model);
+	return (
+		levels.length > 0 &&
+		(effort === AUTO_THINKING || effort === ThinkingLevel.Off || levels.some(level => level === effort))
+	);
+}
+
+const APPROVED_MODEL_UNAVAILABLE = "The approved model is unavailable in the new chat. Choose a model and try again.";
+const APPROVED_EFFORT_UNAVAILABLE =
+	"The approved effort is unavailable for this model. Choose an effort and try again.";
+
+function applyApprovedCompanionOptions(
+	options: CreateAgentSessionOptions,
+	selection: ApprovedCompanionSelection,
+): void {
+	const effort = parseConfiguredThinkingLevel(selection.effort);
+	if (selection.effort !== undefined && (effort !== selection.effort || effort === ThinkingLevel.Inherit)) {
+		selection.refuse(APPROVED_EFFORT_UNAVAILABLE);
+	}
+	// A scope can seed a different startup model and effort. Keep it for cycling only.
+	delete options.model;
+	options.thinkingLevel = effort;
+	options.resolveStartupModel = async registry => {
+		let model = findApprovedModel(registry, selection.model);
+		if (!model) {
+			const provider = selection.model.slice(0, selection.model.indexOf("/"));
+			await registry.refreshDiscoverableProviders([provider], "online-if-uncached");
+			model = findApprovedModel(registry, selection.model);
+		}
+		if (!model) return selection.refuse(APPROVED_MODEL_UNAVAILABLE);
+		if (effort !== undefined && !supportsApprovedEffort(model, effort)) {
+			selection.refuse(APPROVED_EFFORT_UNAVAILABLE);
+		}
+		return model;
+	};
+}
+
+function verifyApprovedCompanionSelection(session: ApprovedModelSession, selection: ApprovedCompanionSelection): void {
+	const model = session.model;
+	if (!model || !modelsAreEqual(model, findApprovedModel(session.modelRegistry, selection.model))) {
+		return selection.refuse(APPROVED_MODEL_UNAVAILABLE);
+	}
+	const effort = selection.effort;
+	if (
+		effort !== undefined &&
+		(session.configuredThinkingLevel() !== effort || !supportsApprovedEffort(model, effort))
+	) {
+		selection.refuse(APPROVED_EFFORT_UNAVAILABLE);
+	}
+}
+
 /** Hand off a plain prompt. A later turn error does not undo a durable launch receipt. */
 export async function submitApprovedCompanionStart(
-	session: Pick<AgentSession, "prompt" | "sessionManager">,
+	session: Pick<AgentSession, "prompt" | "sessionManager"> & ApprovedModelSession,
 	start: ApprovedCompanionStart,
 	verify: () => void,
 	settleStartup: () => void,
 ): Promise<boolean> {
 	await start.waitForAcceptance();
+	verify();
+	const selection = start.selection;
+	if (selection) verifyApprovedCompanionSelection(session, selection);
 	const manager = session.sessionManager;
 	const submittedAt = Date.now();
 	const attempt: { dispatched: boolean; entry?: SessionEntry; receipt?: Promise<void> } = { dispatched: false };
@@ -733,8 +823,19 @@ export async function submitApprovedCompanionStart(
 	manager.onEntryAppended = onEntryAppended;
 	try {
 		let promptFailed = false;
+		let selectionRefusal: unknown;
+		const verifyAdmission = selection
+			? () => {
+					verify();
+					try {
+						verifyApprovedCompanionSelection(session, selection);
+					} catch (error) {
+						selectionRefusal = error;
+						throw error;
+					}
+				}
+			: verify;
 		try {
-			verify();
 			await session.prompt(start.prompt, {
 				submittedAt,
 				attribution: "user",
@@ -743,7 +844,7 @@ export async function submitApprovedCompanionStart(
 				parseUserShortcuts: false,
 				throwOnDrop: true,
 				notifyOnDrop: false,
-				verifyPromptAdmission: verify,
+				verifyPromptAdmission: verifyAdmission,
 				onPromptDispatched: () => {
 					if (attempt.dispatched) return;
 					attempt.dispatched = true;
@@ -755,7 +856,7 @@ export async function submitApprovedCompanionStart(
 			promptFailed = true;
 		}
 		// A fulfilled prompt call can still refuse a turn at the cost cap.
-		if (!attempt.receipt) throw new Error("OMP did not start the approved prompt");
+		if (!attempt.receipt) throw selectionRefusal ?? new Error("OMP did not start the approved prompt");
 		try {
 			await attempt.receipt;
 		} catch {
@@ -794,6 +895,7 @@ async function runInteractiveMode(
 	managed?: RunRootCommandDependencies["companionLaunch"],
 ): Promise<void> {
 	const approvedStart = managed?.resumed === false ? managed.approvedStart : undefined;
+	const approvedSelection = approvedStart?.selection;
 	const protectedTuning = tuningAdvisor() !== undefined;
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -821,10 +923,12 @@ async function runInteractiveMode(
 
 	try {
 		// Cold-launch gate: the setup wizard barrel is heavy, so load it only when setup is stale,
-		// forced, or the startup splash needs its renderer.
+		// forced, or the startup splash needs its renderer. The wizard can replace the approved model.
 		const storedSetupVersion = cfgSetupVersion.get(settings);
 		const setupWizard: typeof SetupWizardModule | undefined =
-			!protectedTuning && (forceSetupWizard || storedSetupVersion < CURRENT_SETUP_VERSION || showStartupSplash)
+			!protectedTuning &&
+			!approvedSelection &&
+			(forceSetupWizard || storedSetupVersion < CURRENT_SETUP_VERSION || showStartupSplash)
 				? await import("./modes/setup")
 				: undefined;
 		const setupOptions = {
@@ -2345,6 +2449,8 @@ export async function runRootCommand(
 				"SQLite lock protection is unavailable with this Bun build: reading omp's own databases from inside omp (e.g. `grep -r ~/.omp`, `cp ~/.omp/agent/agent.db`) can corrupt them. Avoid it, and report this with your Bun version (#15586).",
 			);
 		}
+		const approvedSelection =
+			deps.companionLaunch?.resumed === false ? deps.companionLaunch.approvedStart?.selection : undefined;
 		const buildStartupSessionOptions = async (
 			manager: SessionManager | undefined,
 		): Promise<CreateAgentSessionOptions> => {
@@ -2399,6 +2505,7 @@ export async function runRootCommand(
 				hydrateLaunchModelCaches,
 				outputSchema,
 			);
+			if (approvedSelection) applyApprovedCompanionOptions(options, approvedSelection);
 			return Object.assign(options, {
 				authStorage,
 				modelRegistry,
@@ -2495,9 +2602,11 @@ export async function runRootCommand(
 		const eventBus = new EventBus();
 		const subagentEventBus = new EventBus();
 		// Interactive launches bind startup-safe extensions after the composer accepts input, unless argv may
-		// carry extension flags, `--tools` must validate extension tools, or a restored transcript needs renderers.
+		// carry extension flags, `--tools` needs extension tools, the approved model needs its provider,
+		// or a restored transcript needs renderers.
 		const deferStartupSafeExtensions =
 			isInteractive &&
+			!approvedSelection &&
 			parsedArgs.unrecognizedFlags.length === 0 &&
 			!parsedArgs.tools?.length &&
 			!(resuming || parsedArgs.restore);
@@ -2663,6 +2772,14 @@ export async function runRootCommand(
 			hydrateDeferredModelCaches,
 			startDeferredInteractiveWork,
 		} = createdSession;
+		if (approvedSelection) {
+			try {
+				verifyApprovedCompanionSelection(session, approvedSelection);
+			} catch (error) {
+				await disposeSessionQuietly(session);
+				throw error;
+			}
+		}
 		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
 		if (lockedAdvisor) assertTuningModel(lockedAdvisor, session.model);
 		else if (isInteractive || isRpcMode(mode)) {

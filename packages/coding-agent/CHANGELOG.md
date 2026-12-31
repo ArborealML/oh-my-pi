@@ -4,6 +4,9 @@
 
 ### Added
 
+- Follow live Bash output in Arbalest and open a command from chat in the terminal panel.
+- Review an interactive command in My Tasks before you run it. The agent receives the exit status, not the terminal input or output.
+- Review and change the starting folder, model and reasoning effort when an agent proposes a new Arbalest session.
 - With the updated Antigravity extension, agents can send IRC messages and update their own Arbalest to-do lists.
 - Agents can send work, decisions, reviews, and questions to My Tasks in Arbalest and continue working until they need a reply.
 - Arbalest can show how long a work block took in live chats and subagent history when the messages have recorded times.

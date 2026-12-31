@@ -66,8 +66,9 @@ async function makeJournal(dir: string): Promise<SessionManager> {
 }
 
 interface LinkOptions {
-	early?: boolean;
+	early?: boolean | OwnerEvent;
 	managed?: boolean;
+	task?: OwnerAssignment;
 	activeSession?: () => AgentSession;
 }
 
@@ -102,8 +103,8 @@ function link(manager: SessionManager, branch = "original", options?: LinkOption
 		send: (request, run, action) => {
 			frames.push({ request, run, action });
 			queueMicrotask(() => {
-				if (action.op === "wait" && options?.early) ready(run);
-				const event = action.op === "get" ? { ...empty, detail: assignment } : empty;
+				if (action.op === "wait" && options?.early) ready(run, options.early === true ? answer : options.early);
+				const event = action.op === "get" ? { ...empty, detail: options?.task ?? assignment } : empty;
 				runtime.receive({ type: "owner_result", id, request, run, event });
 				if (action.op === "ack") acknowledged.resolve();
 			});
@@ -206,6 +207,94 @@ describe("wait for an owner assignment", () => {
 			host.runtime.committed(message);
 			await host.acknowledged;
 			expect(host.deliveries).toEqual([]);
+		} finally {
+			host.runtime.close();
+			await manager.close();
+		}
+	});
+
+	const terminalTask: OwnerAssignment = {
+		...assignment,
+		brief: {
+			...assignment.brief,
+			kind: "work",
+			title: "Restart the service",
+			terminal: { argv: ["/usr/bin/systemctl", "restart", "example"], elevated: true },
+		},
+	};
+
+	test.each([
+		["terminal_exit", "completed", "7", "exited with status 7"],
+		["terminal_cancelled", "withdrawn", "", "terminal run was cancelled"],
+		["decline", "declined", "", "owner declined"],
+		["withdraw", "withdrawn", "", "request was withdrawn"],
+		["complete", "completed", "0", "No terminal outcome could be confirmed"],
+		["terminal_exit", "completed", "7\n", "No terminal outcome could be confirmed"],
+		["terminal_exit", "completed", "2147483648", "No terminal outcome could be confirmed"],
+	] as const)(
+		"a private wait treats %s with status %s and exit text %j safely",
+		async (op, status, text, reported) => {
+			using dir = TempDir.createSync("owner-terminal-wait-");
+			const manager = await makeJournal(dir.path());
+			const privateData = "private-terminal-data";
+			const detail: OwnerAssignment = {
+				...terminalTask,
+				status,
+				history: [
+					{
+						at: 3,
+						author: "Companion",
+						op,
+						revision: terminalTask.revision,
+						reply: { text, choice: privateData, files: [{ name: "capture.txt", data: privateData }] },
+					},
+				],
+			};
+			const host = link(manager, "original", { task: terminalTask, early: { ...empty, detail } });
+			try {
+				const result = await new WaitTool(tools(dir.path(), host.runtime)).execute("wait-terminal", {
+					owner: terminalTask.id,
+				});
+				expect(result.content[0]).toMatchObject({ text: expect.stringContaining(reported) });
+				expect(result.details?.owner?.id).toBe(terminalTask.id);
+				expect(JSON.stringify(result)).not.toContain(privateData);
+				expect(JSON.stringify(result)).not.toContain("capture.txt");
+			} finally {
+				host.runtime.close();
+				await manager.close();
+			}
+		},
+	);
+
+	test("the suspended wait links the terminal task and delivers only its outcome when the owner finishes", async () => {
+		using dir = TempDir.createSync("owner-terminal-resume-");
+		const manager = await makeJournal(dir.path());
+		const host = link(manager, "original", { task: terminalTask });
+		try {
+			const waiting = await new WaitTool(tools(dir.path(), host.runtime)).execute("wait-terminal", {
+				owner: terminalTask.id,
+			});
+			const pending = waiting.details?.waitingOwner;
+			expect(pending).toMatchObject({ id: terminalTask.id, suspended: true });
+			if (!pending) throw new Error("Wait was not registered");
+			host.ready(pending.run, {
+				...empty,
+				detail: {
+					...terminalTask,
+					status: "completed",
+					history: [
+						{
+							at: 3,
+							author: "Companion",
+							op: "terminal_exit",
+							revision: terminalTask.revision,
+							reply: { text: "0" },
+						},
+					],
+				},
+			});
+			await host.acknowledged;
+			expect(host.deliveries).toMatchObject([{ id: terminalTask.id, terminal: { status: "exited", code: 0 } }]);
 		} finally {
 			host.runtime.close();
 			await manager.close();

@@ -758,6 +758,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Model to use. Default: from settings, else first available */
 	model?: Model;
+	/** @internal Resolve a required startup model after extension providers register. Throw to refuse startup. */
+	resolveStartupModel?: (registry: ModelRegistry) => Promise<Model>;
 	/** Role whose alias selected {@link model} (CLI `--model pi/<role>`); retries walk that role's fallback chain. */
 	modelRole?: string;
 	/**
@@ -2257,7 +2259,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		: options.modelPattern?.trim()
 			? [options.modelPattern.trim()]
 			: [];
-	const hasExplicitModel = options.model !== undefined || deferredModelPatterns.length > 0;
+	const hasExplicitModel =
+		options.model !== undefined || options.resolveStartupModel !== undefined || deferredModelPatterns.length > 0;
 	const hydrateStartupModelCaches =
 		options.hydrateStartupModelCaches ?? modelRegistry.createStartupModelCacheHydrator();
 	const startStartupModelCacheHydration = (providers?: ReadonlySet<string>) => {
@@ -2528,6 +2531,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	}
 	const forkCacheShapeChanged =
 		options.model !== undefined ||
+		options.resolveStartupModel !== undefined ||
 		options.modelPattern !== undefined ||
 		options.thinkingLevel !== undefined ||
 		options.systemPrompt !== undefined ||
@@ -3855,6 +3859,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			(!options.hasUI || options.allowSessionModelFallback === false || !cfgRetryModelFallback.get(settings))
 		) {
 			throw new SessionModelRestoreError(sessionModelStrings[0]);
+		}
+		if (options.resolveStartupModel) {
+			model = await options.resolveStartupModel(modelRegistry);
+			adoptThinkingForModel(model);
 		}
 		// Resolve deferred --model/subagent patterns now that extension models are
 		// registered. Use the same CLI resolver as the immediate path so bare role

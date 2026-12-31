@@ -6,6 +6,7 @@ Nothing you started running and no answer owed? Returns at once; so does a wait 
 - Do not wait just because a request exists. Do not poll My Tasks while waiting. Handle whichever awaited reply or background result arrives first.
 - A progress update is not a result. Answer a clarification with `update_owner_request` using `comment`. Do not create a new request.
 - Treat a decline, return, or withdrawal as an end to the request, not a success. If the owner says to handle it yourself, follow that guidance only within the stated scope.
+- For a private terminal task, use the task ID from `request_owner_terminal`. Treat a cancelled run, a timeout, or a lost connection as no confirmed completion. Check the same task in My Tasks; do not relaunch the command. Terminal input and output are not part of the result.
 {% endif %}
 - MUST wait only on your own jobs/services, or rarely the answer to a question that blocks you.
 - NEVER wait for another agent's progress or for messages nobody owes you.

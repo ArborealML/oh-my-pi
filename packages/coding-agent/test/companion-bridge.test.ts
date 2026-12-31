@@ -7,6 +7,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent, Message, ProviderActivity } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as natives from "@oh-my-pi/pi-natives";
 import { type KeyEvent, signal, UiNode } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
@@ -15,15 +16,31 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { completionsModel, deltaStream } from "../../ai/test/helpers/tai8";
 import { CompanionAgentChat, CompanionBridge, companionOptions } from "../src/modes/companion-bridge";
 import { commandOutput, type CommandOutput } from "../src/modes/command-output";
-import type { CompanionControls, ControlAction, ControlState } from "../src/modes/companion-controls";
+import {
+	type CompanionControls,
+	type ControlAction,
+	type ControlModel,
+	type ControlState,
+	outputMask,
+} from "../src/modes/companion-controls";
 import type { CompanionFile } from "../src/modes/companion-files";
-import { requestSessionProposal } from "../src/modes/companion-proposals";
+import { type Proposal, requestSessionProposal } from "../src/modes/companion-proposals";
 import { CompanionReceipts } from "../src/modes/companion-receipts";
 import type { CompanionTurns } from "../src/modes/companion-turns";
 import { type AttachmentOffer, UPLOAD_CHUNK } from "../src/modes/companion-uploads";
 import { BtwController } from "../src/modes/controllers/btw-controller";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
+import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { companionCheckpoint } from "../src/session/companion-checkpoint";
+import {
+	OWNER_RESULT,
+	type OwnerAction,
+	type OwnerAssignment,
+	type OwnerBrief,
+	type OwnerEvent,
+	type OwnerReceipt,
+	OwnerRequestRuntime,
+} from "../src/session/owner-requests";
 import { PromptScheduler, SCHEDULED_PROMPTS_CUSTOM_TYPE, type SchedulerClock } from "../src/session/scheduled-prompts";
 import { CURRENT_SESSION_VERSION, type SessionEntry } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
@@ -61,6 +78,7 @@ interface StateFrame {
 		decision?: {
 			id: string;
 			launch?: boolean;
+			proposal?: Proposal;
 			title: string;
 			options: string[];
 			wait?: string;
@@ -73,6 +91,7 @@ interface StateFrame {
 		compactedAt?: number;
 		context?: { tokens: number; window: number };
 		stream: string;
+		commandPreview?: { id: string; command: string; output: string };
 		reasoning?: { id: string; text: string; summary: boolean; active: boolean }[];
 		providerRows?: StateFrame["state"]["messages"];
 		messages: {
@@ -88,6 +107,7 @@ interface StateFrame {
 				intent?: string;
 				todoOp?: string;
 				started?: string;
+				handoff?: { action: string; requests: { id: string; status?: string }[] };
 			};
 		}[];
 		todos?: {
@@ -102,6 +122,7 @@ interface StateFrame {
 
 type Frame =
 	| StateFrame
+	| { type: "owner"; id: string; request: string; run: string; action: OwnerAction }
 	| { type: "checkpoint"; id: string; request: string; journalRevision?: string }
 	| { type: "receipt"; id: string; request: string; command: string; status: string }
 	| { type: "history"; messages: StateFrame["state"]["messages"]; history: StateFrame["state"]["history"] }
@@ -137,6 +158,7 @@ type Frame =
 			stream: string;
 			activity?: string;
 			airProgress?: AirProgress;
+			commandPreview?: StateFrame["state"]["commandPreview"];
 			reasoning?: StateFrame["state"]["reasoning"];
 			providerRows?: StateFrame["state"]["messages"];
 	  };
@@ -160,11 +182,13 @@ function link(
 		changes?: () => Promise<{ edits: []; truncated: boolean }>;
 		controls?: CompanionControls;
 		mask?: (text: string) => string;
+		maskOutput?: (text: string, streaming?: boolean) => string;
 		context?: () => StateFrame["state"]["context"];
 		compactedAt?: () => number | undefined;
 		overlay?: () => OverlayProjection | undefined;
 		managedDialog?: () => { owner: object; focus: object | null; projection?: OverlayProjection; cancel(): boolean };
 		installation?: (executable: string) => void;
+		owner?: () => OwnerRequestRuntime;
 		restart?: () => void;
 		turns?: CompanionTurns;
 		shutdown?: (receipt: () => boolean) => void;
@@ -1070,7 +1094,10 @@ it("authorizes bridge-only idle suspension against the current managed session a
 		expect(closing).toBe(false);
 
 		const current = (
-			await connection.next("state", frame => frame.state.revision !== idle.revision && !!frame.state.journalRevision)
+			await connection.next(
+				"state",
+				frame => frame.state.revision !== idle.revision && !!frame.state.journalRevision,
+			)
 		).state;
 		expect(await sleep("accepted", current)).toEqual({ type: "result", id: "first", request: "accepted" });
 		expect(closing).toBe(true);
@@ -1829,17 +1856,18 @@ it("returns only safe, bounded model identifiers and includes residency only on 
 		{
 			controls: {
 				snapshot: () => ({ running: false, model: secretId, queue: [], agents: [] }),
-				*models(catalog): IterableIterator<[string, number, true?]> {
+				*models(catalog): IterableIterator<ControlModel> {
 					modelRequests++;
-					yield [secretId, 1, true];
-					yield ["air/private-model", 2, true];
-					yield ["air/model?key=fixture", 3, true];
-					yield [`air/${"界".repeat(170)}`, 4, true];
-					yield ["air/warm", windows[0], true];
-					for (let index = 1; index < expected.length; index++) yield [expected[index], windows[index]];
-					if (catalog) yield ["air/cold", Number.NaN];
-					else yield ["test/last", 5];
-					yield ["air/beyond-limit", 6, true];
+					yield { id: secretId, window: 1, resident: true };
+					yield { id: "air/private-model", window: 2, resident: true };
+					yield { id: "air/model?key=fixture", window: 3, resident: true };
+					yield { id: `air/${"界".repeat(170)}`, window: 4, resident: true };
+					yield { id: "air/warm", window: windows[0], resident: true };
+					for (let index = 1; index < expected.length; index++)
+						yield { id: expected[index], window: windows[index] };
+					if (catalog) yield { id: "air/cold", window: Number.NaN };
+					else yield { id: "test/last", window: 5 };
+					yield { id: "air/beyond-limit", window: 6, resident: true };
 				},
 				execute: async () => {
 					throw new Error("Model listing must not execute a control action.");
@@ -1875,11 +1903,11 @@ it("sends disabled AIR models only as masked catalog hints, never as load target
 	const connection = link(async () => {}, {
 		controls: {
 			snapshot: () => ({ running: false, queue: [], agents: [] }),
-			*models(): IterableIterator<[string, number, true?, string?]> {
-				yield ["air/ready", 32768, true];
-				yield ["air/large", 0, undefined, "Needs GPU 1."];
-				yield ["air/other", 0, undefined, "private-value"];
-				yield ["air/private-value", 0, undefined, "Offline"];
+			*models(): IterableIterator<ControlModel> {
+				yield { id: "air/ready", window: 32768, resident: true };
+				yield { id: "air/large", window: 0, unavailable: "Needs GPU 1." };
+				yield { id: "air/other", window: 0, unavailable: "private-value" };
+				yield { id: "air/private-value", window: 0, unavailable: "Offline" };
 			},
 			execute: async () => {
 				throw new Error("Unexpected selection.");
@@ -1928,7 +1956,7 @@ it("allows next-turn selection only after a pending submission starts running", 
 	const connection = link(() => finish.promise, {
 		controls: {
 			snapshot: () => ({ ...state }),
-			models: () => [["test/second", 32000]] as const,
+			models: () => [{ id: "test/second", window: 32000 }],
 			execute: async (action, verify) => {
 				verify?.();
 				if (action.op === "model") state.model = action.target;
@@ -1978,11 +2006,10 @@ it("keeps model controls bound to the current idle session and revision", async 
 			context: () => ({ tokens: 12345, window: model === "test/demo" ? 272000 : 922000 }),
 			controls: {
 				snapshot: () => ({ running: false, model, queue: [], agents: [] }),
-				models: () =>
-					[
-						["test/demo", 272000],
-						["test/next", 922000],
-					] as const,
+				models: () => [
+					{ id: "test/demo", window: 272000 },
+					{ id: "test/next", window: 922000 },
+				],
 				execute: async (action, verify) => {
 					verify?.();
 					if (action.op === "model" && action.target) model = action.target;
@@ -2024,6 +2051,344 @@ it("keeps model controls bound to the current idle session and revision", async 
 	}
 });
 
+it("forwards a terminal invocation to My Tasks and links the task without exposing arguments in chat", async () => {
+	const journal = SessionManager.inMemory("/test");
+	const id = journal.getSessionId();
+	const runtime = new OwnerRequestRuntime({
+		manager: journal,
+		settleJournal: () => journal.flush(),
+		canResume: () => false,
+		resume: async () => {},
+		evidence: async () => [],
+		onError: message => {
+			throw new Error(message);
+		},
+	});
+	const connection = link(async () => {}, { owner: () => runtime });
+	const task = { id: "terminal-task", title: "Restart the service", kind: "work", status: "assigned" };
+	const brief: OwnerBrief = {
+		kind: "work",
+		title: task.title,
+		why: "Only the owner can authorize the restart.",
+		findings: "The service is stopped.",
+		instructions: "Review the exact command and start it in the private terminal.",
+		blocked: "The service is unavailable.",
+		terminal: { argv: ["/usr/bin/systemctl", "restart", "this service; not shell syntax"], elevated: true },
+	};
+	connection.session.id = id;
+	connection.session.managed = true;
+	connection.session.messages = [
+		assistantMessage([
+			{
+				type: "toolCall",
+				id: "terminal-create",
+				name: "request_owner_terminal",
+				arguments: { title: task.title, argv: brief.terminal?.argv, elevated: true },
+			},
+		]),
+		{
+			role: "toolResult",
+			toolCallId: "terminal-create",
+			toolName: "request_owner_terminal",
+			content: [{ type: "text", text: "Waiting for the owner" }],
+			details: { action: "create", requests: [task] },
+			isError: false,
+			timestamp: 2,
+		},
+		assistantMessage([{ type: "toolCall", id: "terminal-wait", name: "wait", arguments: { owner: task.id } }]),
+	];
+	try {
+		const initial = await connection.next("state", frame => frame.state.session.id === id);
+		expect(initial.state.messages.filter(row => row.tool).map(row => row.tool?.handoff)).toMatchObject([
+			{ action: "create", requests: [{ title: task.title }] },
+			{ action: "create", requests: [{ id: task.id }] },
+			{ action: "wait", requests: [{ id: task.id }] },
+		]);
+		expect(JSON.stringify(initial.state.messages)).not.toContain("not shell syntax");
+		connection.send({ type: "installation", id, executable: "/opt/omp", launch: false, handoffs: true });
+		const hello = await connection.next("owner", frame => frame.action.op === "hello");
+		const reply = (frame: Extract<Frame, { type: "owner" }>) =>
+			connection.send({
+				type: "owner_result",
+				id,
+				request: frame.request,
+				run: frame.run,
+				event: { items: [], rules: [] },
+			});
+		reply(hello);
+		const pending = runtime.request("terminal-create", { op: "create", brief });
+		const create = await connection.next("owner", frame => frame.request === "terminal-create");
+		reply(create);
+		await pending;
+		expect(create.action).toMatchObject({
+			op: "create",
+			brief: { kind: "work", terminal: { argv: brief.terminal?.argv, elevated: true } },
+		});
+	} finally {
+		connection.close();
+		runtime.close();
+		await journal.close();
+	}
+});
+
+it("rejoins a saved terminal wait from a new bridge incarnation but not from a fork", async () => {
+	using dir = TempDir.createSync("bridge-terminal-resume-");
+	const scratch = SessionManager.inMemory(dir.path());
+	scratch.appendMessage({ role: "user", content: "Check the terminal fixture", timestamp: 1 });
+	const original = await scratch.persistCopy({ sessionDir: dir.path(), suppressBreadcrumb: true });
+	await scratch.close();
+	const file = original.getSessionFile()!;
+	const empty: OwnerEvent = { items: [], rules: [] };
+	const task: OwnerAssignment = {
+		id: "terminal-task",
+		version: 1,
+		revision: 1,
+		project: dir.path(),
+		session: original.getSessionId(),
+		requester: "Fixture",
+		created: 1,
+		updated: 1,
+		brief: {
+			kind: "work",
+			title: "Check the terminal fixture",
+			why: "Owner approval",
+			findings: "Fixture is ready",
+			instructions: "Run the fixture",
+			blocked: "Fixture result",
+			terminal: { argv: ["/usr/bin/true"], elevated: false },
+		},
+		status: "assigned",
+		later: 0,
+		waiting: [],
+		delivery: "",
+		history: [],
+	};
+	const deliveries: OwnerReceipt[] = [];
+	async function start(journal: SessionManager) {
+		const id = journal.getSessionId();
+		const runtime = new OwnerRequestRuntime({
+			manager: journal,
+			settleJournal: () => journal.flush(),
+			canResume: () => true,
+			resume: async (receipt, verify) => {
+				verify();
+				deliveries.push(receipt);
+				journal.appendCustomMessageEntry(OWNER_RESULT, "Terminal fixture result", true, receipt, "agent");
+			},
+			evidence: async () => [],
+			onError: message => {
+				throw new Error(message);
+			},
+		});
+		const connection = link(async () => {}, { owner: () => runtime });
+		connection.session.id = id;
+		connection.session.project = journal.getCwd();
+		connection.session.managed = true;
+		const { branch } = (await connection.next("state", frame => frame.state.session.id === id)).state;
+		connection.send({ type: "installation", id, executable: "/opt/omp", launch: false, handoffs: true });
+		const hello = await connection.next("owner", frame => frame.action.op === "hello");
+		return {
+			...connection,
+			branch,
+			hello,
+			runtime,
+			result: (frame: Extract<Frame, { type: "owner" }>, event = empty) =>
+				connection.send({ type: "owner_result", id, request: frame.request, run: frame.run, event }),
+			close: async () => {
+				connection.close();
+				runtime.close();
+				await journal.close();
+			},
+		};
+	}
+	const first = await start(original);
+	let run: string;
+	try {
+		first.result(first.hello);
+		const wait = first.runtime.wait(task.id, "wait-terminal");
+		run = wait.run;
+		const get = await first.next("owner", frame => frame.action.op === "get");
+		first.result(get, { ...empty, detail: task });
+		first.result(await first.next("owner", frame => frame.action.op === "wait"));
+		await wait.registered;
+		expect(wait.suspend()).toBe(true);
+		original.appendMessage({
+			role: "toolResult",
+			toolCallId: "wait-terminal",
+			toolName: "wait",
+			content: [{ type: "text", text: "Waiting for the owner" }],
+			details: { waitingOwner: { id: task.id, run, suspended: true } },
+			isError: false,
+			timestamp: 2,
+		});
+		await original.flush();
+	} finally {
+		await first.close();
+	}
+
+	const fork = await SessionManager.forkFrom(file, dir.path(), dir.path(), undefined, { suppressBreadcrumb: true });
+	const other = await start(fork);
+	try {
+		expect(other.hello.action.id).toBeUndefined();
+	} finally {
+		await other.close();
+	}
+
+	const reopened = await SessionManager.open(file, dir.path(), undefined, { suppressBreadcrumb: true });
+	const resumed = await start(reopened);
+	try {
+		expect(resumed.branch).not.toBe(first.branch);
+		expect(resumed.hello.run).toBe(run);
+		expect(resumed.hello.action).toMatchObject({ op: "hello", id: task.id, session: first.branch });
+		const ready = {
+			type: "owner_ready",
+			id: task.session,
+			request: "terminal-result",
+			run,
+			event: {
+				...empty,
+				detail: {
+					...task,
+					status: "completed",
+					history: [{ at: 2, author: "Arbalest", op: "terminal_exit", reply: { text: "1" }, revision: 1 }],
+				},
+			},
+		};
+		resumed.send(ready);
+		resumed.result(resumed.hello);
+		const admit = await resumed.next("owner", frame => frame.action.op === "hello");
+		expect(admit.action).toMatchObject({ id: task.id, session: first.branch });
+		resumed.send(ready);
+		resumed.result(admit);
+		const ack = await resumed.next("owner", frame => frame.action.op === "ack");
+		resumed.result(ack);
+		expect(ack.action.session).toBe(ready.request);
+		expect(deliveries).toHaveLength(1);
+		expect(deliveries[0]).toMatchObject({ run, terminal: { status: "exited", code: 1 } });
+		expect(resumed.received.filter(frame => frame.type === "owner" && frame.action.op === "wait")).toEqual([]);
+	} finally {
+		await resumed.close();
+	}
+});
+
+it("offers only safe model settings and rejects stripped, private, or incompatible launch approvals", async () => {
+	const installed = Promise.withResolvers<void>();
+	const connection = link(
+		async () => {
+			throw new Error("Approval must not submit to the current session.");
+		},
+		{
+			installation: () => installed.resolve(),
+			controls: {
+				snapshot: () => ({ running: false, model: "test/current", queue: [], agents: [] }),
+				models: () => [
+					{ id: "test/current", window: 128_000, current: true, efforts: [Effort.Low] },
+					{ id: "test/basic", window: 16_000 },
+					{ id: "air/warm", window: 64_000, resident: true, efforts: [Effort.High, Effort.Persistent] },
+					{ id: "air/cold", window: 32_000 },
+					{ id: "air/limited", window: 0, unavailable: "Needs more memory." },
+					{ id: "air/other", window: 0, unavailable: "synthetic-private" },
+					{ id: "air/synthetic-private", window: 32_000 },
+				],
+				execute: async () => {
+					throw new Error("Proposal settings must not change the current session.");
+				},
+				dispose: () => {},
+			},
+			mask: text => text.replaceAll("synthetic-private", "[redacted]"),
+		},
+	);
+	const id = "first";
+	try {
+		await connection.next("state");
+		connection.send({ type: "installation", id, executable: "/opt/omp", launch: true });
+		await installed.promise;
+		const prompt = "Review the fixtures.";
+		await expect(requestSessionProposal(id, "/test", prompt, { path: "synthetic-private" })).resolves.toMatchObject({
+			status: "unavailable",
+			reason: expect.stringMatching(/private/),
+		});
+		const pending = requestSessionProposal(id, "/test", prompt, { path: "packages/fixtures", effort: "low" });
+		const { decision } = (await connection.next("state", frame => !!frame.state.decision?.proposal)).state;
+		expect(decision!.proposal).toEqual({
+			current: "test/current",
+			settings: { path: "packages/fixtures", model: "test/current", effort: "low" },
+			models: [
+				{ id: "test/current", window: 128_000, levels: ["auto", "off", "low"] },
+				{ id: "test/basic", window: 16_000, levels: [] },
+				{ id: "air/warm", window: 64_000, resident: true, levels: ["auto", "off", "high", "persistent"] },
+				{ id: "air/cold", window: 32_000, levels: [] },
+				{ id: "air/limited", window: 0, levels: [], unavailable: "Needs more memory." },
+				{
+					id: "air/other",
+					window: 0,
+					levels: [],
+					unavailable: "AIR cannot run this model with the current configuration.",
+				},
+			],
+		});
+		const approve = (request: string, settings?: unknown) => {
+			connection.send({
+				type: "launch",
+				id,
+				request,
+				decision: decision!.id,
+				choice: 2,
+				text: "Review the red fixture only.",
+				settings,
+			});
+			return connection.next("result", frame => frame.request === request);
+		};
+		expect((await approve("stripped")).error).toMatch(/update Companion/i);
+		expect((await approve("malformed", { effort: 3 })).error).toMatch(/settings/);
+		expect((await approve("unbound-effort", { effort: "low" })).error).toMatch(/choose a model/i);
+		expect(await approve("private", { path: "test/synthetic-private" })).toMatchObject({
+			error: expect.stringMatching(/private/),
+			retryable: true,
+		});
+		expect((await approve("disabled", { model: "air/limited" })).error).toMatch(/available model/);
+		expect((await approve("wrong-effort", { model: "air/warm", effort: "low" })).error).toMatch(/high/);
+		const approval = await approve("edited", { path: "tests/red", model: "air/warm", effort: "persistent" });
+		expect(approval.error).toBeUndefined();
+		connection.send({ type: "launched", id, request: "edited", session: "child" });
+		await expect(pending).resolves.toEqual({ status: "started", session: "child" });
+	} finally {
+		connection.close();
+	}
+});
+
+it("accepts a legacy launch approval without settings only when its decision had no settings", async () => {
+	const installed = Promise.withResolvers<void>();
+	const connection = link(async () => {}, { installation: () => installed.resolve() });
+	try {
+		const { state } = await connection.next("state");
+		const id = state.session.id;
+		connection.send({ type: "installation", id, executable: "/opt/omp", launch: true });
+		await installed.promise;
+		const launch = Promise.withResolvers<string | undefined>();
+		const release = connection.bridge.presentDialog({
+			launch: true,
+			title: "Review a session",
+			options: ["Decline", "Approve"],
+			input: { value: "Read the fixture.", multiline: true },
+			answer: () => {},
+			onLaunch: launch.resolve,
+		});
+		try {
+			const { decision } = (await connection.next("state", frame => !!frame.state.decision?.launch)).state;
+			const request = "legacy-approval";
+			connection.send({ type: "launch", id, request, decision: decision!.id, choice: 1, text: "Read the fixture." });
+			expect((await connection.next("result", frame => frame.request === request)).error).toBeUndefined();
+			connection.send({ type: "launched", id, request, session: "child" });
+			await expect(launch.promise).resolves.toBe("child");
+		} finally {
+			release();
+		}
+	} finally {
+		connection.close();
+	}
+});
+
 it("requires a dedicated approval and binds launch outcomes to one proposal on one connection", async () => {
 	const installed = Promise.withResolvers<string>();
 	const connection = link(async () => {}, {
@@ -2044,10 +2409,10 @@ it("requires a dedicated approval and binds launch outcomes to one proposal on o
 			const approval = { id, decision: decision!.id, choice: 2, text: "Check only the red fixture." };
 			connection.send({ type: "answer", request: "old", ...approval });
 			expect((await connection.next("result", f => f.request === "old")).error).toBeDefined();
-			connection.send({ type: "launch", request: outcome, ...approval });
+			connection.send({ type: "launch", request: outcome, ...approval, settings: {} });
 			expect((await connection.next("result", f => f.request === outcome)).error).toBeUndefined();
 			connection.send({ type: "launched", request: "wrong", id, session: "wrong" });
-			connection.send({ type: "launch", request: "replay", ...approval });
+			connection.send({ type: "launch", request: "replay", ...approval, settings: {} });
 			expect((await connection.next("result", f => f.request === "replay")).error).toBeDefined();
 			if (outcome === "uncertain") connection.reconnect();
 			else
@@ -3890,6 +4255,191 @@ it("pairs parallel calls in transcript order without serializing their payloads 
 			{ role: "toolResult", text: "/repo/a", timestamp: 2, tool: { id: "read-id", name: "read" } },
 			{ role: "toolResult", text: "", timestamp: 2, tool: { id: "", name: "search" } },
 		]);
+	} finally {
+		connection.close();
+	}
+});
+
+it("sends a masked Bash preview and keeps commands and results masked in the transcript and history", async () => {
+	const secret = "known-secret";
+	const obfuscator = new SecretObfuscator(
+		[{ type: "plain", content: secret, mode: "replace", replacement: "密" }],
+		"C".repeat(43),
+	);
+	obfuscator.setObfuscating(false);
+	const connection = link(async () => {}, {
+		maskOutput: (text, streaming) => outputMask(obfuscator, text, streaming),
+	});
+	try {
+		const { bridge, session, token } = connection;
+		const id = "bash-live";
+		const historicalId = `bash-${secret}`;
+		const command = `printf ${secret} ${token}`;
+		const args = { command, i: `Print ${secret}`, env: { PASSWORD: "private env payload" } };
+		const result = { content: [{ type: "text" as const, text: `final result ${secret} ${token}` }], details: {} };
+		const toolResult = (toolCallId: string) => ({
+			...result,
+			role: "toolResult" as const,
+			toolCallId,
+			toolName: "bash",
+			timestamp: 2,
+			isError: false,
+		});
+		const older = { role: "user" as const, content: "older prompt", timestamp: 1 };
+		session.busy = true;
+		session.messages.push(
+			older,
+			assistantMessage([{ type: "toolCall", id: historicalId, name: "bash", arguments: args }]),
+			toolResult(historicalId),
+			assistantMessage([{ type: "toolCall", id, name: "bash", arguments: args }]),
+		);
+		const { state: initial } = await connection.next("state");
+		expect(initial.messages.at(-1)?.tool).toEqual({
+			id,
+			name: "bash",
+			target: "printf 密 [redacted]",
+			intent: "Print 密",
+		});
+		expect(JSON.stringify(initial.messages)).not.toContain(secret);
+
+		bridge.onSessionEvent({ type: "tool_execution_start", toolName: "bash", toolCallId: id, args });
+		const tail = `${"界".repeat(10_921)}end `;
+		const update = (text: string) =>
+			bridge.onSessionEvent({
+				type: "tool_execution_update",
+				toolName: "bash",
+				toolCallId: id,
+				args,
+				partialResult: {
+					content: [{ type: "text", text }, pixel],
+					details: { approvalInput: "terminal-only input" },
+				},
+			});
+		update(`discarded ${secret}\x1b[31m${tail}\x1b[0m${token.slice(0, 10)}`);
+		const stream = await connection.next("stream");
+		expect(stream.commandPreview).toEqual({ id, command: "printf 密 [redacted]", output: tail });
+		expect(Buffer.byteLength(stream.commandPreview!.output)).toBeLessThanOrEqual(32 * 1024);
+		expect(JSON.stringify(stream)).not.toMatch(/known-sec|private env payload|terminal-only input|iVBORw0/);
+
+		update("short replacement known-sec");
+		const replacement = (await connection.next("stream")).commandPreview;
+		expect(replacement?.output).toBe("short replacement ");
+		connection.reconnect();
+		const { state: reconnected } = await connection.next("state");
+		expect(reconnected.commandPreview).toEqual(replacement);
+		expect(reconnected.messages).toEqual(initial.messages);
+
+		connection.send({
+			type: "history",
+			id: session.id,
+			request: "before-live-bash",
+			branch: reconnected.branch,
+			before: [3, 0],
+		});
+		const history = await connection.next("history");
+		expect(history).not.toHaveProperty("commandPreview");
+		expect(history.messages).toEqual([
+			{ role: "user", text: older.content, timestamp: older.timestamp },
+			{
+				role: "toolCall",
+				text: "bash",
+				tool: { id: "", name: "bash", target: "printf 密 [redacted]", intent: "Print 密" },
+			},
+			{
+				role: "toolResult",
+				text: "final result 密 [redacted]",
+				timestamp: 2,
+				tool: { id: "", name: "bash" },
+			},
+		]);
+
+		const message = toolResult(id);
+		bridge.onSessionEvent({ type: "tool_execution_end", toolName: "bash", toolCallId: id, result });
+		session.messages.push(message);
+		bridge.onSessionEvent({ type: "message_end", message });
+		const { state: settled } = await connection.next("state");
+		expect(settled.commandPreview).toBeUndefined();
+		expect(settled.messages.at(-1)).toMatchObject({
+			role: "toolResult",
+			text: "final result 密 [redacted]",
+			tool: { id },
+		});
+		expect(JSON.stringify(settled.messages)).not.toContain(secret);
+	} finally {
+		connection.close();
+	}
+});
+
+it("keeps parallel Bash previews independent and clears them when leaving the branch", async () => {
+	const connection = link(async () => {});
+	try {
+		const { bridge, session } = connection;
+		session.busy = true;
+		const { state: initial } = await connection.next("state");
+		const start = (id: string, toolName = "bash") =>
+			bridge.onSessionEvent({ type: "tool_execution_start", toolName, toolCallId: id, args: { command: id } });
+		const update = (id: string, text: string) =>
+			bridge.onSessionEvent({
+				type: "tool_execution_update",
+				toolName: "bash",
+				toolCallId: id,
+				args: { command: id },
+				partialResult: { content: [{ type: "text", text }], details: {} },
+			});
+		const end = (id: string) =>
+			bridge.onSessionEvent({
+				type: "tool_execution_end",
+				toolName: "bash",
+				toolCallId: id,
+				result: { content: [{ type: "text", text: "completed text" }], details: {} },
+			});
+
+		start("earlier");
+		expect((await connection.next("stream")).commandPreview).toEqual({
+			id: "earlier",
+			command: "earlier",
+			output: "",
+		});
+		update("earlier", "earlier output");
+		start("later");
+		update("later", "later output");
+		expect((await connection.next("stream")).commandPreview).toMatchObject({ id: "later", output: "later output" });
+
+		end("earlier");
+		update("later", "still running");
+		update("earlier", "late update");
+		start("not-bash", "read");
+		start(connection.token);
+		update(connection.token, "output for an unsafe call ID");
+		expect((await connection.next("stream")).commandPreview).toMatchObject({ id: "later", output: "still running" });
+
+		start("newest");
+		update("newest", "newest output");
+		expect((await connection.next("stream")).commandPreview?.id).toBe("newest");
+		end("newest");
+		expect((await connection.next("stream")).commandPreview).toMatchObject({ id: "later", output: "still running" });
+
+		session.transitioning = true;
+		bridge.changed();
+		const cleared = await connection.next("stream");
+		expect(cleared.branch).toBe(initial.branch);
+		expect(cleared.commandPreview).toBeUndefined();
+		session.navigation++;
+		session.transitioning = false;
+		update("later", "old branch output");
+		const { state: next } = await connection.next("state");
+		expect(next.branch).not.toBe(initial.branch);
+		expect(next.commandPreview).toBeUndefined();
+
+		start("current");
+		update("current", "new branch output");
+		end("later");
+		expect((await connection.next("stream")).commandPreview).toMatchObject({
+			id: "current",
+			output: "new branch output",
+		});
+		end("current");
+		expect((await connection.next("stream")).commandPreview).toBeUndefined();
 	} finally {
 		connection.close();
 	}

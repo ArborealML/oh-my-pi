@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import { Agent, type AgentMessage, markQueuedMessageOrder, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { CollabGuestLink } from "../src/collab/guest";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -228,9 +229,9 @@ it("selects only an exact, unambiguous session model without changing the defaul
 	const controls = createCompanionControls(mode as unknown as InteractiveMode, { terminalOnly: () => false });
 	controlsToDispose.push(controls);
 
-	expect([...controls.models!()]).toEqual([
-		["test/demo", 272000],
-		["test/publisher/demo", 922000],
+	expect([...controls.models!()]).toMatchObject([
+		{ id: "test/demo", window: 272000 },
+		{ id: "test/publisher/demo", window: 922000 },
 	]);
 	for (const target of ["test/ambiguous", "publisher/demo"]) {
 		await expect(controls.execute({ op: "model", target })).rejects.toThrow("not available");
@@ -260,7 +261,11 @@ it("selects only an exact, unambiguous session model without changing the defaul
 });
 
 it("lists eligible unloaded AIR models on opt-in but requires fresh residency to select them", async () => {
-	const ordinary = testModel({ id: "ordinary" });
+	const ordinary = {
+		...testModel({ id: "ordinary" }),
+		reasoning: true,
+		thinking: { mode: "effort", efforts: [Effort.Low] } as const,
+	};
 	const warm = testModel({ provider: "air", id: "warm" });
 	const other = testModel({ provider: "air", id: "publisher/other", contextWindow: 32768 });
 	const restricted = testModel({ provider: "air", id: "restricted" });
@@ -279,16 +284,17 @@ it("lists eligible unloaded AIR models on opt-in but requires fresh residency to
 
 	const select = { op: "model", target: "air/warm" } as const;
 	const denied = { op: "model", target: "air/publisher/other" } as const;
-	const ordinaryRow = ["test/ordinary", ordinary.contextWindow ?? 0] as const;
-	const warmRow = ["air/warm", warm.contextWindow ?? 0] as const;
-	const otherRow = ["air/publisher/other", 32768] as const;
-	expect([...controls.models!()]).toEqual([ordinaryRow]);
-	expect([...controls.models!(true)]).toEqual([ordinaryRow, otherRow, warmRow]);
+	const ordinaryRow = { id: "test/ordinary", window: ordinary.contextWindow ?? 0 };
+	const currentRow = { ...ordinaryRow, current: true, efforts: ["low"] };
+	const warmRow = { id: "air/warm", window: warm.contextWindow ?? 0 };
+	const otherRow = { id: "air/publisher/other", window: 32768 };
+	expect([...controls.models!()]).toMatchObject([ordinaryRow]);
+	expect([...controls.models!(true)]).toMatchObject([currentRow, otherRow, warmRow]);
 	await expect(controls.execute(select)).rejects.toThrow("not available");
 	// enabledModels deduplicates IDs. Exercise a session that still offers two
 	// distinct routes with the same spelling at the controls boundary.
 	const routes = spyOn(session, "getAvailableModels").mockReturnValue([ordinary, other, warm, ambiguous, variant]);
-	expect([...controls.models!(true)]).toEqual([ordinaryRow, otherRow, warmRow]);
+	expect([...controls.models!(true)]).toMatchObject([currentRow, otherRow, warmRow]);
 	routes.mockRestore();
 
 	let active = new Set([warm.id, restricted.id]);
@@ -296,8 +302,8 @@ it("lists eligible unloaded AIR models on opt-in but requires fresh residency to
 		const query = data as { sessionId: string; accept(ids: ReadonlySet<string>): void };
 		if (query.sessionId === sessionManager.getSessionId()) query.accept(active);
 	});
-	expect([...controls.models!()]).toEqual([ordinaryRow, warmRow]);
-	expect([...controls.models!(true)]).toEqual([ordinaryRow, [...warmRow, true], otherRow]);
+	expect([...controls.models!()]).toMatchObject([ordinaryRow, warmRow]);
+	expect([...controls.models!(true)]).toMatchObject([currentRow, { ...warmRow, resident: true }, otherRow]);
 	await expect(controls.execute(denied)).rejects.toThrow("not available");
 	await expect(controls.execute({ op: "model", target: "air/restricted" })).rejects.toThrow("not available");
 
@@ -315,7 +321,7 @@ it("lists eligible unloaded AIR models on opt-in but requires fresh residency to
 	metadata.resolve();
 	await expect(waiting).rejects.toThrow("not available");
 	expect(session.model).toBe(before);
-	expect([...controls.models!(true)]).toEqual([ordinaryRow, [...otherRow, true], warmRow]);
+	expect([...controls.models!(true)]).toMatchObject([currentRow, { ...otherRow, resident: true }, warmRow]);
 	await controls.execute(denied);
 	expect(controls.snapshot().model).toBe("air/publisher/other");
 });
@@ -342,11 +348,11 @@ it.each([false, true])("isolates unavailable AIR choices from selection (provide
 			]),
 		);
 	});
-	const regular = [["test/ordinary", ordinary.contextWindow]];
-	expect([...controls.models!(true)]).toEqual(
-		disabled ? regular : [...regular, [`air/${id}`, 0, undefined, "Needs GPU 1."]],
+	const regular = [{ id: "test/ordinary", window: ordinary.contextWindow }];
+	expect([...controls.models!(true)]).toMatchObject(
+		disabled ? regular : [...regular, { id: `air/${id}`, window: 0, unavailable: "Needs GPU 1." }],
 	);
-	expect([...controls.models!()]).toEqual(regular);
+	expect([...controls.models!()]).toMatchObject(regular);
 	expect(session.getAvailableModels().map(model => model.id)).toEqual([ordinary.id]);
 	await expect(controls.execute({ op: "model", target: `air/${id}` })).rejects.toThrow("not available");
 });

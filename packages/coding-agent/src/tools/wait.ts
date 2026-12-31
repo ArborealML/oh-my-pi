@@ -675,7 +675,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				content: [
 					{
 						type: "text",
-						text: `Waiting for owner assignment ${owner.id}. The result will continue this session.`,
+						text: `Waiting for My Tasks request ${owner.id}. The result can continue this session while Companion is connected.`,
 					},
 				],
 				details: { op: "wait", waitingOwner: { id: owner.id, run: owner.run, suspended: true }, jobs: [] },

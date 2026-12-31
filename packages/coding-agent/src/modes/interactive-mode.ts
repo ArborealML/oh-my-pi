@@ -7009,7 +7009,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						this.#companionAutocomplete,
 					),
 				mask: text => this.session.obfuscator?.obfuscate(text) ?? text,
-				maskGoalInput: text => outputMask(this.session.obfuscator, text),
+				maskOutput: (text, streaming) => outputMask(this.session.obfuscator, text, streaming),
 				submit,
 				installation: executable =>
 					this.#noteCompanionInstallation(

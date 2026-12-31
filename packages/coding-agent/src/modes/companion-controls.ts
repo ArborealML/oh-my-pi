@@ -7,6 +7,8 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
@@ -150,13 +152,20 @@ interface AgentControl {
 	canRevive: boolean;
 }
 
+export interface ControlModel {
+	id: string;
+	window: number;
+	efforts?: readonly Effort[];
+	current?: true;
+	resident?: true;
+	unavailable?: string;
+}
+
 export interface CompanionControls {
 	snapshot(): ControlState;
 	/** Local identity only: invalidate the wire revision when a run or its active user prompt changes. */
 	inputRun?(): object | undefined;
-	models?(
-		catalog?: true,
-	): Iterable<readonly [id: string, contextWindow: number, airResident?: true, unavailable?: string]>;
+	models?(catalog?: true): Iterable<ControlModel>;
 	agentChat?(target: string, verify: () => void): Promise<AgentChatTranscript | RemoteAgentChatTranscript>;
 	/** Host-only identity and journal access. Neither raw value is a wire field. */
 	todoBranch?(): readonly SessionEntry[] | undefined;
@@ -608,7 +617,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			};
 		},
 
-		*models(catalog): IterableIterator<[string, number, true?, string?]> {
+		*models(catalog): IterableIterator<ControlModel> {
 			if (disposed) throw new Error("The Companion link is closed.");
 			const current = currentScope();
 			verifyModelSelection(current);
@@ -624,14 +633,27 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 			// Variants can share provider/id. Do not advertise a choice we cannot resolve exactly.
 			for (const [id, model] of identifiers) {
 				if (!model) continue;
-				if (catalog && model.provider === "air") {
-					if (activeAir?.has(model.id)) yield [id, model.contextWindow ?? 0, true];
-				} else yield [id, model.contextWindow ?? 0];
+				const resident = catalog && model.provider === "air" && activeAir?.has(model.id);
+				if (catalog && model.provider === "air" && !resident) continue;
+				yield {
+					id,
+					window: model.contextWindow ?? 0,
+					efforts: catalog ? getSupportedEfforts(model) : undefined,
+					current: catalog && routedModelsAreEqual(current.session.model, model) ? true : undefined,
+					resident: resident ? true : undefined,
+				};
 			}
 			// Add unloaded AIR models last so they cannot displace existing choices at the wire limit.
 			if (catalog) {
 				for (const [id, model] of identifiers) {
-					if (model?.provider === "air" && !activeAir?.has(model.id)) yield [id, model.contextWindow ?? 0];
+					if (model?.provider === "air" && !activeAir?.has(model.id)) {
+						yield {
+							id,
+							window: model.contextWindow ?? 0,
+							efforts: getSupportedEfforts(model),
+							current: routedModelsAreEqual(current.session.model, model) ? true : undefined,
+						};
+					}
 				}
 				if (!unavailable?.size || disabledProviderIds(current.session.settings).has("air")) return;
 				const { settings, modelRegistry } = current.session;
@@ -665,7 +687,7 @@ export function createCompanionControls(mode: InteractiveMode, options: ControlO
 					);
 				}
 				for (const [id, reason] of unavailable) {
-					if (!allowed || allowed.has(id)) yield [`air/${id}`, 0, undefined, reason];
+					if (!allowed || allowed.has(id)) yield { id: `air/${id}`, window: 0, unavailable: reason };
 				}
 			}
 		},

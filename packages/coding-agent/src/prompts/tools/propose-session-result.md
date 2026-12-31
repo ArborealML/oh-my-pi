@@ -1,7 +1,7 @@
 {% if status == "started" %}
-Companion started session `{{session}}` in this workspace with the prompt that the user approved.
+Companion started session `{{session}}` with the prompt and settings that the user approved.
 {% elif status == "revise" %}
-The user requested changes. No session started. Apply these notes and call `propose_session` again with the revised prompt for approval.
+The user requested changes. No session started. Apply these notes and call `propose_session` again with the revised proposal for approval.
 
 {{feedback}}
 {% elif status == "rejected" %}
@@ -15,7 +15,7 @@ The user approved the proposal, but Companion could not confirm whether the sess
 {% elif status == "busy" %}
 A proposal is already open in this session. Wait for it to finish.
 {% elif status == "invalid" %}
-Enter a starting prompt with at least one non-whitespace character and at most 65,536 bytes.
+No session started. {{reason}}
 {% else %}
 Companion cannot show the proposal. No session started.{% if reason %} {{reason}}{% endif %}
 {% endif %}

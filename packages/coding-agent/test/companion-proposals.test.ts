@@ -1,7 +1,12 @@
 import { afterEach, expect, it } from "bun:test";
 import { Settings } from "../src/config/settings";
 import { CompanionAnswerRejected, type CompanionDialog } from "../src/modes/companion-bridge";
-import { bindProposals, type ProposalHost, requestSessionProposal } from "../src/modes/companion-proposals";
+import {
+	bindProposals,
+	type ProposalCatalog,
+	type ProposalHost,
+	requestSessionProposal,
+} from "../src/modes/companion-proposals";
 import { BUILTIN_TOOLS, createTools, ProposeSessionTool } from "../src/tools";
 import { toolSession } from "./helpers/tcodingagen12";
 
@@ -19,11 +24,12 @@ function bind(id: string, host: ProposalHost): () => void {
 	return unbind;
 }
 
-function companion(id: string) {
+function companion(id: string, catalog: ProposalCatalog = { models: [] }) {
 	let current: CompanionDialog | undefined;
 	let presentations = 0;
 	const unbind = bind(id, {
 		available: () => true,
+		catalog: () => catalog,
 		present(dialog) {
 			presentations++;
 			current = dialog;
@@ -81,6 +87,31 @@ it("rejects invalid approval and waits for the hub receipt after valid human app
 	expect(client.open).toBe(false);
 });
 
+it("binds effort-only proposals to the current model and rejects settings that cannot be offered", async () => {
+	const id = "settings";
+	const client = companion(id, {
+		current: "test/current",
+		models: [
+			{ id: "test/current", window: 128_000, levels: ["off", "low"] },
+			{ id: "test/other", window: 16_000, levels: ["off", "high"] },
+		],
+	});
+	const tool = new ProposeSessionTool(toolSession({ cwd: WORKSPACE, getSessionId: () => id }));
+
+	const traversal = await tool.execute("path", { prompt: STARTING_PROMPT, path: "packages/../outside" });
+	expect(traversal.details).toMatchObject({ status: "invalid", reason: expect.stringMatching(/subfolder path/) });
+	const unsupported = await tool.execute("effort", { prompt: STARTING_PROMPT, model: "test/other", effort: "low" });
+	expect(unsupported.details).toMatchObject({ status: "invalid", reason: expect.stringMatching(/off, high/) });
+	const alias = await tool.execute("model", { prompt: STARTING_PROMPT, model: "other" });
+	expect(alias.details).toMatchObject({ status: "invalid", reason: expect.stringMatching(/exact provider\/id/) });
+	expect(client.open).toBe(false);
+
+	const pending = tool.execute("review", { prompt: STARTING_PROMPT, path: "   ", effort: "low" });
+	expect(client.dialog.proposal?.settings).toEqual({ model: "test/current", effort: "low", path: undefined });
+	client.dialog.answer(0);
+	await expect(pending).resolves.toMatchObject({ details: { status: "rejected" } });
+});
+
 it("asks for revision notes within the same wait and returns them with a new approval requirement", async () => {
 	const client = companion("revision");
 	const tool = new ProposeSessionTool(toolSession({ cwd: WORKSPACE, getSessionId: () => "revision" }));
@@ -127,13 +158,13 @@ it("keeps other sessions isolated and cancels a replaced host without unbinding 
 it("cancels an unanswered review but reports uncertainty when aborted after approval", async () => {
 	const client = companion("abort");
 	const before = new AbortController();
-	const unanswered = requestSessionProposal("abort", WORKSPACE, STARTING_PROMPT, before.signal);
+	const unanswered = requestSessionProposal("abort", WORKSPACE, STARTING_PROMPT, {}, before.signal);
 	const stale = client.dialog;
 	before.abort();
 	await expect(unanswered).resolves.toEqual({ status: "canceled" });
 	expect(client.open).toBe(false);
 	const after = new AbortController();
-	const approved = requestSessionProposal("abort", WORKSPACE, STARTING_PROMPT, after.signal);
+	const approved = requestSessionProposal("abort", WORKSPACE, STARTING_PROMPT, {}, after.signal);
 	const review = client.dialog;
 	expect(() => stale.answer(stale.options.length - 1, STARTING_PROMPT)).toThrow(CompanionAnswerRejected);
 	review.answer(review.options.length - 1, STARTING_PROMPT);

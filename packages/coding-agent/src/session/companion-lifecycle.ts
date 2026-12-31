@@ -73,9 +73,10 @@ type SavedLaunch = "resume" | "resume-tuning" | CopyOperation;
 type SavedRequest<Op = SavedLaunch | "archive" | "delete"> = { op: Op; id: string; revision: string };
 type LaunchSelection = { op: "new" } | { op: "start" } | { op: "start-tuning" } | SavedRequest<SavedLaunch>;
 type Request = LaunchSelection | SavedRequest<"archive" | "delete">;
+type StartRequestBody = { prompt: string } & ({ model?: never; effort?: never } | { model: string; effort?: string });
 type LaunchRequest =
 	| { op: "new" }
-	| { op: "start"; prompt: string }
+	| ({ op: "start" } & StartRequestBody)
 	| { op: "start-tuning"; prompt: string; tuning: TuningIdentity }
 	| SavedRequest<SavedLaunch>;
 type RestartIdentity = { id: string; file: string; timestamp: string; restore?: boolean };
@@ -463,9 +464,23 @@ function requireStartPrompt(prompt: unknown): string {
 }
 
 /** Read the approved start operation's private request body through EOF. */
-export async function readCompanionStartPrompt(input: ReadableStream<Uint8Array>): Promise<string> {
+export async function readCompanionStart(input: ReadableStream<Uint8Array>): Promise<StartRequestBody> {
 	const value = await readStartBody(input);
-	return requireStartPrompt(isRecord(value) && Object.keys(value).length === 1 ? value.prompt : undefined);
+	if (!isRecord(value) || Object.keys(value).some(key => key !== "prompt" && key !== "model" && key !== "effort")) {
+		throw new LifecycleRefused("The approved start request has invalid fields.");
+	}
+	const prompt = requireStartPrompt(value.prompt);
+	const { model, effort } = value;
+	if (model === undefined) {
+		if (effort !== undefined) throw new LifecycleRefused("The approved effort needs an approved model.");
+		return { prompt };
+	}
+	if (typeof model !== "string" || !/^[^/\s]+\/\S+$/u.test(model) || /\s$/u.test(model)) {
+		throw new LifecycleRefused("The approved model must use its exact provider/id.");
+	}
+	if (effort === undefined) return { prompt, model };
+	if (typeof effort !== "string" || !effort) throw new LifecycleRefused("The approved effort must be a selector.");
+	return { prompt, model, effort };
 }
 
 /** Read the protected launch's kickoff and advisor from private stdin, never argv. */
@@ -1095,6 +1110,16 @@ async function terminal(handoffPath: string, bootstrap: () => Promise<void>): Pr
 		const approvedStart = starting
 			? {
 					prompt: request.prompt,
+					selection:
+						request.op === "start" && request.model !== undefined
+							? {
+									model: request.model,
+									effort: request.effort,
+									refuse(message: string): never {
+										throw new LifecycleRefused(message);
+									},
+								}
+							: undefined,
 					waitForAcceptance: () => waitForCompanionStartAcceptance(dir),
 					dispatched: () => {
 						dispatched = true;
@@ -1636,7 +1661,7 @@ export async function runCompanionLifecycle(args: string[], bootstrap: () => Pro
 			if (request.op === "start-tuning") {
 				result = await launch(ctx, { op: request.op, ...(await readCompanionTuningStart(Bun.stdin.stream())) });
 			} else if (request.op === "start") {
-				result = await launch(ctx, { op: request.op, prompt: await readCompanionStartPrompt(Bun.stdin.stream()) });
+				result = await launch(ctx, { op: request.op, ...(await readCompanionStart(Bun.stdin.stream())) });
 			} else {
 				result = await launch(ctx, request);
 			}

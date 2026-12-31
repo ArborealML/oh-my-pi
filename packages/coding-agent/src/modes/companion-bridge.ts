@@ -1,4 +1,5 @@
-import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, type AgentToolResult, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AssistantMessage, ImageContent, ProviderActivity, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { isReasoningPlaceholder } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord, sanitizeText, stringProperty } from "@oh-my-pi/pi-utils";
@@ -13,6 +14,7 @@ import {
 	COMPANION_TURN_FAILURE,
 	safeCompanionFailureText,
 } from "../session/transcript/companion-turn-failure";
+import { AUTO_THINKING } from "../thinking/levels";
 import type { TodoPhase, TodoStatus } from "../tools/details/todo";
 import { truncateHeadBytes, truncateTailBytes } from "../tools/streaming-output";
 import type { OverlayProjection } from "../ui/shell/shell";
@@ -30,7 +32,7 @@ import {
 } from "./companion-controls";
 import { COMPANION_ATTACHMENT_BYTES, COMPANION_MAX_ATTACHMENTS, type CompanionFile } from "./companion-files";
 import { type DialogAction, overlayEvent, overlayRows, type ProjectedDialog } from "./companion-overlay";
-import { bindProposals } from "./companion-proposals";
+import { bindProposals, launchSettingsError, type Proposal, type ProposalCatalog } from "./companion-proposals";
 import type { Admission, CompanionReceipts } from "./companion-receipts";
 import {
 	CompanionTodoHistory,
@@ -77,6 +79,7 @@ const MAX_MESSAGES = 200;
 const MAX_COMMANDS = 2_048;
 const MAX_MODELS = 1_024;
 const MODEL_ID_BYTES = 512;
+const AIR_UNAVAILABLE = "AIR cannot run this model with the current configuration.";
 // The first slash separates the provider; the model may have namespaced path segments.
 const MODEL_ID =
 	/^[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.-]*\/[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.:+-]*(?:\/[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.:+-]*)*$/u;
@@ -151,6 +154,7 @@ const OWNER_TOOL_ACTION: Record<string, string> = {
 	request_owner_decision: "create",
 	request_owner_input: "create",
 	request_owner_review: "create",
+	request_owner_terminal: "create",
 	list_owner_requests: "list",
 	update_owner_request: "update",
 };
@@ -192,6 +196,7 @@ interface Todo {
 
 interface Decision {
 	launch?: boolean;
+	proposal?: Proposal;
 	id: string;
 	wait?: string;
 	input?: { value: string; multiline: boolean };
@@ -271,7 +276,7 @@ interface CompanionHost {
 	submit(text: string, sessionId: string, images?: ImageContent[], files?: readonly CompanionFile[]): Promise<void>;
 	shutdown?(receipt: () => boolean): void;
 	mask(text: string): string;
-	maskGoalInput?(text: string): string;
+	maskOutput?(text: string, streaming?: boolean): string;
 }
 
 type AttachedControl = Extract<ControlAction, { op: "steerAttached" | "followUpAttached" }>;
@@ -290,7 +295,7 @@ type Action = { id: string; request: string; command?: string } & (
 	| { type: "turnControl"; revision: string; action?: CompanionTurnAction }
 	| { type: "submit"; text: string; revision: string; images?: unknown; files?: unknown }
 	| { type: "answer"; decision: string; choice: number | null; text?: string }
-	| { type: "launch"; decision: string; choice: number; text: string }
+	| { type: "launch"; decision: string; choice: number; text: string; settings?: unknown }
 	| { type: "installation"; executable: string; launch: boolean; handoffs: boolean }
 	| OwnerFrame
 	| { type: "launched"; session?: string; error?: string }
@@ -316,6 +321,7 @@ type ImageChunkAction = { type: "imagechunk"; branch: string; ticket: string; of
 
 export interface CompanionDialog {
 	launch?: boolean;
+	proposal?: Proposal;
 	onLaunch?(session?: string, error?: string): void;
 	title: string;
 	context?: string;
@@ -418,9 +424,21 @@ interface JournalProof {
 	stamp?: string;
 }
 
+interface CommandPreview {
+	id: string;
+	command: string;
+	output: string;
+}
+
+type CommandExecutionEvent = Extract<
+	AgentSessionEvent,
+	{ type: "tool_execution_start" | "tool_execution_update" | "tool_execution_end" }
+>;
+
 interface SentView {
 	activity?: string;
 	airProgress?: AirProgress;
+	commandPreview?: CommandPreview;
 	branch: string;
 	journalRevision?: string;
 	cloneCheckpoint?: true;
@@ -487,6 +505,7 @@ export class CompanionBridge {
 	#turnLeaf: string | null | undefined;
 	#controls?: ControlState;
 	#airRequest?: { id: string; scope: string; progress?: AirProgress };
+	#commandPreviews?: { scope: string; calls: Map<string, CommandPreview> };
 	#unsubscribeAirProgress?: () => void;
 	#queuePreview?: { sessionId: string; revision: string; targets: readonly string[] };
 	readonly #uploads = new Map<string, UploadBatch>();
@@ -533,6 +552,7 @@ export class CompanionBridge {
 		false,
 		false,
 		(assignment, call) => this.#ownerRuntime?.waitingOn(assignment, call) ?? false,
+		text => this.#maskedCommandText(text),
 	);
 	#transcriptImages?: TranscriptImages;
 	#providerPlan?: readonly unknown[];
@@ -678,6 +698,7 @@ export class CompanionBridge {
 		this.#unsubscribeAirProgress?.();
 		this.#unsubscribeAirProgress = undefined;
 		this.#airRequest = undefined;
+		this.#commandPreviews = undefined;
 		this.#lostInstallation();
 		this.#proposals?.release();
 		this.#proposals = undefined;
@@ -698,6 +719,7 @@ export class CompanionBridge {
 
 	beginRun(): void {
 		this.#generation++;
+		this.#commandPreviews = undefined;
 		this.#alerts.begin(this.host.view().id);
 	}
 
@@ -763,6 +785,7 @@ export class CompanionBridge {
 				break;
 			}
 			case "tool_execution_update":
+				this.#observeCommandExecution(event);
 				if (
 					event.toolName === "wait" &&
 					isRecord(event.partialResult?.details) &&
@@ -772,6 +795,7 @@ export class CompanionBridge {
 				break;
 			case "tool_execution_start":
 			case "tool_execution_end":
+				this.#observeCommandExecution(event);
 				this.#endActiveReasoning();
 				break;
 			case "message_start":
@@ -791,6 +815,7 @@ export class CompanionBridge {
 			case "manual_compaction_end":
 			case "auto_compaction_end":
 				this.#airRequest = undefined;
+				this.#commandPreviews = undefined;
 				this.#transcriptDirty = true;
 				this.#retirePartial();
 				break;
@@ -817,6 +842,52 @@ export class CompanionBridge {
 	#scope(view: SessionView): string {
 		// Session IDs and branch revisions can advance independently.
 		return `${view.id}:${this.#branch(view)}`;
+	}
+
+	#commandsInFlight(view: SessionView): Map<string, CommandPreview> | undefined {
+		const previews = this.#commandPreviews;
+		if (!previews) return undefined;
+		if (view.transitioning || previews.scope !== this.#scope(view)) {
+			this.#commandPreviews = undefined;
+			return undefined;
+		}
+		return previews.calls;
+	}
+
+	#observeCommandExecution(event: CommandExecutionEvent): void {
+		if (
+			event.toolName !== "bash" ||
+			this.#closed ||
+			(!this.#commandPreviews && event.type !== "tool_execution_start")
+		)
+			return;
+		const view = this.host.view();
+		const calls = this.#commandsInFlight(view);
+		if (event.type === "tool_execution_start") {
+			if (view.transitioning || !isRecord(event.args) || typeof event.args.command !== "string") return;
+			const mask = (text: string) => this.#maskedCommandText(text);
+			const id = projectedToolId(event.toolCallId, mask);
+			if (!id) return;
+			const command = boundedText(event.args.command, MESSAGE_BYTES, mask);
+			if (!command.trim()) return;
+			const active = (this.#commandPreviews ??= { scope: this.#scope(view), calls: new Map() });
+			active.calls.set(id, { id, command, output: "" });
+			return;
+		}
+		if (!calls) return;
+		if (event.type === "tool_execution_end") {
+			calls.delete(event.toolCallId);
+			if (!calls.size) this.#commandPreviews = undefined;
+			return;
+		}
+		const preview = calls.get(event.toolCallId);
+		if (!preview) return;
+		const content: AgentToolResult["content"] | undefined = event.partialResult?.content;
+		// Bash updates already contain the whole current view, not chunks. Ignore details-only updates.
+		if (!content?.some(part => part.type === "text")) return;
+		const text = this.#transcript.chatText(content, raw => this.#maskedCommandText(raw, true));
+		const output = truncateTailBytes(text, STREAM_BYTES).text;
+		if (output !== preview.output) calls.set(preview.id, { ...preview, output });
 	}
 
 	#startPartial(): void {
@@ -877,6 +948,10 @@ export class CompanionBridge {
 		remote?: CompanionDialog,
 		cancel?: () => void,
 	): (() => void) & { update(remote?: CompanionDialog): void } {
+		const path = remote?.proposal?.settings.path;
+		if (path && this.#masked(path) !== path) {
+			throw new Error("Companion cannot display this folder path. Remove private or unsupported text.");
+		}
 		const view = this.host.view();
 		const dialog: Dialog = { sessionId: view.id, navigation: view.navigation, cancel };
 		this.#dialogs.add(dialog);
@@ -914,7 +989,7 @@ export class CompanionBridge {
 					!input ||
 					(Buffer.byteLength(input.value) <= 65536 &&
 						this.#masked(input.value) === input.value &&
-						(!this.#goalRequest || (this.host.maskGoalInput?.(input.value) ?? input.value) === input.value));
+						(!this.#goalRequest || (this.host.maskOutput?.(input.value) ?? input.value) === input.value));
 				// Keep a goal editor answerable if a terminal edit added content we cannot share.
 				const remoteInput = input && !safe && this.#goalRequest ? { ...input, value: "" } : input;
 				if (
@@ -943,7 +1018,8 @@ export class CompanionBridge {
 						previous.answer === presentation.answer &&
 						previous.decision.title === title &&
 						Bun.deepEquals(previous.decision.options, options) &&
-						Bun.deepEquals(previous.decision.input, remoteInput)
+						Bun.deepEquals(previous.decision.input, remoteInput) &&
+						Bun.deepEquals(previous.decision.proposal, presentation.proposal)
 					) {
 						dialog.remote = previous;
 						if (Bun.deepEquals(previous.decision.media, media)) return;
@@ -964,6 +1040,7 @@ export class CompanionBridge {
 							input: remoteInput,
 							media,
 							launch: presentation.launch,
+							proposal: presentation.proposal,
 							wait: human && dialog.wait !== id ? dialog.wait : undefined,
 						},
 						answer: presentation.answer,
@@ -1280,14 +1357,13 @@ export class CompanionBridge {
 			const airResident: string[] | undefined = command.catalog ? [] : undefined;
 			let airUnavailable: Record<string, string> | undefined;
 			let count = 0;
-			for (const [item, window, resident, reason] of controls.models(command.catalog)) {
+			for (const { id: item, window, resident, unavailable: reason } of controls.models(command.catalog)) {
 				if (!this.#safeModelId(item)) continue;
 				if (reason !== undefined) {
 					// Older clients must not interpret a disabled entry as an invitation to load.
 					if (!command.catalog || !item.startsWith("air/")) continue;
 					airUnavailable ??= {};
-					airUnavailable[item] =
-						this.#decisionText(reason, 1024) ?? "AIR cannot run this model with the current configuration.";
+					airUnavailable[item] = this.#decisionText(reason, 1024) ?? AIR_UNAVAILABLE;
 				} else {
 					items.push(item);
 					windows.push(Number.isSafeInteger(window) && window > 0 ? window : 0);
@@ -1952,6 +2028,7 @@ export class CompanionBridge {
 	async #receive(socket: WebSocket, action: Action | UploadAction, staged?: InputAttachments): Promise<void> {
 		if (this.#sleepAccepted) return;
 		let error: string | undefined;
+		let retryable: true | undefined;
 		const view = this.host.view();
 		const { id, request, command } = action;
 		if (
@@ -1995,6 +2072,7 @@ export class CompanionBridge {
 								current.project === view.project
 							);
 						},
+						catalog: () => this.#proposalCatalog(),
 						present: dialog => this.presentDialog(dialog),
 					}),
 				};
@@ -2145,7 +2223,13 @@ export class CompanionBridge {
 			} else {
 				const { input, options } = remote.decision;
 				const approval = !!remote.decision.launch && action.choice === options.length - 1;
-				if (
+				const settingsError =
+					action.type === "launch" && approval
+						? this.#launchSettingsError(remote.decision.proposal, action.settings)
+						: undefined;
+				if (settingsError) {
+					error = settingsError;
+				} else if (
 					approval !== (action.type === "launch") ||
 					(approval &&
 						(!this.#launchAvailable ||
@@ -2184,6 +2268,10 @@ export class CompanionBridge {
 						if (approval && !error) this.#flush();
 						else this.changed();
 					}
+				}
+				// An exception after claiming a decision is not permission to retry.
+				if (action.type === "launch" && error && dialog.remote === remote && !remote.claimed) {
+					retryable = true;
 				}
 			}
 		} else if (this.#dialogs.size || view.terminalOnly) {
@@ -2226,7 +2314,7 @@ export class CompanionBridge {
 		if (admission?.settle(error !== undefined) === "unknown")
 			error =
 				"OMP received this command but could not save the outcome. Check the conversation before sending again.";
-		this.#send(socket, { type: "result", request, id, error });
+		this.#send(socket, { type: "result", request, id, error, retryable });
 	}
 
 	async #receiveAgentChat(
@@ -2276,6 +2364,7 @@ export class CompanionBridge {
 			goal.controller.abort();
 		}
 		const previous = this.#last;
+		const commandsInFlight = this.#commandsInFlight(view);
 		if (this.#proposals && (this.#proposals.id !== view.id || this.#proposals.project !== view.project)) {
 			this.#proposals.release();
 			this.#proposals = undefined;
@@ -2288,8 +2377,12 @@ export class CompanionBridge {
 			this.#overlay = undefined;
 			this.#airRequest = undefined;
 			this.#retirePartial(view.partial ?? this.#eventPartial ?? this.#partial);
-			if (previous && (previous.reasoning || previous.providerRows || previous.airProgress)) {
+			if (
+				previous &&
+				(previous.reasoning || previous.providerRows || previous.airProgress || previous.commandPreview)
+			) {
 				previous.airProgress = undefined;
+				previous.commandPreview = undefined;
 				previous.reasoning = undefined;
 				if (previous.providerRows) previous.stream = "";
 				previous.providerRows = undefined;
@@ -2472,9 +2565,13 @@ export class CompanionBridge {
 			for (const [request, preview] of this.#uploadPreviews)
 				if (!sameUploadScope(scope, preview.scope)) this.#discardTransfer(request);
 		}
+		// Show the last Bash call that started and has not ended. Updates do not change that order.
+		let commandPreview: CommandPreview | undefined;
+		if (commandsInFlight) for (const preview of commandsInFlight.values()) commandPreview = preview;
 		const next: SentView = {
 			activity,
 			airProgress,
+			commandPreview,
 			revision,
 			branch,
 			journalRevision,
@@ -2560,6 +2657,7 @@ export class CompanionBridge {
 					context,
 					compactedAt,
 					stream,
+					commandPreview,
 					reasoning,
 					providerRows,
 				},
@@ -2568,6 +2666,7 @@ export class CompanionBridge {
 			previous.stream !== stream ||
 			previous.activity !== activity ||
 			!Bun.deepEquals(previous.airProgress, airProgress) ||
+			!Bun.deepEquals(previous.commandPreview, commandPreview) ||
 			previous.reasoning !== reasoning ||
 			previous.providerRows !== providerRows
 		) {
@@ -2578,6 +2677,7 @@ export class CompanionBridge {
 				stream,
 				activity,
 				airProgress,
+				commandPreview,
 				reasoning,
 				providerRows,
 			});
@@ -2685,6 +2785,61 @@ export class CompanionBridge {
 
 	#masked(text: string, streaming = false): string {
 		return this.host.mask(withoutBearerToken(sanitizeText(text), this.options.token, streaming));
+	}
+
+	#maskedCommandText(raw: string, streaming = false): string {
+		const token = this.options.token;
+		const text = withoutBearerToken(sanitizeText(raw), token, streaming);
+		const masked = this.host.maskOutput?.(text, streaming) ?? this.host.mask(text);
+		return masked === text ? text : withoutBearerToken(sanitizeText(masked), token, streaming);
+	}
+
+	#proposalCatalog(): ProposalCatalog {
+		const result: ProposalCatalog = { models: [] };
+		const rows = this.host.controls?.models?.(true);
+		if (!rows) return result;
+		for (const { id, window, efforts, current, resident, unavailable } of rows) {
+			if (!this.#safeModelId(id)) continue;
+			if (unavailable !== undefined) {
+				if (!id.startsWith("air/")) continue;
+				result.models.push({
+					id,
+					levels: [],
+					window: 0,
+					unavailable: this.#decisionText(unavailable, 1024) ?? AIR_UNAVAILABLE,
+				});
+			} else {
+				if (current) result.current = id;
+				result.models.push({
+					id,
+					levels: efforts?.length ? [AUTO_THINKING, ThinkingLevel.Off, ...efforts] : [],
+					window: Number.isSafeInteger(window) && window > 0 ? window : 0,
+					resident,
+				});
+			}
+			if (result.models.length === MAX_MODELS) break;
+		}
+		return result;
+	}
+
+	#launchSettingsError(proposal: Proposal | undefined, raw: unknown): string | undefined {
+		if (raw === undefined)
+			return proposal ? "Update Companion to review and approve the launch settings." : undefined;
+		if (!proposal || !isRecord(raw)) return "These launch settings do not match the proposal.";
+		const { path, model, effort } = raw;
+		if (
+			(path !== undefined && typeof path !== "string") ||
+			(model !== undefined && typeof model !== "string") ||
+			(effort !== undefined && typeof effort !== "string") ||
+			Object.keys(raw).some(key => key !== "path" && key !== "model" && key !== "effort")
+		) {
+			return "These launch settings do not match the proposal.";
+		}
+		if (effort !== undefined && model === undefined) return "Choose a model before setting effort.";
+		const invalid = launchSettingsError({ path, model, effort }, proposal);
+		if (invalid) return invalid;
+		if (path && this.#masked(path) !== path) return "Remove private or unsupported text from the folder path.";
+		if (model !== undefined && !this.#safeModelId(model)) return "Choose an available model from the proposal.";
 	}
 
 	#safeModelId(id: string): boolean {
@@ -3255,6 +3410,7 @@ class TranscriptProjection {
 		// The parent must see whole fields to mask its own secrets across arbitrary cuts.
 		private readonly beforeParentMask = false,
 		private readonly ownerWaiting?: (assignment: string, call: string) => boolean,
+		private readonly maskCommand = mask,
 	) {}
 
 	snapshot(
@@ -3382,12 +3538,16 @@ class TranscriptProjection {
 				break;
 			case "toolResult": {
 				if (isSyntheticToolResultMessage(message)) break;
-				const tool = this.#toolIdentity(message.toolCallId, message.toolName);
+				const mask = this.#toolMask(message.toolName);
+				const tool = this.#toolIdentity(message.toolCallId, message.toolName, mask);
+				let terminalResult = false;
 				if (!this.agent && !message.isError && isRecord(message.details)) {
 					const details = message.details;
 					if (message.toolName === "wait") {
-						if (isRecord(details.owner)) tool.handoff = this.#handoff("received", [details.owner]);
-						else if (isRecord(details.waitingOwner)) {
+						if (isRecord(details.owner)) {
+							tool.handoff = this.#handoff("received", [details.owner]);
+							terminalResult = isRecord(details.owner.terminal);
+						} else if (isRecord(details.waitingOwner)) {
 							const id = details.waitingOwner.id;
 							if (typeof id === "string") {
 								tool.handoff = this.#handoff("wait", [
@@ -3412,7 +3572,10 @@ class TranscriptProjection {
 				yield* this.#images(message.content);
 				yield {
 					role: message.role,
-					text: tool.handoff ? tool.name : this.#content(message.content, MESSAGE_BYTES - toolTextBytes(tool)),
+					text:
+						tool.handoff && !terminalResult
+							? tool.name
+							: this.#content(message.content, MESSAGE_BYTES - toolTextBytes(tool), mask),
 					tool,
 				};
 				break;
@@ -3427,7 +3590,10 @@ class TranscriptProjection {
 				) {
 					const tool = this.#toolIdentity("", "owner_reply");
 					tool.handoff = this.#handoff("received", [message.details]);
-					yield { role: "toolResult", tool, text: "Owner reply" };
+					const text = isRecord(message.details.terminal)
+						? this.#content(message.content, MESSAGE_BYTES - toolTextBytes(tool), this.mask)
+						: "Owner reply";
+					yield { role: "toolResult", tool, text };
 				} else if (
 					message.role === "custom" &&
 					message.customType === COMPANION_TURN_FAILURE &&
@@ -3476,7 +3642,7 @@ class TranscriptProjection {
 				const failed = message.cancelled || (message.exitCode !== undefined && message.exitCode !== 0);
 				yield {
 					role: "toolResult",
-					text: this.#text(message.output, MESSAGE_BYTES - name.length),
+					text: this.#text(message.output, MESSAGE_BYTES - name.length, this.#toolMask(name)),
 					tool: { id: "", name, failed: failed || undefined },
 				};
 				break;
@@ -3648,8 +3814,12 @@ class TranscriptProjection {
 		}
 	}
 
-	#toolIdentity(id: string, name: string): ToolMetadata {
-		return { id: projectedToolId(id, this.mask) ?? "", name: this.#text(name, 128) };
+	#toolMask(name: string): (raw: string) => string {
+		return name === "bash" ? this.maskCommand : this.mask;
+	}
+
+	#toolIdentity(id: string, name: string, mask = this.mask): ToolMetadata {
+		return { id: projectedToolId(id, mask) ?? "", name: this.#text(name, 128, mask) };
 	}
 
 	#handoff(action: string, input: readonly unknown[]): HandoffMetadata | undefined {
@@ -3672,7 +3842,8 @@ class TranscriptProjection {
 	}
 
 	#toolCall(part: ToolCall): Message {
-		const tool = this.#toolIdentity(part.id, part.name);
+		const mask = this.#toolMask(part.name);
+		const tool = this.#toolIdentity(part.id, part.name, mask);
 		const args = !this.agent && isRecord(part.arguments) ? part.arguments : undefined;
 		if (args) {
 			if (part.name === "wait" && typeof args.owner === "string") {
@@ -3694,8 +3865,8 @@ class TranscriptProjection {
 				stringProperty(args, "pattern") ||
 				stringProperty(args, "url"));
 		const intent = stringProperty(part, "intent") || (args && stringProperty(args, INTENT_FIELD));
-		if (target) tool.target = this.#text(target, 1024);
-		if (intent) tool.intent = this.#text(intent, 256);
+		if (target) tool.target = this.#text(target, 1024, mask);
+		if (intent) tool.intent = this.#text(intent, 256, mask);
 		return { role: "toolCall", text: tool.name, tool };
 	}
 
@@ -3762,7 +3933,13 @@ class TranscriptProjection {
 		yield prefix + text + suffix;
 	}
 
-	#content(content: string | readonly { type: string; text?: string }[], bytes = MESSAGE_BYTES): string {
+	#content(
+		content: string | readonly { type: string; text?: string }[],
+		bytes = MESSAGE_BYTES,
+		mask = this.mask,
+	): string {
+		// Bash already masks joined output in the live preview. Mask across the same block boundaries at settle.
+		if (mask !== this.mask) return this.chatText(content, raw => this.#text(raw, bytes, mask));
 		if (this.beforeParentMask) {
 			const text = this.chatText(content);
 			return Buffer.byteLength(text) <= bytes ? text : ELLIPSIS;
@@ -3781,8 +3958,8 @@ class TranscriptProjection {
 		return result;
 	}
 
-	#text(raw: string, bytes = MESSAGE_BYTES): string {
-		return boundedText(raw, bytes, this.mask, this.beforeParentMask);
+	#text(raw: string, bytes = MESSAGE_BYTES, mask = this.mask): string {
+		return boundedText(raw, bytes, mask, this.beforeParentMask);
 	}
 }
 
@@ -4010,7 +4187,7 @@ function parseFields(
 		typeof choice === "number" &&
 		Number.isSafeInteger(choice)
 	)
-		return { type, id, request, decision, text, choice };
+		return { type, id, request, decision, text, choice, settings: value.settings };
 	if (type === "agentchat") {
 		const { target, version, before } = value;
 		const cursor = transcriptCursor(before);
@@ -4042,7 +4219,11 @@ function parseFields(
 		if (op === "editTurn" || op === "rewind" || op === "forkTurn")
 			return { type: "turnControl", id, request, revision };
 	}
-	if ((type === "checkpoint" || type === "sleep") && typeof revision === "string" && typeof value.branch === "string") {
+	if (
+		(type === "checkpoint" || type === "sleep") &&
+		typeof revision === "string" &&
+		typeof value.branch === "string"
+	) {
 		return { type, id, request, revision, branch: value.branch };
 	}
 	if (type === "explorer" && typeof value.branch === "string" && typeof value.project === "string") {

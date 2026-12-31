@@ -9,6 +9,7 @@ import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-sess
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { discoverTitleSystemPromptFile } from "@oh-my-pi/pi-coding-agent/system-prompt";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const cleanupDirs: string[] = [];
@@ -45,6 +46,21 @@ it("readPipedInput reads redirected stdin when Bun reports isTTY as undefined", 
 });
 
 describe("approved Companion startup", () => {
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	const selection = {
+		model: `${model.provider}/${model.id}`,
+		effort: "high",
+		refuse(message: string): never {
+			throw new Error(message);
+		},
+	};
+	const modelRegistry = { find: () => model, hasConfiguredAuth: () => true };
+	const noSelection = {
+		model: undefined,
+		modelRegistry: { find: () => undefined, hasConfiguredAuth: () => false },
+		configuredThinkingLevel: () => undefined,
+	};
+
 	it("enables first-turn proposals and upgrades after the user message is saved, before the turn ends", async () => {
 		const sessionManager = SessionManager.inMemory();
 		const accepted = Promise.withResolvers<void>();
@@ -67,8 +83,14 @@ describe("approved Companion startup", () => {
 			return turn.promise;
 		});
 		const outcome = submitApprovedCompanionStart(
-			{ sessionManager, prompt },
-			{ prompt: "First-turn-only message", waitForAcceptance: () => accepted.promise, dispatched() {}, admit },
+			{ model, modelRegistry, configuredThinkingLevel: () => "high", sessionManager, prompt },
+			{
+				prompt: "First-turn-only message",
+				selection,
+				waitForAcceptance: () => accepted.promise,
+				dispatched() {},
+				admit,
+			},
 			() => {},
 			settleStartup,
 		);
@@ -104,6 +126,7 @@ describe("approved Companion startup", () => {
 			await expect(
 				submitApprovedCompanionStart(
 					{
+						...noSelection,
 						sessionManager,
 						prompt: async (_text, options) => {
 							options?.onPromptAdmitted?.();
@@ -118,6 +141,49 @@ describe("approved Companion startup", () => {
 			expect(dispatched).not.toHaveBeenCalled();
 			expect(admit).not.toHaveBeenCalled();
 			expect(settleStartup).not.toHaveBeenCalled();
+		} finally {
+			await sessionManager.close();
+		}
+	});
+
+	it.each(["model", "effort"] as const)("refuses dispatch if preparation changes the approved %s", async changed => {
+		const sessionManager = SessionManager.inMemory();
+		const replacement = getBundledModel("anthropic", "claude-opus-4-5")!;
+		let active = model;
+		let effort: "high" | "low" = "high";
+		const dispatched = vi.fn();
+		const admit = vi.fn();
+		try {
+			await expect(
+				submitApprovedCompanionStart(
+					{
+						sessionManager,
+						get model() {
+							return active;
+						},
+						modelRegistry,
+						configuredThinkingLevel: () => effort,
+						async prompt(_text, options) {
+							if (changed === "model") active = replacement;
+							else effort = "low";
+							options?.verifyPromptAdmission?.();
+							options?.onPromptDispatched?.();
+							return true;
+						},
+					},
+					{
+						prompt: "Do not send to a substitute",
+						selection,
+						async waitForAcceptance() {},
+						dispatched,
+						admit,
+					},
+					() => {},
+					() => {},
+				),
+			).rejects.toThrow(`approved ${changed} is unavailable`);
+			expect(dispatched).not.toHaveBeenCalled();
+			expect(admit).not.toHaveBeenCalled();
 		} finally {
 			await sessionManager.close();
 		}

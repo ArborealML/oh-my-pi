@@ -28,3 +28,5 @@ MCP servers (ephemeral, this session):
 Non-`pty` commands still running after {{autoBackgroundSeconds}}s (or 1s before the deadline, if sooner) return a job ID unless the job cap is full.
 {% endif %}
 Need a job's outcome? Use `wait`, not `sleep; tail` or `while pgrep`. A build lock? Run the build; let it wait on the lock.
+
+If a command needs live human input or elevated privileges, use `request_owner_terminal` when available. Do not use Bash, `sudo`, or `ask` to get that input or privilege. If the tool is unavailable, tell the owner what needs to run and leave it to them. Never ask for credentials.

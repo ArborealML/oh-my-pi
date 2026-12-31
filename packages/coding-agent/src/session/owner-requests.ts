@@ -29,6 +29,7 @@ export interface OwnerBrief {
 	priority?: number;
 	due?: number;
 	task?: string;
+	terminal?: { argv: string[]; elevated: boolean };
 }
 
 export interface OwnerFile {
@@ -83,6 +84,10 @@ export interface OwnerEvent {
 	rules: string[];
 }
 
+type TerminalOutcome =
+	| { status: "exited"; code: number }
+	| { status: "cancelled" | "declined" | "withdrawn" | "unconfirmed" };
+
 export interface OwnerReceipt {
 	id: string;
 	title: string;
@@ -94,6 +99,7 @@ export interface OwnerReceipt {
 	op: string;
 	reply: Omit<OwnerReply, "files"> & { files?: { name: string; path: string }[] };
 	evidenceError?: string;
+	terminal?: TerminalOutcome;
 	delivery: string;
 	run: string;
 }
@@ -137,6 +143,7 @@ interface Marker {
 	project: string;
 	version: number;
 	call: string;
+	terminal?: true;
 	delivery?: string;
 }
 
@@ -155,6 +162,16 @@ export interface OwnerLink {
 	send(request: string, run: string, action: OwnerAction): boolean;
 }
 
+function waitHello(marker?: Marker): OwnerAction {
+	return {
+		op: "hello",
+		id: marker?.assignment,
+		// The frame's branch identifies the live bridge. A terminal wait also
+		// proves its original branch with the marker recovered from the journal.
+		session: marker?.terminal ? marker.branch : marker?.run,
+	};
+}
+
 interface Pending {
 	branch: string;
 	run: string;
@@ -167,6 +184,7 @@ interface Active {
 	id: string;
 	run: string;
 	call: string;
+	branch?: string;
 	navigation: number;
 	registered: boolean;
 	mode: "foreground" | "suspended" | "claimed" | "closed";
@@ -198,8 +216,46 @@ export function ownerRuntimeForSession(manager: SessionManager): OwnerRequestRun
 	return runtimes.get(manager);
 }
 
+/** Only the host's settlement operations can report that a terminal command ran. */
+export function terminalOutcome(detail: OwnerAssignment): TerminalOutcome | undefined {
+	if (!detail.brief.terminal) return;
+	const { status, history, revision } = detail;
+	const entry = history.findLast(item => item.revision === revision && item.op !== "progress");
+	if (status === "completed" && entry?.op === "terminal_exit") {
+		const text = entry.reply.text;
+		if (typeof text === "string" && text.length <= 11) {
+			const code = Number(text);
+			if (Number.isInteger(code) && code >= -2147483648 && code <= 2147483647 && String(code) === text) {
+				return { status: "exited", code };
+			}
+		}
+	}
+	if (status === "withdrawn" && entry?.op === "terminal_cancelled") return { status: "cancelled" };
+	if (status === "declined" && entry?.op === "decline") return { status: "declined" };
+	if (status === "withdrawn" && entry?.op === "withdraw") return { status: "withdrawn" };
+	if (status === "completed" || status === "withdrawn" || status === "declined" || status === "returned") {
+		return { status: "unconfirmed" };
+	}
+}
+
+export function terminalOutcomeText(outcome: TerminalOutcome): string {
+	switch (outcome.status) {
+		case "exited":
+			return `The command exited with status ${outcome.code}.`;
+		case "cancelled":
+			return "The terminal run was cancelled. No exit status was reported.";
+		case "declined":
+			return "The owner declined to run the command.";
+		case "withdrawn":
+			return "The terminal request was withdrawn.";
+		case "unconfirmed":
+			return "No terminal outcome could be confirmed. Check the same task in My Tasks. Do not relaunch the command.";
+	}
+}
+
 export function ownerReceiptText(receipt: OwnerReceipt): string {
-	const { id, title, version, revision, status, author, op, reply, evidenceError } = receipt;
+	const { id, title, version, revision, status, author, op, reply, evidenceError, terminal } = receipt;
+	if (terminal) return `My Tasks: ${title} (${id}). ${terminalOutcomeText(terminal)}`;
 	const clarify =
 		op === "clarify"
 			? "\nThe owner asked for clarification. Reply on this assignment before waiting again; it is not complete."
@@ -281,6 +337,7 @@ export class OwnerRequestRuntime implements OwnerRequests {
 					id: marker.assignment,
 					run: marker.run,
 					call: marker.call,
+					branch: link.branch,
 					navigation: manager.branchNavigationRevision,
 					mode: "suspended",
 					registered: true,
@@ -299,11 +356,7 @@ export class OwnerRequestRuntime implements OwnerRequests {
 		const outstanding = [...this.#pending];
 		const active = this.#active;
 		const marker = active?.marker ?? reconciliation;
-		void this.#request(crypto.randomUUID(), marker?.run ?? "", {
-			op: "hello",
-			id: marker?.assignment,
-			session: marker?.run,
-		})
+		void this.#request(crypto.randomUUID(), marker?.run ?? "", waitHello(marker))
 			.then(event => {
 				if (active && marker && event.error && active.registered && this.#valid(active) && !active.result) {
 					this.host.onError(event.error);
@@ -363,6 +416,7 @@ export class OwnerRequestRuntime implements OwnerRequests {
 			id,
 			call,
 			run: crypto.randomUUID(),
+			branch: this.#link?.branch,
 			navigation: this.host.manager.branchNavigationRevision,
 			mode: "foreground",
 			registered: false,
@@ -419,18 +473,26 @@ export class OwnerRequestRuntime implements OwnerRequests {
 			version: detail.version,
 			project: manager.getCwd(),
 			call: active.call,
+			...(detail.brief.terminal ? { terminal: true } : {}),
 		};
 		active.marker = marker;
 		await this.#write(marker);
 		signal.throwIfAborted();
 		if (!this.#valid(active)) throw unavailable();
-		const response = await this.#request(
-			`${active.run}:wait`,
-			active.run,
-			{ op: "wait", id: detail.id, version: detail.version },
-			signal,
-		);
-		if (response.error) throw new Error(response.error);
+		try {
+			const response = await this.#request(
+				`${active.run}:wait`,
+				active.run,
+				{ op: "wait", id: detail.id, version: detail.version },
+				signal,
+			);
+			if (response.error) throw new Error(response.error);
+		} catch (error) {
+			if (!marker.terminal || signal.aborted) throw error;
+			throw new Error(
+				`Could not confirm the wait for terminal task ${detail.id}. Check that task in My Tasks. Do not relaunch the command.`,
+			);
+		}
 		active.registered = true;
 	}
 
@@ -459,6 +521,24 @@ export class OwnerRequestRuntime implements OwnerRequests {
 		try {
 			const { event } = frame;
 			const detail = event.detail;
+			if (active.marker?.terminal || detail?.brief.terminal) {
+				const terminal = !event.error && detail ? terminalOutcome(detail) : undefined;
+				active.receipt = {
+					id: active.id,
+					title: detail?.brief.title ?? "Terminal request",
+					kind: "work",
+					status: detail && terminal && terminal.status !== "unconfirmed" ? detail.status : "unavailable",
+					version: detail?.version ?? active.marker?.version ?? 0,
+					revision: detail?.revision ?? active.marker?.revision ?? 0,
+					author: "Companion",
+					op: terminal?.status ?? "unavailable",
+					reply: {},
+					terminal: terminal ?? { status: "unconfirmed" },
+					delivery: frame.request,
+					run: frame.run,
+				};
+				return active.receipt;
+			}
 			if (event.error)
 				return {
 					id: active.id,
@@ -536,16 +616,7 @@ export class OwnerRequestRuntime implements OwnerRequests {
 		};
 		// The answer may have arrived while another turn was busy. Check the
 		// hub still authorizes this wait before saving evidence or admitting work.
-		void this.#request(
-			`${active.run}:admit`,
-			active.run,
-			{
-				op: "hello",
-				id: active.id,
-				session: active.run,
-			},
-			active.abort.signal,
-		)
+		void this.#request(`${active.run}:admit`, active.run, waitHello(active.marker), active.abort.signal)
 			.then(async proof => {
 				if (proof.error) throw new Error(proof.error);
 				if (this.#link !== link || !this.#valid(active) || active.mode !== "suspended" || !this.host.canResume())
@@ -634,6 +705,7 @@ export class OwnerRequestRuntime implements OwnerRequests {
 		return (
 			this.#active === active &&
 			active.mode !== "closed" &&
+			(!this.#link || active.branch === this.#link.branch) &&
 			active.navigation === manager.branchNavigationRevision &&
 			(!active.marker ||
 				(active.marker.session === manager.getSessionId() && active.marker.project === manager.getCwd()))

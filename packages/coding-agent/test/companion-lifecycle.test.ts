@@ -10,7 +10,7 @@ import {
 	companionRestartExecutable,
 	companionRestartRequest,
 	prepareCompanionLaunch,
-	readCompanionStartPrompt,
+	readCompanionStart,
 	readCompanionTuningStart,
 	verifyCompanionUpgrade,
 	waitForCompanionAdmission,
@@ -39,8 +39,8 @@ function input(...chunks: Uint8Array[]): ReadableStream<Uint8Array> {
 
 const encoder = new TextEncoder();
 
-function promptBody(prompt: string): ReadableStream<Uint8Array> {
-	return input(encoder.encode(JSON.stringify({ prompt })));
+function startBody(value: unknown): ReadableStream<Uint8Array> {
+	return input(encoder.encode(JSON.stringify(value)));
 }
 
 describe("approved Companion starts", () => {
@@ -48,17 +48,19 @@ describe("approved Companion starts", () => {
 		const prompt = ` \n${"λ".repeat(32_766)}\t `;
 		const body = encoder.encode(`${JSON.stringify({ prompt })}\n`);
 		const split = body.indexOf(0xce) + 1;
-		expect(await readCompanionStartPrompt(input(body.subarray(0, split), body.subarray(split)))).toBe(prompt);
-		await expect(readCompanionStartPrompt(promptBody(`${prompt}a`))).rejects.toThrow(/65536 UTF-8 bytes/);
+		await expect(readCompanionStart(input(body.subarray(0, split), body.subarray(split)))).resolves.toEqual({
+			prompt,
+		});
+		await expect(readCompanionStart(startBody({ prompt: `${prompt}a` }))).rejects.toThrow(/65536 UTF-8 bytes/);
 	});
 
 	it("bounds the JSON envelope before parsing it", async () => {
-		await expect(readCompanionStartPrompt(input(new Uint8Array(400_000)))).rejects.toThrow(/request is too large/);
+		await expect(readCompanionStart(input(new Uint8Array(400_000)))).rejects.toThrow(/request is too large/);
 	});
 
 	it("refuses malformed JSON without quoting private input", async () => {
 		const canary = "private-start-prompt-canary";
-		const result = await readCompanionStartPrompt(input(encoder.encode(`{"prompt":${canary}}`))).then(
+		const result = await readCompanionStart(input(encoder.encode(`{"prompt":${canary}}`))).then(
 			() => null,
 			(error: Error) => error.message,
 		);
@@ -73,7 +75,28 @@ describe("approved Companion starts", () => {
 		["Python command", " $$ print('test')"],
 		["side question command", " ? Do a separate task"],
 	])("refuses %s", async (_name, prompt) => {
-		await expect(readCompanionStartPrompt(promptBody(prompt))).rejects.toThrow(/must contain text/);
+		await expect(readCompanionStart(startBody({ prompt }))).rejects.toThrow(/must contain text/);
+	});
+
+	it("keeps slash and colon characters in a qualified model ID instead of interpreting them as selectors", async () => {
+		const request = { prompt: "Inspect the build", model: "fixture/org/model:tag", effort: "high" };
+		await expect(readCompanionStart(startBody(request))).resolves.toEqual(request);
+	});
+
+	it.each([
+		[{ model: "unqualified" }, /provider\/id/],
+		[{ model: null }, /provider\/id/],
+		[{ effort: "high" }, /needs an approved model/],
+		[{ model: "fixture/model", effort: 1 }, /effort must be a selector/],
+		[{ path: "other" }, /invalid fields/],
+	] as const)("refuses a malformed launch request at the private stdin boundary: %j", async (fields, error) => {
+		await expect(readCompanionStart(startBody({ prompt: "Inspect the build", ...fields }))).rejects.toThrow(error);
+	});
+
+	it("still refuses command prompts when the request names a model", async () => {
+		await expect(readCompanionStart(startBody({ prompt: "/restart", model: "fixture/model" }))).rejects.toThrow(
+			/command/,
+		);
 	});
 });
 
@@ -86,17 +109,17 @@ describe("approved tuning starts", () => {
 	};
 
 	it("requires a separate, exact advisor identity and plain kickoff text", async () => {
-		const body = (value: unknown) => input(encoder.encode(JSON.stringify(value)));
-		await expect(readCompanionTuningStart(body(request))).resolves.toEqual({
+		await expect(readCompanionTuningStart(startBody(request))).resolves.toEqual({
 			prompt: request.prompt,
 			tuning: { mode: request.mode, provider: request.provider, model: request.model },
 		});
-		await expect(readCompanionTuningStart(body({ ...request, model: "advisor/../other" }))).rejects.toThrow(
+		await expect(readCompanionTuningStart(startBody({ ...request, model: "advisor/../other" }))).rejects.toThrow(
 			/advisor/,
 		);
-		await expect(readCompanionTuningStart(body({ ...request, provider: "AIR" }))).rejects.toThrow(/outside AIR/);
-		await expect(readCompanionTuningStart(body({ ...request, mode: "other" }))).rejects.toThrow(/valid mode/);
-		await expect(readCompanionTuningStart(body({ ...request, prompt: "/restart" }))).rejects.toThrow(/command/);
+		await expect(readCompanionTuningStart(startBody({ ...request, provider: "AIR" }))).rejects.toThrow(/outside AIR/);
+		await expect(readCompanionTuningStart(startBody({ ...request, mode: "other" }))).rejects.toThrow(/valid mode/);
+		await expect(readCompanionTuningStart(startBody({ ...request, prompt: "/restart" }))).rejects.toThrow(/command/);
+		await expect(readCompanionTuningStart(startBody({ ...request, effort: "high" }))).rejects.toThrow(/advisor/);
 	});
 });
 

@@ -11,6 +11,7 @@ export const BUILTIN_TOOL_NAMES = [
 	"request_owner_decision",
 	"request_owner_review",
 	"request_owner_input",
+	"request_owner_terminal",
 	"list_owner_requests",
 	"update_owner_request",
 	"propose_session",
@@ -82,6 +83,11 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	},
 	request_owner_input: {
 		summary: "Request information only the owner can provide in My Tasks",
+		defaultState: "detected",
+		detectedWhen: "the session is authorized for My Tasks",
+	},
+	request_owner_terminal: {
+		summary: "Request a private terminal run that only the owner can start",
 		defaultState: "detected",
 		detectedWhen: "the session is authorized for My Tasks",
 	},
